@@ -66,6 +66,7 @@ def _cpu_canonical_gemm(
     bias: Optional[torch.Tensor] = None,
     alpha: float = 1.0,
     beta: float = 1.0,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """
     Strictly row-independent canonical slab-folded GEMM on CPU using NumPy FP32 so it
@@ -114,7 +115,11 @@ def _cpu_canonical_gemm(
             total = np.add(total, b_row, dtype=np.float32)
         out_np[m] = total
 
-    return torch.from_numpy(out_np).to(dtype=orig_dtype, device=orig_device)
+    res = torch.from_numpy(out_np).to(dtype=orig_dtype, device=orig_device)
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res
 
 
 # ==============================================================================
@@ -523,8 +528,9 @@ if HAS_TRITON:
 # ==============================================================================
 
 _ATOM_CACHE: dict[str, dict[str, Any]] = {}
-_DEV_INFO_CACHE: dict[torch.device, tuple[int, int]] = {}
+_DEV_INFO_CACHE: dict[torch.device, tuple[int, int, str]] = {}
 _SEM_BUF: dict[tuple[torch.device, int], torch.Tensor] = {}
+_DUMMY_SK1_BUF: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
 _TUNED_SPLITK: dict[int, Any] = {}
 _TUNED_LDG_SK1 = None
 _TUNED_SPLITK_FP32: dict[int, Any] = {}
@@ -544,13 +550,30 @@ def _is_stream_capturing() -> bool:
     return bool(fn()) if fn is not None else False
 
 
-def _get_dev_meta(device: torch.device) -> tuple[int, int]:
-    info = _DEV_INFO_CACHE.get(device)
+def _get_dev_info(device: torch.device | str) -> tuple[int, int, str]:
+    dev = torch.device(device)
+    if dev.type == "cuda" and dev.index is None:
+        dev = torch.device("cuda", torch.cuda.current_device())
+    info = _DEV_INFO_CACHE.get(dev)
     if info is None:
-        props = torch.cuda.get_device_properties(device)
-        info = (props.major * 10 + props.minor, int(props.multi_processor_count))
-        _DEV_INFO_CACHE[device] = info
+        props = torch.cuda.get_device_properties(dev)
+        cc_key = f"{props.name}_sm{props.major}{props.minor}"
+        info = (props.major * 10 + props.minor, int(props.multi_processor_count), cc_key)
+        _DEV_INFO_CACHE[dev] = info
     return info
+
+
+def _get_dev_meta(device: torch.device) -> tuple[int, int]:
+    sm_num, num_sms, _ = _get_dev_info(device)
+    return sm_num, num_sms
+
+
+def _get_atom_filter(device: torch.device) -> tuple[Optional[str], dict[tuple[int, int, int, int, bool], str]]:
+    _, _, cc_key = _get_dev_info(device)
+    probe = _ATOM_CACHE.get(cc_key)
+    if probe is None:
+        return None, {}
+    return probe["dominant_atom_class"], probe["atom_class_by_key"]
 
 
 def _m_bucket(M: int) -> int:
@@ -1000,6 +1023,18 @@ def _call_tcgen05(
         raise RuntimeError(f"tcgen05_slabfold_bf16 failed rc={rc}")
 
 
+def _get_dummy_sk1_bufs(device: torch.device, capturing: bool) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return cached dummy `(ws_fp32, sem_i32)` pointers for `SPLIT_K == 1` (never read or written)."""
+    pair = _DUMMY_SK1_BUF.get(device)
+    if pair is not None:
+        return pair
+    ws = torch.empty((1,), device=device, dtype=torch.float32)
+    sem = torch.empty((1,), device=device, dtype=torch.int32)
+    if not capturing:
+        _DUMMY_SK1_BUF[device] = (ws, sem)
+    return ws, sem
+
+
 def _run_tma_n1(
     a: torch.Tensor, b_raw: torch.Tensor, c: torch.Tensor, bias: Optional[torch.Tensor],
     slab_tiles: int, b_transposed: bool, num_sms: int, sm_num: int,
@@ -1024,6 +1059,11 @@ def _run_tma_n1(
             OUT_IS_FP16=out_is_fp16, num_warps=nw, num_stages=ns,
         )
 
+    hit = _TMA_BEST_CACHE.get(key)
+    if hit is not None:
+        _exec(hit)
+        return
+
     raw_cands: list[tuple[int, int, int, int, bool, bool]] = [
         (128, 256, 8, 3, True, True),
         (128, 256, 8, 4, True, True),
@@ -1039,10 +1079,7 @@ def _run_tma_n1(
             (128, 256, 4, 3, True, True),
         ] + raw_cands
 
-    dev_name = torch.cuda.get_device_properties(a.device).name
-    probe = _ATOM_CACHE.get(f"{dev_name}_sm{sm_num // 10}{sm_num % 10}")
-    dom = probe["dominant_atom_class"] if probe else None
-    amap = probe["atom_class_by_key"] if probe else {}
+    dom, amap = _get_atom_filter(a.device)
     cands = [
         cfg for cfg in raw_cands
         if (dom is None or amap.get((cfg[0], cfg[1], CANONICAL_BK, cfg[2], True)) == dom)
@@ -1084,6 +1121,11 @@ def _run_2stg_tma_splitk(
             M, m_pad, N, N_SLABS=n_slabs, BLOCK_E=1024, HAS_BIAS=has_bias, num_warps=8,
         )
 
+    hit = _TMA_2STG_BEST.get(key)
+    if hit is not None:
+        _exec(hit)
+        return
+
     raw_cands: list[tuple[int, int, int, int, bool]] = [
         (128, 128, 8, 4, True),
         (128, 128, 8, 4, False),
@@ -1095,10 +1137,7 @@ def _run_2stg_tma_splitk(
     if sm_num >= 100:
         raw_cands.insert(0, (128, 128, 4, 4, True))
 
-    dev_name = torch.cuda.get_device_properties(a.device).name
-    probe = _ATOM_CACHE.get(f"{dev_name}_sm{sm_num // 10}{sm_num % 10}")
-    dom = probe["dominant_atom_class"] if probe else None
-    amap = probe["atom_class_by_key"] if probe else {}
+    dom, amap = _get_atom_filter(a.device)
     cands = [
         cfg for cfg in raw_cands
         if (dom is None or amap.get((cfg[0], cfg[1], CANONICAL_BK, cfg[2], True)) == dom)
@@ -1151,10 +1190,12 @@ def _run_large_narrow_tma(
                 OUT_IS_FP16=out_is_fp16, num_warps=nw, num_stages=ns,
             )
 
-    dev_name = torch.cuda.get_device_properties(a.device).name
-    probe = _ATOM_CACHE.get(f"{dev_name}_sm{sm_num // 10}{sm_num % 10}")
-    dom = probe["dominant_atom_class"] if probe else None
-    amap = probe["atom_class_by_key"] if probe else {}
+    hit = _LARGE_NARROW_BEST.get(key)
+    if hit is not None:
+        _run_choice(hit)
+        return
+
+    dom, amap = _get_atom_filter(a.device)
 
     pool: list[tuple[str, Any]] = []
     tiles_128 = ((M + 127) // 128) * ((N + 127) // 128)
@@ -1233,31 +1274,52 @@ def _unified_gemm_dispatch(
     b_raw: torch.Tensor,
     b_transposed: bool,
     bias: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    # Zero-copy recognition of transposed 2D views (e.g., `torch.mm(x, weight.t())`)
+    # Zero-copy recognition of transposed 2D views (e.g., `torch.mm(x, weight.t())`, `torch.addmm(b, x, weight.t())`)
     if not b_raw.is_contiguous() and b_raw.ndim == 2 and b_raw.t().is_contiguous():
         b_raw = b_raw.t()
         b_transposed = not b_transposed
 
     if not a.is_cuda or not HAS_TRITON or a.dtype not in (torch.bfloat16, torch.float16, torch.float32):
-        return _cpu_canonical_gemm(a, b_raw, b_transposed=b_transposed, bias=bias)
+        return _cpu_canonical_gemm(a, b_raw, b_transposed=b_transposed, bias=bias, out=out)
+
+    M, K = a.shape
+    N = b_raw.shape[0] if b_transposed else b_raw.shape[1]
+    assert (b_raw.shape[1] if b_transposed else b_raw.shape[0]) == K
+
+    # Only 1D [N] bias fuses inside the GPU GEMM epilogue; general broadcastable 2D/scalar biases add after GEMM
+    fused_bias: Optional[torch.Tensor] = None
+    post_bias: Optional[torch.Tensor] = None
+    if bias is not None:
+        if bias.ndim == 1 and bias.shape[0] == N:
+            fused_bias = bias if bias.is_contiguous() else bias.contiguous()
+        else:
+            post_bias = bias
 
     if not a.is_contiguous():
         a = a.contiguous()
     if not b_raw.is_contiguous():
         b_raw = b_raw.contiguous()
-    if bias is not None and not bias.is_contiguous():
-        bias = bias.contiguous()
 
     capturing = _is_stream_capturing()
     if _TUNED_LDG_SK1 is None and not capturing:
         init_fleet_invariant_ops(a.device)
 
-    M, K = a.shape
-    N = b_raw.shape[0] if b_transposed else b_raw.shape[1]
-    assert (b_raw.shape[1] if b_transposed else b_raw.shape[0]) == K
-    c = torch.empty((M, N), device=a.device, dtype=a.dtype)
+    use_caller_out = (
+        post_bias is None
+        and out is not None
+        and out.is_contiguous()
+        and out.shape == (M, N)
+        and out.dtype == a.dtype
+        and out.device == a.device
+    )
+    c = out if use_caller_out else torch.empty((M, N), device=a.device, dtype=a.dtype)
+    assert c is not None
     if M == 0 or N == 0:
+        if out is not None and c is not out:
+            out.copy_(c)
+            return out
         return c
 
     n_slabs, slab_tiles = canonical_slab_plan(K, N, CANONICAL_BK)
@@ -1268,22 +1330,31 @@ def _unified_gemm_dispatch(
         (not use_ieee_fp32)
         and (sm_num >= 90) and HAS_HOST_TMA
         and a.is_contiguous() and b_raw.is_contiguous() and c.is_contiguous()
+        and (c.data_ptr() % 16 == 0)
         and (K % 8 == 0) and (N % 8 == 0) and (M >= 64) and (N >= 64)
     )
 
+    def _finish(res_c: torch.Tensor) -> torch.Tensor:
+        if post_bias is not None:
+            res_c = (res_c.to(torch.float32) + post_bias.to(torch.float32)).to(a.dtype)
+        if out is not None and res_c is not out:
+            out.copy_(res_c)
+            return out
+        return res_c
+
     if n_slabs == 1:
         if tma_aligned:
-            _run_tma_n1(a, b_raw, c, bias, slab_tiles, b_transposed, num_sms, sm_num)
-            return c
+            _run_tma_n1(a, b_raw, c, fused_bias, slab_tiles, b_transposed, num_sms, sm_num)
+            return _finish(c)
     else:
         if tma_aligned:
             tiles_128 = ((M + 127) // 128) * ((N + 127) // 128)
             ws_bytes = n_slabs * ((M + 127) // 128) * 128 * N * 4
             if tiles_128 < num_sms and ws_bytes <= 16 * 1024 * 1024:
-                _run_2stg_tma_splitk(a, b_raw, c, bias, n_slabs, slab_tiles, b_transposed, sm_num)
-                return c
-            _run_large_narrow_tma(a, b_raw, c, bias, n_slabs, slab_tiles, b_transposed, num_sms, sm_num)
-            return c
+                _run_2stg_tma_splitk(a, b_raw, c, fused_bias, n_slabs, slab_tiles, b_transposed, sm_num)
+                return _finish(c)
+            _run_large_narrow_tma(a, b_raw, c, fused_bias, n_slabs, slab_tiles, b_transposed, num_sms, sm_num)
+            return _finish(c)
 
         est_tiles_64 = ((M + 63) // 64) * ((N + 63) // 64)
         ws_bytes = n_slabs * M * N * 4
@@ -1296,48 +1367,47 @@ def _unified_gemm_dispatch(
             tuner = _TUNED_SPLITK_FP32.get(cap) if use_ieee_fp32 else _TUNED_SPLITK.get(cap)
             if capturing or tuner is None:
                 _launch_splitk_direct(
-                    a, b_view, c, bias, ws, sem, n_slabs, slab_tiles, b_transposed, use_ieee_fp32,
+                    a, b_view, c, fused_bias, ws, sem, n_slabs, slab_tiles, b_transposed, use_ieee_fp32,
                     split_k=min(4, n_slabs),
                 )
-                return c
+                return _finish(c)
             grid = lambda META: (
                 ((M + META["BLOCK_M"] - 1) // META["BLOCK_M"]) * ((N + META["BLOCK_N"] - 1) // META["BLOCK_N"]),
                 META["SPLIT_K"],
             )
             tuner[grid](
-                a, b_view, c, bias if bias is not None else c, ws, sem,
+                a, b_view, c, fused_bias if fused_bias is not None else c, ws, sem,
                 M, N, K, n_slabs, slab_tiles,
                 _m_bucket(M), (N + 63) >> 6, (K + 63) >> 6, n_slabs,
                 a.stride(0), a.stride(1), b_view.stride(0), b_view.stride(1), c.stride(0), c.stride(1),
                 ws.stride(0), ws.stride(1), ws.stride(2),
-                B_K_CONTIG=b_transposed, HAS_BIAS=(bias is not None), USE_IEEE_FP32=use_ieee_fp32,
+                B_K_CONTIG=b_transposed, HAS_BIAS=(fused_bias is not None), USE_IEEE_FP32=use_ieee_fp32,
             )
-            return c
+            return _finish(c)
 
     # Universal LDG SlabFold-SK1 fallback (sm < 90, FP32, or small-M N_SLABS=1)
     b_view = b_raw.t() if b_transposed else b_raw
-    dummy_ws = torch.empty((1,), device=a.device, dtype=torch.float32)
-    dummy_sem = _get_stream_sem(a.device, 1)
+    dummy_ws, dummy_sem = _get_dummy_sk1_bufs(a.device, capturing)
     tuner = _TUNED_LDG_SK1_FP32 if use_ieee_fp32 else _TUNED_LDG_SK1
     if capturing or tuner is None:
         _launch_splitk_direct(
-            a, b_view, c, bias, dummy_ws, dummy_sem, n_slabs, slab_tiles, b_transposed, use_ieee_fp32,
+            a, b_view, c, fused_bias, dummy_ws, dummy_sem, n_slabs, slab_tiles, b_transposed, use_ieee_fp32,
             split_k=1,
         )
-        return c
+        return _finish(c)
     grid = lambda META: (
         ((M + META["BLOCK_M"] - 1) // META["BLOCK_M"]) * ((N + META["BLOCK_N"] - 1) // META["BLOCK_N"]),
         1,
     )
     tuner[grid](
-        a, b_view, c, bias if bias is not None else c, dummy_ws, dummy_sem,
+        a, b_view, c, fused_bias if fused_bias is not None else c, dummy_ws, dummy_sem,
         M, N, K, n_slabs, slab_tiles,
         _m_bucket(M), (N + 63) >> 6, (K + 63) >> 6, n_slabs,
         a.stride(0), a.stride(1), b_view.stride(0), b_view.stride(1), c.stride(0), c.stride(1),
         0, 0, 0,
-        B_K_CONTIG=b_transposed, HAS_BIAS=(bias is not None), USE_IEEE_FP32=use_ieee_fp32,
+        B_K_CONTIG=b_transposed, HAS_BIAS=(fused_bias is not None), USE_IEEE_FP32=use_ieee_fp32,
     )
-    return c
+    return _finish(c)
 
 
 __all__ = [

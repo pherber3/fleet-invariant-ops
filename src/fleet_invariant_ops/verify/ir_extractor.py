@@ -16,17 +16,14 @@ directly into typed F2 linear layouts and reduction schedules:
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
-from pathlib import Path
+from dataclasses import dataclass
 import re
-import sys
-from typing import Any, Literal, Optional, Sequence
+from typing import Optional
 
 from .f2_flag_algebra import (
     LinearLayout,
     ReductionStage,
     TypedReductionSchedule,
-    check_schedule_equivalence,
 )
 
 

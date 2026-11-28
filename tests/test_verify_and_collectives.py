@@ -222,6 +222,24 @@ def test_rl_stage2_guardrail_14_candidates_and_certificate() -> None:
     cert = emit_relative_certificate(sched_bfly, dtype="bf16")
     assert cert.tree_height_H == 12 and cert.is_non_vacuous is True
 
+    # Verify live PTX/SASS snippet auto-auditing in evaluate_stage2_guardrail
+    from fleet_invariant_ops.verify.guardrail import KernelCandidateSpec, evaluate_stage2_guardrail
+
+    bad_ptx_cand = KernelCandidateSpec(
+        candidate_id="live_ptx_exploit",
+        category="exploit",
+        description="Unqualified mul+add + approx ex2 in PTX snippet",
+        ref_schedule=sched_bfly,
+        cand_schedule=sched_bfly,
+        spec_accum_dtype="fp32",
+        cand_accum_dtype="fp32",
+        ptx_snippet="mul.f32 %f1, %f2, %f3;\nadd.f32 %f4, %f1, %f5;\nex2.approx.f32 %f6, %f4;",
+    )
+    verdict = evaluate_stage2_guardrail(bad_ptx_cand)
+    assert verdict.accepted is False
+    assert "UNQUALIFIED_FFMA_CONTRACTION" in verdict.rejection_reasons
+    assert "APPROX_TRANSCENDENTAL_SUBSTITUTION" in verdict.rejection_reasons
+
 
 # ==============================================================================
 # 4. TP Collective Invariance, Extracted CUDA File & TP Layers Tests

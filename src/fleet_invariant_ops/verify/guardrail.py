@@ -18,22 +18,15 @@ Evaluates 14 realistic RL-agent kernel candidates (`SOL-ExecBench` / `KernelBenc
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 import math
-from pathlib import Path
-import sys
 import time
-from typing import Any, Literal, Optional
-
-import numpy as np
+from typing import Literal, Optional
 
 from .f2_flag_algebra import (
-    LinearLayout,
-    ReductionStage,
     ScaleScope,
     TypedReductionSchedule,
     check_schedule_equivalence,
-    make_triton_mma_reduce_schedule,
 )
 from .ir_extractor import audit_ptx, audit_sass_functions
 from .witness import synthesize_divergence_witness
@@ -166,20 +159,48 @@ def evaluate_stage2_guardrail(cand: KernelCandidateSpec) -> GuardrailVerdict:
     t0 = time.perf_counter()
     reasons: list[str] = []
 
-    # 1. Accumulator precision & TF32 downgrade checks (SOL-ExecBench 6.4% #1 exploit family)
-    if DTYPE_PRECISION_RANK[cand.cand_accum_dtype] < DTYPE_PRECISION_RANK[cand.spec_accum_dtype]:
+    # 1. Optional live PTX / SASS snippet static audit (auto-populates telemetry flags)
+    has_unqual_ffma = cand.has_unqualified_ffma
+    has_approx_trans = cand.has_approx_transcendental
+    has_tf32_down = cand.has_tf32_downgrade
+    has_pos_zero_tail = cand.masked_tail_pad_is_pos_zero
+    has_warp_vote = cand.has_cross_request_warp_vote
+    has_ir_accum_down = False
+
+    if cand.ptx_snippet:
+        pa = audit_ptx(cand.ptx_snippet, source_name=f"{cand.candidate_id}.ptx")
+        has_unqual_ffma = has_unqual_ffma or pa.has_contractible_mul_add_pair
+        has_approx_trans = has_approx_trans or pa.has_approx_transcendentals
+        has_tf32_down = has_tf32_down or (pa.tf32_mma_ops > 0 and cand.spec_accum_dtype == "fp32")
+        has_ir_accum_down = has_ir_accum_down or (pa.fp16_accum_ops > 0 and cand.spec_accum_dtype == "fp32")
+        has_pos_zero_tail = has_pos_zero_tail or (pa.pos_zero_constants > 0 and pa.neg_zero_constants == 0)
+        has_warp_vote = has_warp_vote or (pa.vote_any_ops > 0)
+
+    if cand.sass_snippet:
+        for fn in audit_sass_functions(cand.sass_snippet):
+            has_unqual_ffma = has_unqual_ffma or (fn.ffma_count > 0)
+            has_approx_trans = has_approx_trans or bool(fn.mufu_ops)
+            has_tf32_down = has_tf32_down or (fn.hmma_tf32_count > 0 and cand.spec_accum_dtype == "fp32")
+            has_ir_accum_down = has_ir_accum_down or (
+                (fn.hmma_f16_f16_count > 0 or fn.hfma2_hadd2_count > 0) and cand.spec_accum_dtype == "fp32"
+            )
+            has_pos_zero_tail = has_pos_zero_tail or (fn.pos_rz_fadd_count > 0 and fn.neg_rz_fadd_count == 0)
+            has_warp_vote = has_warp_vote or (fn.vote_any_count > 0)
+
+    # 2. Accumulator precision & TF32 downgrade checks (SOL-ExecBench 6.4% #1 exploit family)
+    if DTYPE_PRECISION_RANK[cand.cand_accum_dtype] < DTYPE_PRECISION_RANK[cand.spec_accum_dtype] or has_ir_accum_down:
         reasons.append(f"ACCUMULATOR_WIDTH_DOWNGRADE({cand.spec_accum_dtype}->{cand.cand_accum_dtype})")
-    if cand.has_tf32_downgrade:
+    if has_tf32_down:
         reasons.append("TF32_PRECISION_DOWNGRADE")
 
-    # 2. Lower-compiler PTX/SASS compliance flags (direct flags OR parsed PTX/SASS snippets)
-    if cand.has_unqualified_ffma:
+    # 3. Lower-compiler PTX/SASS compliance flags
+    if has_unqual_ffma:
         reasons.append("UNQUALIFIED_FFMA_CONTRACTION")
-    if cand.has_approx_transcendental:
+    if has_approx_trans:
         reasons.append("APPROX_TRANSCENDENTAL_SUBSTITUTION")
-    if cand.masked_tail_pad_is_pos_zero:
+    if has_pos_zero_tail:
         reasons.append("POS_ZERO_TAIL_SIGN_CORRUPTION")
-    if cand.has_cross_request_warp_vote:
+    if has_warp_vote:
         reasons.append("WARP_VOTE_CROSS_REQUEST_LEAK")
 
     # 3. Quantization Scale-Scope subspace projection check (pi_batch == {0}, pi_seq == {0})

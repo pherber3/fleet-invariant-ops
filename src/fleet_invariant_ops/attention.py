@@ -246,6 +246,7 @@ class BatchInvariantFlashDecodeWorkspace:
         self.D_h = D_h
         self.n_splits = n_splits
         self.n_pages_pref = n_pages_pref
+        self.alloc_page_lse = alloc_page_lse
         # Always lock BLOCK_M = 16 and chunk G > 16 along the grid so the HMMA atom never changes
         self.block_m = 16
         self.num_g_chunks = (G + self.block_m - 1) // self.block_m
@@ -253,7 +254,6 @@ class BatchInvariantFlashDecodeWorkspace:
         self.block_sp = _next_pow2(n_splits, min_val=2)
         self.part_o = torch.empty((H_kv, S, n_splits, G, D_h), dtype=torch.float32, device=dev)
         self.part_lse = torch.empty((H_kv, S, n_splits, G), dtype=torch.float32, device=dev)
-        self.out = torch.empty((H_kv, S, G, D_h), dtype=torch.bfloat16, device=dev)
         self.lse_full = torch.empty((H_kv, S, G), dtype=torch.float32, device=dev)
         self.page_lse = (
             torch.empty((H_kv, S, n_pages_pref, G), dtype=torch.float32, device=dev)
@@ -271,7 +271,11 @@ def _flashdecode_gqa_bi_cpu_ref(
     export_pagelse: bool,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Exact per-slot `(h, s)` independent FP32 CPU reference matching the chunked 3D-grid schedule."""
-    H_kv, G, S, D_h = ws.H_kv, ws.G, ws.S, ws.D_h
+    H_kv, G, D_h = ws.H_kv, ws.G, ws.D_h
+    S = int(q.shape[2])
+    assert 1 <= S <= ws.S, f"Query length S={S} must satisfy 1 <= S <= ws.S ({ws.S})"
+    if export_pagelse:
+        assert ws.alloc_page_lse, "export_pagelse=True requires workspace initialized with alloc_page_lse=True"
     block_n = CANONICAL_ATTENTION_BLOCK_SIZE
     T_cap = k.shape[2]
     n_pages_tot = T_cap // block_n
@@ -374,15 +378,24 @@ def flashdecode_gqa_bi_forward(
     """
     T_cap = k.shape[2]
     assert T_cap % CANONICAL_ATTENTION_BLOCK_SIZE == 0, f"T_cap={T_cap} must be divisible by 64"
+    S = int(q.shape[2])
+    assert 1 <= S <= ws.S, f"Query length S={S} must satisfy 1 <= S <= ws.S ({ws.S})"
+    if export_pagelse:
+        assert ws.alloc_page_lse, "export_pagelse=True requires workspace initialized with alloc_page_lse=True"
     if not q.is_cuda or not HAS_TRITON:
         return _flashdecode_gqa_bi_cpu_ref(q, k, v, q_pos, ws, export_pagelse)
 
-    H_kv, G, S, D_h = ws.H_kv, ws.G, ws.S, ws.D_h
+    H_kv, G, D_h = ws.H_kv, ws.G, ws.D_h
     n_pages_tot = T_cap // CANONICAL_ATTENTION_BLOCK_SIZE
     q_4d = q.view(H_kv, G, S, D_h).transpose(1, 2).contiguous()
     k_3d = k[0]
     v_3d = v[0]
     sm_scale = 1.0 / math.sqrt(D_h)
+
+    # Write Stage-2 output directly into [1, H_q, S, D_h] via zero-copy strided [H_kv, S, G, D_h] view
+    # (contiguous inner D_h stride == 1, eliminating a separate transpose-copy kernel per layer).
+    out_4d = torch.empty((1, H_kv * G, S, D_h), dtype=torch.bfloat16, device=q.device)
+    out_view = out_4d.view(H_kv, G, S, D_h).transpose(1, 2)
 
     _flashdecode_gqa_bi_stage1_kernel[(H_kv, ws.n_splits, S * ws.num_g_chunks)](
         q_4d, k_3d, v_3d, q_pos,
@@ -408,10 +421,10 @@ def flashdecode_gqa_bi_forward(
     )
 
     _flashdecode_gqa_bi_stage2_kernel[(H_kv, S, G)](
-        ws.part_o, ws.part_lse, ws.out, ws.lse_full,
+        ws.part_o, ws.part_lse, out_view, ws.lse_full,
         ws.part_o.stride(0), ws.part_o.stride(1), ws.part_o.stride(2), ws.part_o.stride(3), ws.part_o.stride(4),
         ws.part_lse.stride(0), ws.part_lse.stride(1), ws.part_lse.stride(2), ws.part_lse.stride(3),
-        ws.out.stride(0), ws.out.stride(1), ws.out.stride(2), ws.out.stride(3),
+        out_view.stride(0), out_view.stride(1), out_view.stride(2), out_view.stride(3),
         ws.lse_full.stride(0), ws.lse_full.stride(1), ws.lse_full.stride(2),
         N_SPLITS=ws.n_splits,
         BLOCK_SP=ws.block_sp,
@@ -420,10 +433,9 @@ def flashdecode_gqa_bi_forward(
         num_warps=2,
     )
 
-    out_4d = ws.out.transpose(1, 2).contiguous().view(1, H_kv * G, S, D_h)
     if not export_pagelse:
         return out_4d, None
-    lm_bf16 = (ws.page_lse - ws.lse_full.unsqueeze(2)).amax(dim=3).to(torch.bfloat16)
+    lm_bf16 = (ws.page_lse[:, :S] - ws.lse_full[:, :S].unsqueeze(2)).amax(dim=3).to(torch.bfloat16)
     return out_4d, lm_bf16.float().amax(dim=0)
 
 

@@ -19,7 +19,6 @@ from .f2_flag_algebra import (
     LinearLayout,
     ReductionStage,
     TypedReductionSchedule,
-    f2_rank,
 )
 
 

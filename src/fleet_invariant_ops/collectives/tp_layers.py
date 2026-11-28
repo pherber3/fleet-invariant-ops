@@ -251,24 +251,34 @@ class RowParallelLinear(nn.Module):
         folded = canonical_butterfly_fold_slabs(slabs, out_dtype=torch.float32)
         return folded.view(*orig_shape[:-1], self.out_features)
 
-    def forward(
+    def reduce_partial(
         self,
-        x_shard: torch.Tensor,
+        partial_f32: torch.Tensor,
+        out_dtype: torch.dtype,
         skip_allreduce: bool = False,
     ) -> torch.Tensor:
-        partial_f32 = self.forward_local_partial_fp32(x_shard)
+        """Complete inter-rank butterfly AllReduce (if ``tp_size > 1``) + optional bias + cast."""
         if skip_allreduce or self.tp_size == 1:
             out_f32 = partial_f32
         elif self.oneshot is not None:
-            out = self.oneshot.allreduce(partial_f32, out_dtype=torch.float32)
-            out_f32 = out
+            if self.bias is None:
+                return self.oneshot.allreduce(partial_f32, out_dtype=out_dtype)
+            out_f32 = self.oneshot.allreduce(partial_f32, out_dtype=torch.float32)
         else:
             out_f32 = canonical_nvlink_butterfly_allreduce_fp32(
                 partial_f32, group=self.group, algo=self.collective_algo
             )
         if self.bias is not None:
             out_f32 = out_f32 + self.bias.float()
-        return out_f32.to(x_shard.dtype)
+        return out_f32.to(out_dtype)
+
+    def forward(
+        self,
+        x_shard: torch.Tensor,
+        skip_allreduce: bool = False,
+    ) -> torch.Tensor:
+        partial_f32 = self.forward_local_partial_fp32(x_shard)
+        return self.reduce_partial(partial_f32, out_dtype=x_shard.dtype, skip_allreduce=skip_allreduce)
 
 
 class CanonicalTPTransformerBlock(nn.Module):
@@ -403,27 +413,8 @@ class CanonicalTPTransformerBlock(nn.Module):
         act = (F.silu(gate) * up).to(x.dtype)
         return self.wdown.forward_local_partial_fp32(act)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, skip_allreduce: bool = False) -> torch.Tensor:
         o_part = self.forward_attention_partial_fp32(x)
-        if self.tp_size > 1:
-            if self.wo.oneshot is not None:
-                o_full = self.wo.oneshot.allreduce(o_part, out_dtype=x.dtype)
-            else:
-                o_full = canonical_nvlink_butterfly_allreduce_fp32(
-                    o_part, group=self.wo.group, algo=self.wo.collective_algo
-                ).to(x.dtype)
-        else:
-            o_full = o_part.to(x.dtype)
-        x = x + o_full
-
+        x = x + self.wo.reduce_partial(o_part, out_dtype=x.dtype, skip_allreduce=skip_allreduce)
         d_part = self.forward_ffn_partial_fp32(x)
-        if self.tp_size > 1:
-            if self.wdown.oneshot is not None:
-                d_full = self.wdown.oneshot.allreduce(d_part, out_dtype=x.dtype)
-            else:
-                d_full = canonical_nvlink_butterfly_allreduce_fp32(
-                    d_part, group=self.wdown.group, algo=self.wdown.collective_algo
-                ).to(x.dtype)
-        else:
-            d_full = d_part.to(x.dtype)
-        return x + d_full
+        return x + self.wdown.reduce_partial(d_part, out_dtype=x.dtype, skip_allreduce=skip_allreduce)

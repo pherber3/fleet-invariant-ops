@@ -23,7 +23,7 @@ def _bit_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
 
 
 def _device() -> torch.device:
-    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return torch.device(f"cuda:{torch.cuda.current_device()}" if torch.cuda.is_available() else "cpu")
 
 
 def test_lazy_import_does_not_eagerly_load_verify() -> None:
@@ -177,6 +177,17 @@ def test_zero_copy_transposed_mm_matches_linear_bit_exact() -> None:
         assert _bit_equal(y_mm, y_lin)
         assert _bit_equal(y_mm[:1], y_mm_solo)
 
+        bias_1d = torch.randn((128,), dtype=torch.bfloat16, device=dev)
+        y_addmm = torch.addmm(bias_1d, x, w.t())
+        y_lin_b = F.linear(x, w, bias_1d)
+        assert _bit_equal(y_addmm, y_lin_b)
+        assert _bit_equal(y_addmm[:1], torch.addmm(bias_1d, x[:1], w.t()))
+
+        bias_2d = torch.randn((64, 128), dtype=torch.bfloat16, device=dev)
+        y_addmm_2d = torch.addmm(bias_2d, x, w.t())
+        y_addmm_2d_solo = torch.addmm(bias_2d[:1], x[:1], w.t())
+        assert _bit_equal(y_addmm_2d[:1], y_addmm_2d_solo)
+
 
 def test_attention_non_pow2_dh_nsplits_and_mqa_g32() -> None:
     """`attention.py` must handle D_h=96, N_SPLITS=3, and MQA G=32 with 0 bit flips between S=1 and S=6."""
@@ -202,11 +213,17 @@ def test_attention_non_pow2_dh_nsplits_and_mqa_g32() -> None:
     assert plse6 is not None and plse6.shape == (6, 4)
 
     for s in range(6):
+        # Verify BOTH a dedicated S=1 workspace AND dynamic 1 <= S <= ws.S single-workspace reuse!
         out1, plse1 = flashdecode_gqa_bi_forward(
             q_s6[:, :, s:s + 1, :].contiguous(), k, v, q_pos_s6[s:s + 1], ws1, export_pagelse=True
         )
+        out1_reuse, plse1_reuse = flashdecode_gqa_bi_forward(
+            q_s6[:, :, s:s + 1, :].contiguous(), k, v, q_pos_s6[s:s + 1], ws6, export_pagelse=True
+        )
         assert _bit_equal(out1[:, :, 0, :], out6[:, :, s, :])
+        assert _bit_equal(out1_reuse[:, :, 0, :], out6[:, :, s, :])
         assert plse1 is not None and _bit_equal(plse1[0], plse6[s])
+        assert plse1_reuse is not None and _bit_equal(plse1_reuse[0], plse6[s])
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for CUDAGraph & multi-stream tests")

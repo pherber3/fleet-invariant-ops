@@ -13,7 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import struct
 import time
-from typing import Callable, Iterable, Literal, Optional, Sequence
+from typing import Literal, Optional, Sequence
 
 import numpy as np
 import torch

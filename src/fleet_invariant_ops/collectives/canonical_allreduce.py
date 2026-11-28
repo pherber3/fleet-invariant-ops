@@ -11,11 +11,13 @@ plus canonical FP32 ``.rn`` slab-folding operators.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Literal, Optional, Sequence
+from typing import Literal, Sequence
 
 import torch
 import torch.distributed as dist
 
+from ..gemm import HAS_TRITON
+from ..slab_plan import CANONICAL_BK
 from ..verify.f2_flag_algebra import (
     LinearLayout,
     ReductionStage,
@@ -141,31 +143,11 @@ def make_distributed_tp_schedule(
     )
 
 
-CANONICAL_BK: int = 64
-
-try:
+if HAS_TRITON:
     import triton
     import triton.language as tl
 
-    HAS_TRITON: bool = True
-except ImportError:
-    triton = None  # type: ignore[assignment]
-    tl = None  # type: ignore[assignment]
-    HAS_TRITON = False
-
-
-if HAS_TRITON:
-
-    @triton.jit
-    def _fadd_rn(a, b):
-        return tl.inline_asm_elementwise(
-            "add.rn.f32 $0, $1, $2;",
-            "=f,f,f",
-            args=[a, b],
-            dtype=tl.float32,
-            is_pure=True,
-            pack=1,
-        )
+    from ..gemm import _fadd_rn
 
     @triton.jit
     def _fadd_rn_vec_kernel(a_ptr, b_ptr, out_ptr, n_elems, BLOCK_E: tl.constexpr):

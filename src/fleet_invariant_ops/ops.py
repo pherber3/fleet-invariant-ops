@@ -73,7 +73,7 @@ def batch_invariant_bmm(b1: torch.Tensor, b2: torch.Tensor) -> torch.Tensor:
     assert B == B2 and K == K2, f"incompatible bmm shapes {tuple(b1.shape)} vs {tuple(b2.shape)}"
     out = torch.empty((B, M, N), device=b1.device, dtype=b1.dtype)
     for i in range(B):
-        out[i] = _unified_gemm_dispatch(b1[i], b2[i], b_transposed=False)
+        _unified_gemm_dispatch(b1[i], b2[i], b_transposed=False, out=out[i])
     return out
 
 
@@ -86,18 +86,23 @@ def batch_invariant_addmm(
     alpha: float | int = 1,
 ) -> torch.Tensor:
     """Batch- and fleet-invariant `beta * bias + alpha * (mat1 @ mat2)`."""
-    if not mat1.is_cuda or not HAS_TRITON or mat1.dtype not in (torch.bfloat16, torch.float16, torch.float32):
-        return _cpu_canonical_gemm(
-            mat1, mat2, b_transposed=False, bias=bias, alpha=float(alpha), beta=float(beta)
-        )
-    if float(alpha) == 1.0 and float(beta) == 1.0 and bias.ndim == 1 and bias.shape[0] == mat2.shape[1]:
+    a_val = float(alpha)
+    b_val = float(beta)
+    if a_val == 1.0 and b_val == 1.0:
         return _unified_gemm_dispatch(mat1, mat2, b_transposed=False, bias=bias)
+    if not mat1.is_cuda or not HAS_TRITON or mat1.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        b_trans = False
+        m2 = mat2
+        if not m2.is_contiguous() and m2.ndim == 2 and m2.t().is_contiguous():
+            m2 = m2.t()
+            b_trans = True
+        return _cpu_canonical_gemm(mat1, m2, b_transposed=b_trans, bias=bias, alpha=a_val, beta=b_val)
     mm_out = _unified_gemm_dispatch(mat1, mat2, b_transposed=False, bias=None).to(torch.float32)
-    if float(alpha) != 1.0:
-        mm_out = mm_out * float(alpha)
+    if a_val != 1.0:
+        mm_out = mm_out * a_val
     b_f32 = bias.to(torch.float32)
-    if float(beta) != 1.0:
-        b_f32 = b_f32 * float(beta)
+    if b_val != 1.0:
+        b_f32 = b_f32 * b_val
     return (mm_out + b_f32).to(mat1.dtype)
 
 

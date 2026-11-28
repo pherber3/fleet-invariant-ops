@@ -25,29 +25,20 @@ that deterministically triggers nonzero ULP divergence on run #1:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
-import sys
 import time
-from typing import Any, Literal, Optional, Sequence
+from typing import Literal, Optional, Sequence
 
-import numpy as np
 import torch
 
 from .f2_flag_algebra import (
     TypedReductionSchedule,
     check_schedule_equivalence,
-    enumerate_agl_schedules,
-    enumerate_gl_f2,
     f2_matvec,
-    f2_rref_basis,
-    f2_solve_transition,
     f32_to_u32,
-    is_unit_upper_triangular_f2,
-    max_ulp_diff_f32,
     raw_bits_tensor,
-    schedule_permutation,
-    tcgen05_mma_oracle_u32,
+    u32_to_f32,
 )
+from .oracles import tcgen05_mma_oracle_u32
 
 
 @dataclass(frozen=True)
@@ -144,7 +135,7 @@ def eval_schedule_on_witness(
             ab_format="bf16" if witness.dtype == "bf16" else "tf32",
             d_carry=st.d_carry,
         )
-        return bits, float(np.uint32(bits).view(np.float32))
+        return bits, u32_to_f32(bits)
 
     dt = torch.bfloat16 if witness.dtype == "bf16" else torch.float32
     x = witness.to_tensor(dt)
