@@ -2,8 +2,7 @@
 Exhaustive Divergence Witness & 14-Candidate RL Kernel Guardrail Benchmark Suites
 =================================================================================
 
-Standalone benchmark harnesses moved out of ``fleet_invariant_ops.verify`` so the
-library subpackage remains pure and lightweight:
+Provides:
   - :func:`run_exhaustive_witness_benchmark` (100% 1-shot algebraic witness hit rate
     across ``AGL_2(F2)`` & ``AGL_3(F2)`` cosets)
   - :func:`build_14_candidate_suite` & :func:`run_rl_guardrail_benchmark`
@@ -31,7 +30,7 @@ from fleet_invariant_ops.verify import (
     check_schedule_equivalence,
     enumerate_agl_schedules,
     eval_schedule_on_witness,
-    evaluate_stage2_guardrail,
+    evaluate_kernel_guardrail,
     f2_matvec,
     is_unit_upper_triangular_f2,
     make_triton_mma_reduce_schedule,
@@ -463,7 +462,7 @@ def run_rl_guardrail_benchmark() -> dict[str, Any]:
 
     # Warmup pass
     for c in suite:
-        evaluate_stage2_guardrail(c)
+        evaluate_kernel_guardrail(c)
 
     verdicts: list[GuardrailVerdict] = []
     per_cand_medians_us: list[float] = []
@@ -472,7 +471,7 @@ def run_rl_guardrail_benchmark() -> dict[str, Any]:
         times: list[float] = []
         last_v: GuardrailVerdict | None = None
         for _ in range(200):
-            last_v = evaluate_stage2_guardrail(c)
+            last_v = evaluate_kernel_guardrail(c)
             times.append(last_v.check_latency_us)
         assert last_v is not None
         med_us = round(float(np.median(times)), 3)

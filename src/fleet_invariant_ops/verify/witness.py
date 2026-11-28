@@ -1,5 +1,5 @@
 r"""
-Extension E1.2: Constructive <5 us Divergence Witness Generator (`divergence_witness.py`).
+Constructive <5 us Divergence Witness Generator (`witness.py`).
 
 Given ANY two non-equivalent TypedReductionSchedules (S1, S2) (`check_schedule_equivalence == False`),
 constructively synthesizes in <5 us (zero random fuzzing, zero Z3 bit-blasting) a minimal

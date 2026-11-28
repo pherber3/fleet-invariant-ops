@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fleet-invariant-ops"
-version = "0.5.2"
+version = "0.1.0"
 description = "Hardware-agnostic, bit-exact batch- and fleet-invariant GPU operators, F2 reduction-schedule verification, and canonical NVLink collectives."
 readme = "README.md"
 license = { text = "MIT" }

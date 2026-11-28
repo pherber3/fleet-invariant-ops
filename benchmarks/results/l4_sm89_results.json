@@ -13,7 +13,7 @@
     "sustained_hbm_copy_gbs": 239.62,
     "cublas_4096_bf16_tflops": 76.09
   },
-  "universal_init": {
+  "fleet_invariant_init": {
     "silicon_probe": {
       "device": "NVIDIA L4",
       "compute_capability": "sm_89",

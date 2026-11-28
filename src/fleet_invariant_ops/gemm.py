@@ -1,7 +1,7 @@
 """
 Batch- & Fleet-Invariant GPU GEMM Kernels & Dispatch (`gemm.py`).
 
-Unifies:
+Implements:
   - Import-time silicon MMA atom partitioner (`discover_silicon_atom_cosets`)
   - Atomic-compile Blackwell `sm_100a` `tcgen05_continuous_slabfold.cu` loader
   - All 5 zero-spill GPU GEMM paths (`BF16`, `FP16`, and IEEE `FP32` on CUDA):
@@ -36,7 +36,7 @@ import torch
 from .slab_plan import (
     CANONICAL_BK,
     canonical_slab_plan,
-    filter_v5_configs,
+    filter_coset_configs,
     make_adversarial_probe_tensors,
 )
 
@@ -84,7 +84,7 @@ def _cpu_canonical_gemm(
 
     a_np = a.detach().cpu().to(torch.float32).contiguous().numpy()
     b_np = (
-        b_raw.detach().cpu().to(torch.float32).contiguous().numpy().T
+        np.ascontiguousarray(b_raw.detach().cpu().to(torch.float32).contiguous().numpy().T)
         if b_transposed
         else b_raw.detach().cpu().to(torch.float32).contiguous().numpy()
     )
@@ -594,7 +594,7 @@ def _autotune_cached(
     fallback: Any,
 ) -> Any:
     """
-    Consolidated CUDAGraph-safe autotuner helper.
+    CUDAGraph-safe kernel autotuner.
 
     During `torch.cuda.CUDAGraph` capture (`is_current_stream_capturing() == True`),
     NEVER records `cuda.Event`s or calls `torch.cuda.synchronize()` — deterministically
@@ -900,7 +900,7 @@ def init_fleet_invariant_ops(device: torch.device | str = "cuda") -> dict[str, A
         triton.Config({"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 64, "SPLIT_K": 1, "GROUP_M": 8, "EVICT_B": 0}, num_warps=8, num_stages=3),
         triton.Config({"BLOCK_M": 128, "BLOCK_N": 256, "BLOCK_K": 64, "SPLIT_K": 1, "GROUP_M": 8, "EVICT_B": 0}, num_warps=8, num_stages=3),
     ]
-    ldg_valid, ldg_meta = filter_v5_configs(
+    ldg_valid, ldg_meta = filter_coset_configs(
         ldg_raw, n_slabs_cap=1, allowed_atom_class=dom_atom, atom_class_by_key=atom_map
     )
     _TUNED_LDG_SK1 = triton.autotune(
@@ -953,7 +953,7 @@ def init_fleet_invariant_ops(device: torch.device | str = "cuda") -> dict[str, A
                 triton.Config({"BLOCK_M": 32, "BLOCK_N": 64, "BLOCK_K": 64, "SPLIT_K": 16, "GROUP_M": 1, "EVICT_B": 1}, num_warps=4, num_stages=3),
                 triton.Config({"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 64, "SPLIT_K": 16, "GROUP_M": 1, "EVICT_B": 1}, num_warps=4, num_stages=3),
             ])
-        valid_sk, sk_meta = filter_v5_configs(
+        valid_sk, sk_meta = filter_coset_configs(
             raw_sk, n_slabs_cap=cap, allowed_atom_class=dom_atom, atom_class_by_key=atom_map
         )
         _TUNED_SPLITK[cap] = triton.autotune(

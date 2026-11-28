@@ -1360,12 +1360,3 @@ def schedule_permutation(sched: TypedReductionSchedule) -> tuple[int, ...]:
     """Return ordered tuple (k(0), k(1), ..., k(2^d - 1)) of logical indices for a d_out=0 schedule."""
     d = sched.layout.d_red
     return tuple(sched.layout.eval_red(u) for u in range(1 << d))
-
-
-def __getattr__(name: str):
-    """Lazily re-export moved oracle symbols for backwards compatibility."""
-    if name in ("enumerate_gl_f2", "enumerate_agl_schedules", "tcgen05_mma_oracle_u32"):
-        from . import oracles
-
-        return getattr(oracles, name)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

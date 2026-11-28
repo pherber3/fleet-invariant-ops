@@ -1,8 +1,8 @@
 {
-  "deliverable": "Extension_E1_Formal_Verification_Guardrail_and_TP_Collectives",
+  "benchmark": "formal_verification_guardrail_and_tp_collectives",
   "execution_mode": "100%_local_cpu",
   "total_wall_time_s": 5.455,
-  "part_1_ir_schedule_extractor": {
+  "part_1_ir_extractor": {
     "flag_algebra_triton_headers": {
       "source_file": "triton_bm16_64_128_ttgir_and_sass.txt",
       "parsed_headers": {

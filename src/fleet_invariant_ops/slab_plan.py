@@ -5,7 +5,7 @@ Defines:
   - `CANONICAL_BK = 64`
   - `canonical_slab_plan(K, N)` — purely a function of `(K, N)` (never batch size `M`,
     never `num_sms`), guaranteeing bit-exact cross-chip (`H100 == H200 == B200`) parity.
-  - `build_coset_schedule(...)` and `filter_v5_configs(...)` (`filter_coset_configs`),
+  - `build_coset_schedule(...)` and `filter_coset_configs(...)`,
     which lazily import `fleet_invariant_ops.verify.f2_flag_algebra` so package import
     incurs zero eager verification-stack overhead.
   - `make_adversarial_probe_tensors(...)` for silicon MMA atom coset discovery.
@@ -74,7 +74,7 @@ def build_coset_schedule(
                     ReductionStage("Comb", tuple(1 << (d_cta + i) for i in range(d_bk, d_iter))),
                     ReductionStage("Comb", tuple(1 << i for i in range(d_cta))),
                 ],
-                name=f"v5_n1_bk{block_k}_sk{split_k}",
+                name=f"coset_n1_bk{block_k}_sk{split_k}",
             )
             return sched, atom_tag
         hw_dims = {"Reg": 0, "Thr": 0, "Wrp": 0, "CTA_K": 0, "Iter_K": k_bits_total}
@@ -87,7 +87,7 @@ def build_coset_schedule(
                 ReductionStage("Comb", tuple(1 << i for i in range(d_bk))),
                 ReductionStage("Comb", tuple(1 << i for i in range(d_bk, k_bits_total))),
             ],
-            name=f"v5_n1_bk{block_k}_sk1",
+            name=f"coset_n1_bk{block_k}_sk1",
         )
         return sched, atom_tag
 
@@ -126,10 +126,10 @@ def build_coset_schedule(
     if d_slab_inner > d_bk:
         stages.append(ReductionStage("Comb", tuple(1 << (iter_lo + i) for i in range(d_bk, d_slab_inner))))
     stages.append(ReductionStage("Comb", tuple(slab_basis)))
-    return TypedReductionSchedule(lay, stages, name=f"v5_n{n_slabs_cap}_bk{block_k}_sk{split_k}"), atom_tag
+    return TypedReductionSchedule(lay, stages, name=f"coset_n{n_slabs_cap}_bk{block_k}_sk{split_k}"), atom_tag
 
 
-def filter_v5_configs(
+def filter_coset_configs(
     raw_configs: Sequence[Any],
     n_slabs_cap: int,
     allowed_atom_class: str | None = None,
@@ -179,9 +179,6 @@ def filter_v5_configs(
     }
 
 
-filter_coset_configs = filter_v5_configs
-
-
 def make_adversarial_probe_tensors(device: torch.device | str = "cpu") -> tuple[torch.Tensor, torch.Tensor]:
     """Build deterministic adversarial BF16 tensors sensitive to MMA atom truncation/order."""
     gen = torch.Generator(device="cpu").manual_seed(20261128)
@@ -211,6 +208,5 @@ __all__ = [
     "build_coset_schedule",
     "canonical_slab_plan",
     "filter_coset_configs",
-    "filter_v5_configs",
     "make_adversarial_probe_tensors",
 ]

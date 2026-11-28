@@ -9,7 +9,6 @@ Provides:
     `set_batch_invariant_mode`, `enable_batch_invariant_mode`, `disable_batch_invariant_mode`,
     `is_batch_invariant_mode_enabled` (preserving native PyTorch autograd across `F.linear`,
     `torch.mm`, `torch.addmm`, `torch.bmm`, `F.log_softmax`, `torch.mean`, and `F.rms_norm`!).
-  - Full backwards-compatible re-exports from `slab_plan.py`, `gemm.py`, and `reductions.py`.
 """
 
 from __future__ import annotations
@@ -39,7 +38,6 @@ from .slab_plan import (
     build_coset_schedule,
     canonical_slab_plan,
     filter_coset_configs,
-    filter_v5_configs,
     make_adversarial_probe_tensors,
 )
 
@@ -241,9 +239,6 @@ def set_batch_invariant_mode(enabled: bool = True) -> Iterator[None]:
             disable_batch_invariant_mode()
 
 
-set_fleet_invariant_mode = set_batch_invariant_mode
-
-
 __all__ = [
     "CANONICAL_BK",
     "HAS_HOST_TMA",
@@ -261,10 +256,8 @@ __all__ = [
     "discover_silicon_atom_cosets",
     "enable_batch_invariant_mode",
     "filter_coset_configs",
-    "filter_v5_configs",
     "init_fleet_invariant_ops",
     "is_batch_invariant_mode_enabled",
     "make_adversarial_probe_tensors",
     "set_batch_invariant_mode",
-    "set_fleet_invariant_mode",
 ]

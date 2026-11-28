@@ -9,7 +9,7 @@ captureable):
 - Allocates double-buffered (`2 x 16 MB`) P2P buffers + per-block monotonic epoch
   flags, exchanged once at init via `cudaIpcGetMemHandle` / `cudaIpcOpenMemHandle`
   + `cudaDeviceEnablePeerAccess`.
-- **Fixed-Grid Lockstep Epoch (Mixed-Size Barrierless Safety Fix)**:
+- **Fixed-Grid Lockstep Epoch**:
   Always launches a fixed grid of `MAX_BLOCKS = 128` CTAs on every call so that
   **every** CTA `bid in [0, MAX_BLOCKS)` advances `dev_block_epoch[bid]` in strict
   lockstep on every invocation — even on arbitrary mixed-size back-to-back streams
@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import hashlib
 import os
 import subprocess
 import tempfile
@@ -49,9 +50,9 @@ ONESHOT_CROSSOVER_BYTES: int = 8 * 1024 * 1024  # Crossover above 8 MB
 
 CUDA_SRC_PATH: Path = Path(__file__).resolve().parent.parent / "csrc" / "nvlink_oneshot_bfly.cu"
 CUDA_SRC: str = CUDA_SRC_PATH.read_text(encoding="utf-8")
+_SRC_HASH: str = hashlib.sha256(CUDA_SRC.encode("utf-8")).hexdigest()[:12]
 
-
-_LIB_PATH = Path(tempfile.gettempdir()) / "libnvlink_oneshot_bfly_v3.so"
+_LIB_PATH = Path(tempfile.gettempdir()) / f"libnvlink_oneshot_bfly_{_SRC_HASH}.so"
 _CDLL_CACHE: ctypes.CDLL | None = None
 
 

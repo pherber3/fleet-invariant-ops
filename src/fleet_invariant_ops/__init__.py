@@ -38,14 +38,12 @@ from .ops import (
     discover_silicon_atom_cosets,
     enable_batch_invariant_mode,
     filter_coset_configs,
-    filter_v5_configs,
     init_fleet_invariant_ops,
     is_batch_invariant_mode_enabled,
     set_batch_invariant_mode,
-    set_fleet_invariant_mode,
 )
 
-__version__ = "0.5.2"
+__version__ = "0.1.0"
 
 
 def __getattr__(name: str) -> Any:
@@ -74,15 +72,10 @@ __all__ = [
     "discover_silicon_atom_cosets",
     "enable_batch_invariant_mode",
     "filter_coset_configs",
-    "filter_v5_configs",
     "flashdecode_gqa_bi_forward",
     "get_batch_invariant_attention_block_size",
     "init_fleet_invariant_ops",
     "is_batch_invariant_mode_enabled",
-    # 100% drop-in TML compatibility API
     "set_batch_invariant_mode",
-    # Fleet-invariant extensions & direct operators
-    "set_fleet_invariant_mode",
-    # Subpackages
     "verify",
 ]

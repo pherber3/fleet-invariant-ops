@@ -42,7 +42,7 @@ def _load_sibling_module(name: str):
 
 
 def _run_summary() -> None:
-    h100_path = RESULTS_DIR / "h100_4gpu_tp_v2_oneshot_results.json"
+    h100_path = RESULTS_DIR / "h100_4gpu_tp_oneshot_results.json"
     b200_path = RESULTS_DIR / "b200_crossfleet_rl_results.json"
     fc_path = RESULTS_DIR / "formal_and_collectives_results.json"
 

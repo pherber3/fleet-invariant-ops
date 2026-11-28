@@ -1,7 +1,7 @@
 """
-Extension E1.1: Automated Compiler IR Extractor & PTX/SASS Auditor (`ir_schedule_extractor.py`).
+Compiler IR Extractor & PTX/SASS Auditor (`ir_extractor.py`).
 
-Parses real Triton 3.8.0 `.ttgir`, NVPTX `.ptx`, and `cuobjdump --dump-sass` `.sass` dumps
+Parses Triton `.ttgir`, NVPTX `.ptx`, and `cuobjdump --dump-sass` `.sass` dumps
 directly into typed F2 linear layouts and reduction schedules:
   1. Extracts `#ttg.blocked`, `#ttg.nvidia_mma`, `#ttg.linear`, and `#ttg.swizzled_shared`
      layout attributes plus `tt.reduce` / `tt.dot` tensor shapes and dtypes directly into

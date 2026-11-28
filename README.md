@@ -72,7 +72,7 @@ All raw machine-verifiable JSONs are archived in `benchmarks/results/`.
 | **NVIDIA L4** (`sm_89`, 58 SMs) | **`0 / 5,170,000+`** (`cuBLAS`: `27.5K` flips) | **`105.0%`** (`1.38×` TML) | **`106.6%`** (`1.26×` TML) | **`101.6–104.3%`** (`3.1–3.3×` TML at `B=1..32`) | **`100.0–109.1%`** (`4.6–5.2×` TML at `B=1..32`) | **`100.5% – 236.4%`** (`13.1×` TML) |
 | **NVIDIA A100-SXM4** (`sm_80`) | **`0` flips** across all tested `B` | Archived in `benchmarks/results/a100_sm80_results.json` | — | — | — | — |
 
-- **Cross-Chip `NVIDIA H100 (sm_90) == NVIDIA B200 (sm_100a)` SHA-256 Identity:** **`280 / 280` cells SHA-256 identical** across all 14 suites (`mm`, `F.linear + bias`, `log_softmax`, `mean`, `rms_norm`) × 20 batch sizes (`cross_chip_h100_vs_b200_parity_v5_2.json`).
+- **Cross-Chip `NVIDIA H100 (sm_90) == NVIDIA B200 (sm_100a)` SHA-256 Identity:** **`280 / 280` cells SHA-256 identical** across all 14 suites (`mm`, `F.linear + bias`, `log_softmax`, `mean`, `rms_norm`) × 20 batch sizes (`cross_chip_h100_vs_b200_parity.json`).
 - **SASS/PTX Register-Spill Audit:** `0` register spills across all 12 Blackwell `tcgen05_continuous_slabfold.cu` instantiations (`UTCHMMA`, `UTMALDG`, `LDTM`, `STTM`, `FADD`) and all audited Hopper/Blackwell Triton GEMM kernels.
 
 ### 2. Multi-GPU Tensor Parallelism (`4x H200 / H100 NVLink`) & Heterogeneous Async RL (`B200 <-> H100`)
@@ -102,7 +102,7 @@ src/fleet_invariant_ops/
 ├── verify/
 │   ├── f2_flag_algebra.py              # 2.03 us F2 linear-layout reduction-schedule verifier + shuffle synthesizer
 │   ├── oracles.py                      # tcgen05 MMA hardware oracle & GL/AGL enumerators
-│   ├── ir_extractor.py                 # Stage-2 .ttgir / .ptx / .sass schedule extractor
+│   ├── ir_extractor.py                 # .ttgir / .ptx / .sass schedule extractor & auditor
 │   ├── witness.py                      # 2.70 us 1-shot floating-point divergence witness generator
 │   └── guardrail.py                    # 3.30 us RL Floats-as-Reals kernel exploit filter
 └── collectives/

@@ -36,7 +36,7 @@ from .guardrail import (
     RelativeCertificate,
     compute_schedule_tree_height,
     emit_relative_certificate,
-    evaluate_stage2_guardrail,
+    evaluate_kernel_guardrail,
 )
 from .ir_extractor import (
     ParsedBlockedAttr,
@@ -96,7 +96,7 @@ __all__ = [
     "enumerate_agl_schedules",
     "enumerate_gl_f2",
     "eval_schedule_on_witness",
-    "evaluate_stage2_guardrail",
+    "evaluate_kernel_guardrail",
     "extract_reduce_schedules_from_ttgir",
     "f2_invert",
     "f2_matmul",

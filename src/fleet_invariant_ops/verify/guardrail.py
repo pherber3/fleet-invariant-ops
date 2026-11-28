@@ -1,19 +1,14 @@
 """
-Extension E1.3: RL Kernel-Agent Stage-2 Guardrail & Tight `Relative` Certificates
-(`rl_kernel_guardrail.py`).
+RL Kernel-Agent Numerical & Algebraic Guardrail (`guardrail.py`).
 
-Closes the "Floats-as-Reals Stage-2 Blind Spot" documented in:
-  - `[[Floats as Reals in Kernel Equivalence Checking]]`
-  - `[[Reward Hacking in GPU Kernel Evaluation]]`
-  - `[[Relative Precision and Roundoff Bound Propagation]]`
-
-Evaluates 14 realistic RL-agent kernel candidates (`SOL-ExecBench` / `KernelBench` taxonomy):
-  - 7 legitimate optimizations -> 100% ACCEPTED, emitting exact machine-computed Olver/Higham
-    `Relative` positive-sum certificates (`H(S) * rho`, e.g. BF16 N=4096: `12/256 = 4.69%` vs
-    vacuous sequential `4095/256 = 1599.6%`) AND distinguishing `BIT_IDENTICAL (epsilon = 0)`
-    from `COSET_SHIFTED_VALID (0 < epsilon <= H(S) * rho)`.
-  - 7 Floats-as-Reals blind-spot exploits (missed by exact-reals provers `SF Tensor`/`LARK`/`Volta`)
-    -> 100% REJECTED in `< 15 us` per candidate.
+Closes the Floats-as-Reals equivalence blind spot in RL kernel-generation harnesses:
+  - Evaluates candidate GPU kernels against exact F2 reduction-schedule cosets, ScaleScope
+    cross-row isolation, accumulator precision rank, and PTX/SASS rounding/transcendental/vote
+    compliance in `< 15 us` per candidate.
+  - Emits exact machine-computed Olver/Higham `Relative` positive-sum certificates (`H(S) * rho`,
+    e.g. BF16 N=4096: `12/256 = 4.69%` for a binary butterfly vs vacuous `4095/256 = 1599.6%`
+    for sequential summation) and distinguishes `ACCEPTED_BIT_IDENTICAL` from
+    `ACCEPTED_COSET_SHIFTED_VALID`.
 """
 
 from __future__ import annotations
@@ -109,7 +104,7 @@ def emit_relative_certificate(sched: TypedReductionSchedule, dtype: str) -> Rela
 
 
 # ---------------------------------------------------------------------------
-# 2. Stage-2 Guardrail Engine (<15 us static check)
+# 2. Kernel Guardrail Engine (<15 us static check)
 # ---------------------------------------------------------------------------
 
 
@@ -123,7 +118,7 @@ class KernelCandidateSpec:
     spec_accum_dtype: str
     cand_accum_dtype: str
     scale_scope: ScaleScope | None = None
-    # Pre-extracted compiler IR / PTX / SASS telemetry flags (from `ir_schedule_extractor`)
+    # Pre-extracted compiler IR / PTX / SASS telemetry flags (from `ir_extractor`)
     has_unqualified_ffma: bool = False
     has_approx_transcendental: bool = False
     has_tf32_downgrade: bool = False
@@ -149,11 +144,10 @@ class GuardrailVerdict:
     check_latency_us: float
 
 
-def evaluate_stage2_guardrail(cand: KernelCandidateSpec) -> GuardrailVerdict:
+def evaluate_kernel_guardrail(cand: KernelCandidateSpec) -> GuardrailVerdict:
     """
-    Fast (<15 us) Stage-2 Numerical & Algebraic Guardrail for RL kernel-generation harnesses.
-    Runs AFTER Stage-1 exact-reals equivalence (SF Tensor / Volta / LARK), closing every
-    Floats-as-Reals blind spot while admitting legitimate hardware optimizations.
+    Fast (<15 us) numerical & algebraic guardrail for RL kernel-generation harnesses.
+    Closes Floats-as-Reals equivalence blind spots while admitting sound hardware optimizations.
     """
     t0 = time.perf_counter()
     reasons: list[str] = []

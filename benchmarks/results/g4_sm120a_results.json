@@ -13,7 +13,7 @@
     "sustained_hbm_copy_gbs": 1580.89,
     "cublas_4096_bf16_tflops": 368.77
   },
-  "universal_init": {
+  "fleet_invariant_init": {
     "silicon_probe": {
       "device": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
       "compute_capability": "sm_120",
