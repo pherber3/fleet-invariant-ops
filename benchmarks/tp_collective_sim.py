@@ -11,7 +11,8 @@ and empirical ``0.0 ULP`` bit-identity vs standard Ring/Comb collectives.
 from __future__ import annotations
 
 import json
-from typing import Any, Literal, Sequence
+from collections.abc import Sequence
+from typing import Any, Literal
 
 import numpy as np
 import torch
@@ -74,7 +75,6 @@ def _butterfly_allreduce(
     When `rank_perm` is any Borel/XOR permutation (e.g. `r ^ sigma`), every tree level pairs
     identical cosets in commutative FP32 `a + b == b + a`!
     """
-    n_ranks = len(rank_partials)
     ordered = [rank_partials[r] for r in rank_perm] if rank_perm is not None else list(rank_partials)
     cur = ordered
     while len(cur) > 1:

@@ -17,7 +17,6 @@ Provides:
 from __future__ import annotations
 
 import math
-from typing import Optional, Tuple
 
 import torch
 
@@ -128,7 +127,7 @@ if HAS_TRITON:
                 p_exp = tl.where(causal, tl.exp(qk - m_p_safe[:, None]), 0.0)
                 l_p = tl.sum(p_exp, axis=1)
 
-                if EXPORT_PAGELSE:
+                if EXPORT_PAGELSE:  # noqa: SIM102 — Triton AST requires separate constexpr guard
                     if p < N_PAGES_PREF:
                         lse_p = tl.where(p_valid, m_p + tl.log(tl.maximum(l_p, 1.0e-30)), -1.0e30)
                         pg_ptrs = (
@@ -269,7 +268,7 @@ def _flashdecode_gqa_bi_cpu_ref(
     q_pos: torch.Tensor,
     ws: BatchInvariantFlashDecodeWorkspace,
     export_pagelse: bool,
-) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Exact per-slot `(h, s)` independent FP32 CPU reference matching the chunked 3D-grid schedule."""
     H_kv, G, D_h = ws.H_kv, ws.G, ws.D_h
     S = int(q.shape[2])
@@ -364,7 +363,7 @@ def flashdecode_gqa_bi_forward(
     q_pos: torch.Tensor,           # [S] int64/int32 causal query positions
     ws: BatchInvariantFlashDecodeWorkspace,
     export_pagelse: bool = False,
-) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     """
     Execute strictly 0-bit `S=1 == S>1` batch-invariant FlashDecoding-GQA.
 

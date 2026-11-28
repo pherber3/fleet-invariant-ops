@@ -24,18 +24,19 @@ captureable):
        canonical binary butterfly tree (`fadd_rn(v0, v1)` for `TP=2`,
        `fadd_rn(fadd_rn(v0, v1), fadd_rn(v2, v3))` for `TP=4`)
     4. Optional fused `__float2bfloat16_rn` output store in the same kernel.
-- Automatically crosses over to `allgather_bfly` (`8–16 MB`) / `rabenseifner`
+- Automatically crosses over to `allgather_bfly` (`8-16 MB`) / `rabenseifner`
   (`> 16 MB`) with **0 bit flips** across the crossover.
 """
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import os
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Literal
 
 import torch
 import torch.distributed as dist
@@ -51,10 +52,10 @@ CUDA_SRC: str = CUDA_SRC_PATH.read_text(encoding="utf-8")
 
 
 _LIB_PATH = Path(tempfile.gettempdir()) / "libnvlink_oneshot_bfly_v3.so"
-_CDLL_CACHE: Optional[ctypes.CDLL] = None
+_CDLL_CACHE: ctypes.CDLL | None = None
 
 
-def compile_oneshot_library(arch: str = "sm_90", out_path: Optional[Path] = None) -> Path:
+def compile_oneshot_library(arch: str = "sm_90", out_path: Path | None = None) -> Path:
     """Compile the CUDA IPC P2P shared library atomically via a per-PID temp file."""
     target = out_path if out_path is not None else _LIB_PATH
     if target.exists():
@@ -83,14 +84,12 @@ def compile_oneshot_library(arch: str = "sm_90", out_path: Optional[Path] = None
         os.replace(tmp_so, target)
     finally:
         if tmp_so.exists():
-            try:
+            with contextlib.suppress(OSError):
                 tmp_so.unlink()
-            except OSError:
-                pass
     return target
 
 
-def _get_lib(lib_path: Optional[Path] = None) -> ctypes.CDLL:
+def _get_lib(lib_path: Path | None = None) -> ctypes.CDLL:
     global _CDLL_CACHE
     if _CDLL_CACHE is None:
         target = lib_path if lib_path is not None else _LIB_PATH
@@ -139,16 +138,16 @@ class NVLinkOneShotButterfly:
         self,
         rank: int,
         tp_size: int,
-        group: Optional[dist.ProcessGroup] = None,
+        group: dist.ProcessGroup | None = None,
         buf_bytes: int = MAX_ONESHOT_BYTES,
-        lib_path: Optional[Path] = None,
+        lib_path: Path | None = None,
     ) -> None:
         self.rank = rank
         self.tp_size = tp_size
         self.group = group
         self.buf_bytes = buf_bytes
-        self._lib: Optional[ctypes.CDLL] = None
-        self._handle: Optional[int] = None
+        self._lib: ctypes.CDLL | None = None
+        self._handle: int | None = None
         self.p2p_ready = False
 
         if tp_size in (2, 4):
@@ -180,7 +179,7 @@ class NVLinkOneShotButterfly:
         self,
         partial_fp32: torch.Tensor,
         out_dtype: torch.dtype = torch.float32,
-        out: Optional[torch.Tensor] = None,
+        out: torch.Tensor | None = None,
         force_oneshot: bool = False,
     ) -> torch.Tensor:
         """

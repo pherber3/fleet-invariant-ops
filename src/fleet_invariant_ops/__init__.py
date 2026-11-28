@@ -56,33 +56,33 @@ def __getattr__(name: str) -> Any:
 
 
 __all__ = [
-    "__version__",
-    # 100% drop-in TML compatibility API
-    "set_batch_invariant_mode",
-    "enable_batch_invariant_mode",
-    "disable_batch_invariant_mode",
-    "is_batch_invariant_mode_enabled",
-    "get_batch_invariant_attention_block_size",
-    # Fleet-invariant extensions & direct operators
-    "set_fleet_invariant_mode",
-    "discover_silicon_atom_cosets",
-    "init_fleet_invariant_ops",
-    "canonical_slab_plan",
-    "build_coset_schedule",
-    "filter_v5_configs",
-    "filter_coset_configs",
-    "CANONICAL_BK",
     "CANONICAL_ATTENTION_BLOCK_SIZE",
-    "batch_invariant_mm",
-    "batch_invariant_bmm",
+    "CANONICAL_BK",
+    "BatchInvariantFlashDecodeWorkspace",
+    "__version__",
     "batch_invariant_addmm",
+    "batch_invariant_bmm",
     "batch_invariant_linear",
     "batch_invariant_log_softmax",
     "batch_invariant_mean",
+    "batch_invariant_mm",
     "batch_invariant_rmsnorm",
-    "BatchInvariantFlashDecodeWorkspace",
+    "build_coset_schedule",
+    "canonical_slab_plan",
+    "collectives",
+    "disable_batch_invariant_mode",
+    "discover_silicon_atom_cosets",
+    "enable_batch_invariant_mode",
+    "filter_coset_configs",
+    "filter_v5_configs",
     "flashdecode_gqa_bi_forward",
+    "get_batch_invariant_attention_block_size",
+    "init_fleet_invariant_ops",
+    "is_batch_invariant_mode_enabled",
+    # 100% drop-in TML compatibility API
+    "set_batch_invariant_mode",
+    # Fleet-invariant extensions & direct operators
+    "set_fleet_invariant_mode",
     # Subpackages
     "verify",
-    "collectives",
 ]

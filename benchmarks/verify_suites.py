@@ -15,12 +15,11 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import asdict
-from typing import Any, Literal, Optional
+from typing import Any, Literal
 
 import numpy as np
 
 from fleet_invariant_ops.verify import (
-    CombinatorKind,
     GuardrailVerdict,
     KernelCandidateSpec,
     LinearLayout,
@@ -30,7 +29,6 @@ from fleet_invariant_ops.verify import (
     audit_ptx,
     audit_sass_functions,
     check_schedule_equivalence,
-    emit_relative_certificate,
     enumerate_agl_schedules,
     eval_schedule_on_witness,
     evaluate_stage2_guardrail,
@@ -248,7 +246,7 @@ def run_exhaustive_witness_benchmark() -> dict[str, Any]:
     return summary
 
 
-def _make_1d_schedule(d: int, combinator: Literal["Butterfly", "Comb", "Atom_UTCHMMA"], C_cols: Optional[tuple[int, ...]] = None, sig: int = 0, name: str = "") -> TypedReductionSchedule:
+def _make_1d_schedule(d: int, combinator: Literal["Butterfly", "Comb", "Atom_UTCHMMA"], C_cols: tuple[int, ...] | None = None, sig: int = 0, name: str = "") -> TypedReductionSchedule:
     cols = C_cols if C_cols is not None else tuple(1 << i for i in range(d))
     lay = LinearLayout(
         hw_dims={"Reg": d, "Thr": 0, "Wrp": 0, "CTA_K": 0, "Iter_K": 0},
@@ -472,7 +470,7 @@ def run_rl_guardrail_benchmark() -> dict[str, Any]:
     for c in suite:
         # Measure median over 200 invocations for stable microsecond latency
         times: list[float] = []
-        last_v: Optional[GuardrailVerdict] = None
+        last_v: GuardrailVerdict | None = None
         for _ in range(200):
             last_v = evaluate_stage2_guardrail(c)
             times.append(last_v.check_latency_us)

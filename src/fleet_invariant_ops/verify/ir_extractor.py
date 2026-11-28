@@ -16,16 +16,14 @@ directly into typed F2 linear layouts and reduction schedules:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import re
-from typing import Optional
+from dataclasses import dataclass
 
 from .f2_flag_algebra import (
     LinearLayout,
     ReductionStage,
     TypedReductionSchedule,
 )
-
 
 # ---------------------------------------------------------------------------
 # 1. TTGIR Layout Attribute Parsers -> Exact LinearLayout / TypedReductionSchedule
@@ -89,8 +87,8 @@ class ParsedTTGIRModule:
     shared_attrs: dict[str, ParsedSwizzledSharedAttr]
     reduces: list[ParsedReduceOp]
     dot_dtypes: list[str]
-    num_warps: Optional[int]
-    target: Optional[str]
+    num_warps: int | None
+    target: str | None
 
 
 _RE_INT_LIST = re.compile(r"-?\d+")
@@ -188,8 +186,7 @@ def parse_ttgir_text(text: str, source_name: str = "<memory>") -> ParsedTTGIRMod
         enc = m.group(4)
         reduces.append(ParsedReduceOp(shape=shape, dtype=dtype, encoding_alias=enc, axis=axis))
 
-    for m in re.finditer(r"tt\.dot\b[^\n]+->\s*tensor<[0-9x]+x([a-z0-9]+),", text):
-        dot_dtypes.append(m.group(1))
+    dot_dtypes = [m.group(1) for m in re.finditer(r"tt\.dot\b[^\n]+->\s*tensor<[0-9x]+x([a-z0-9]+),", text)]
 
     m_w = re.search(r'"ttg\.num-warps"\s*=\s*(\d+)', text)
     m_t = re.search(r'ttg\.target\s*=\s*"([^"]+)"', text)
@@ -252,7 +249,7 @@ def blocked_attr_to_schedule(
 
     bit_cursor = [0, 0]  # Next unassigned logical bit per axis [0, 1]
 
-    def assign(level_offset: int, level_list: Optional[list[int]], axis: int, count: int, cursor_idx: int) -> int:
+    def assign(level_offset: int, level_list: list[int] | None, axis: int, count: int, cursor_idx: int) -> int:
         for _ in range(count):
             logical_bit = bit_cursor[axis]
             bit_cursor[axis] += 1

@@ -18,8 +18,8 @@ invariant to the degree of tensor parallelism:
   bit-exact CPU fallback paths.
 """
 
+from ..slab_plan import CANONICAL_BK
 from .canonical_allreduce import (
-    CANONICAL_BK,
     HAS_TRITON,
     DistributedLinearLayout,
     canonical_butterfly_fold_slabs,
@@ -47,15 +47,15 @@ __all__ = [
     "CANONICAL_BK",
     "CUDA_SRC",
     "CUDA_SRC_PATH",
+    "HAS_TRITON",
+    "MAX_BLOCKS",
+    "MAX_ONESHOT_BYTES",
+    "ONESHOT_CROSSOVER_BYTES",
     "CanonicalRMSNorm",
     "CanonicalTPTransformerBlock",
     "ColumnParallelLinear",
     "DistributedLinearLayout",
-    "HAS_TRITON",
-    "MAX_BLOCKS",
-    "MAX_ONESHOT_BYTES",
     "NVLinkOneShotButterfly",
-    "ONESHOT_CROSSOVER_BYTES",
     "RowParallelLinear",
     "canonical_butterfly_fold_slabs",
     "canonical_fadd_rn_fp32",

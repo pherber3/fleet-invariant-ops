@@ -59,3 +59,33 @@ fleet_invariant_ops = ["csrc/*.cu"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+
+[tool.ruff.lint]
+select = [
+    "E",
+    "F",
+    "W",
+    "I",
+    "UP",
+    "SIM",
+    "B",
+    "C4",
+    "PIE",
+    "RET",
+    "RUF",
+    "PERF",
+    "PYI",
+    "PLR5501",
+    "PLR1730",
+    "PLW0108",
+    "ERA",
+]
+ignore = [
+    "E501",    # long lines in kernel tables and benchmark strings
+    "PERF203", # try-except inside loop for optional probing
+    "SIM300",  # matrix dimension names (M, N, K, B, V) are variables, not constants
+]

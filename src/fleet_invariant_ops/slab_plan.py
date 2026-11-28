@@ -14,7 +14,8 @@ Defines:
 from __future__ import annotations
 
 import time
-from typing import Any, Optional, Sequence
+from collections.abc import Sequence
+from typing import Any
 
 import torch
 
@@ -131,8 +132,8 @@ def build_coset_schedule(
 def filter_v5_configs(
     raw_configs: Sequence[Any],
     n_slabs_cap: int,
-    allowed_atom_class: Optional[str] = None,
-    atom_class_by_key: Optional[dict[tuple[int, int, int, int, bool], str]] = None,
+    allowed_atom_class: str | None = None,
+    atom_class_by_key: dict[tuple[int, int, int, int, bool], str] | None = None,
 ) -> tuple[list[Any], dict[str, Any]]:
     """Filter candidate kernel configs by silicon MMA atom class and F2 schedule equivalence."""
     from .verify.f2_flag_algebra import check_schedule_equivalence
@@ -207,9 +208,9 @@ def make_adversarial_probe_tensors(device: torch.device | str = "cpu") -> tuple[
 
 __all__ = [
     "CANONICAL_BK",
-    "canonical_slab_plan",
     "build_coset_schedule",
-    "filter_v5_configs",
+    "canonical_slab_plan",
     "filter_coset_configs",
+    "filter_v5_configs",
     "make_adversarial_probe_tensors",
 ]

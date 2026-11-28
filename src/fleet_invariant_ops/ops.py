@@ -14,9 +14,9 @@ Provides:
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 import threading
-from typing import Iterator, Optional
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 import torch
 import torch.nn.functional as F
@@ -24,19 +24,12 @@ import torch.nn.functional as F
 from .gemm import (
     HAS_HOST_TMA,
     HAS_TRITON,
-    _ATOM_CACHE,
-    _autotune_cached,
     _cpu_canonical_gemm,
-    _get_dev_meta,
     _unified_gemm_dispatch,
     discover_silicon_atom_cosets,
     init_fleet_invariant_ops,
 )
 from .reductions import (
-    _BatchInvariantRMSNormFn,
-    _cpu_canonical_log_softmax,
-    _cpu_canonical_mean,
-    _cpu_canonical_rmsnorm,
     batch_invariant_log_softmax,
     batch_invariant_mean,
     batch_invariant_rmsnorm,
@@ -50,12 +43,11 @@ from .slab_plan import (
     make_adversarial_probe_tensors,
 )
 
-
 # ==============================================================================
 # 1. Public Matrix Multiplication & Linear Operators
 # ==============================================================================
 
-def batch_invariant_mm(a: torch.Tensor, b: torch.Tensor, bias: Optional[torch.Tensor] = None) -> torch.Tensor:
+def batch_invariant_mm(a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
     """Batch- and fleet-invariant matrix multiplication `a @ b (+ bias)` (`b: [K, N]`)."""
     return _unified_gemm_dispatch(a, b, b_transposed=False, bias=bias)
 
@@ -82,8 +74,8 @@ def batch_invariant_addmm(
     mat1: torch.Tensor,
     mat2: torch.Tensor,
     *,
-    beta: float | int = 1,
-    alpha: float | int = 1,
+    beta: float = 1,
+    alpha: float = 1,
 ) -> torch.Tensor:
     """Batch- and fleet-invariant `beta * bias + alpha * (mat1 @ mat2)`."""
     a_val = float(alpha)
@@ -114,7 +106,7 @@ class _BatchInvariantLinearFn(torch.autograd.Function):
         ctx,
         x: torch.Tensor,
         weight: torch.Tensor,
-        bias: Optional[torch.Tensor],
+        bias: torch.Tensor | None,
     ) -> torch.Tensor:
         orig_shape = x.shape
         K = orig_shape[-1]
@@ -152,7 +144,7 @@ class _BatchInvariantLinearFn(torch.autograd.Function):
 
 
 def batch_invariant_linear(
-    input: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor] = None
+    input: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
 ) -> torch.Tensor:
     """Batch- and fleet-invariant `F.linear(input, weight, bias)` supporting arbitrary ND activations & autograd."""
     if is_batch_invariant_mode_enabled():
@@ -177,7 +169,7 @@ def batch_invariant_linear(
 
 _MODE_LOCK = threading.RLock()
 _MODE_ENABLED: bool = False
-_ATEN_LIB: Optional[torch.library.Library] = None
+_ATEN_LIB: torch.library.Library | None = None
 
 
 def is_batch_invariant_mode_enabled() -> bool:
@@ -254,25 +246,25 @@ set_fleet_invariant_mode = set_batch_invariant_mode
 
 __all__ = [
     "CANONICAL_BK",
-    "HAS_TRITON",
     "HAS_HOST_TMA",
-    "canonical_slab_plan",
-    "build_coset_schedule",
-    "filter_v5_configs",
-    "filter_coset_configs",
-    "make_adversarial_probe_tensors",
-    "discover_silicon_atom_cosets",
-    "init_fleet_invariant_ops",
-    "batch_invariant_mm",
-    "batch_invariant_bmm",
+    "HAS_TRITON",
     "batch_invariant_addmm",
+    "batch_invariant_bmm",
     "batch_invariant_linear",
     "batch_invariant_log_softmax",
     "batch_invariant_mean",
+    "batch_invariant_mm",
     "batch_invariant_rmsnorm",
-    "enable_batch_invariant_mode",
+    "build_coset_schedule",
+    "canonical_slab_plan",
     "disable_batch_invariant_mode",
+    "discover_silicon_atom_cosets",
+    "enable_batch_invariant_mode",
+    "filter_coset_configs",
+    "filter_v5_configs",
+    "init_fleet_invariant_ops",
     "is_batch_invariant_mode_enabled",
+    "make_adversarial_probe_tensors",
     "set_batch_invariant_mode",
     "set_fleet_invariant_mode",
 ]

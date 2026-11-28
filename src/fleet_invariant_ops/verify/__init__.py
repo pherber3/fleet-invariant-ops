@@ -67,11 +67,11 @@ from .witness import (
 )
 
 __all__ = [
+    "HW_LEVELS",
     "CanonicalShufflePlan",
     "CombinatorKind",
     "DivergenceWitness",
     "GuardrailVerdict",
-    "HW_LEVELS",
     "KernelCandidateSpec",
     "LinearLayout",
     "PTXAuditReport",

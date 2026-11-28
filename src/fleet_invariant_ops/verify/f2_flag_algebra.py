@@ -10,10 +10,11 @@ tcgen05.mma software evaluation oracles.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import struct
 import time
-from typing import Literal, Optional, Sequence
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from typing import Literal
 
 import numpy as np
 import torch
@@ -120,7 +121,7 @@ def f2_same_subspace(cols1: Sequence[int], cols2: Sequence[int]) -> bool:
     return f2_rref_basis(cols1) == f2_rref_basis(cols2)
 
 
-def f2_solve_transition(c1_cols: Sequence[int], c2_cols: Sequence[int]) -> Optional[tuple[int, ...]]:
+def f2_solve_transition(c1_cols: Sequence[int], c2_cols: Sequence[int]) -> tuple[int, ...] | None:
     """
     Solve C1 @ M = C2 over F2 where C1, C2 each have d linearly independent columns.
     Returns M_cols (d columns in F2^d) if span(C1) == span(C2) and rank == d, else None.
@@ -191,10 +192,7 @@ def f2_invert(cols: Sequence[int]) -> tuple[int, ...]:
 
 def is_identity_f2(m_cols: Sequence[int]) -> bool:
     """Check M == I_d."""
-    for j, col in enumerate(m_cols):
-        if col != (1 << j):
-            return False
-    return True
+    return all(col == (1 << j) for j, col in enumerate(m_cols))
 
 
 def is_unit_upper_triangular_f2(m_cols: Sequence[int]) -> bool:
@@ -203,10 +201,7 @@ def is_unit_upper_triangular_f2(m_cols: Sequence[int]) -> bool:
     diagonal entry (j, j) == 1 and all entries (i, j) with i > j are 0.
     Bitwise: (col >> j) == 1.
     """
-    for j, col in enumerate(m_cols):
-        if (col >> j) != 1:
-            return False
-    return True
+    return all((col >> j) == 1 for j, col in enumerate(m_cols))
 
 
 def is_parabolic_f2(m_cols: Sequence[int], d_carry: int) -> bool:
@@ -214,16 +209,13 @@ def is_parabolic_f2(m_cols: Sequence[int], d_carry: int) -> bool:
     Check M in P_{d_carry, d - d_carry}(F2), the maximal parabolic subgroup
     stabilizing span(e_0, ..., e_{d_carry - 1}): lower-left block is zero.
     """
-    for j in range(d_carry):
-        if (m_cols[j] >> d_carry) != 0:
-            return False
-    return True
+    return all((m_cols[j] >> d_carry) == 0 for j in range(d_carry))
 
 
 def f2_right_inverse_min_weight(
     l_cols: Sequence[int],
     d_codomain: int,
-    allowed_indices: Optional[Sequence[int]] = None,
+    allowed_indices: Sequence[int] | None = None,
 ) -> tuple[int, ...]:
     """
     Compute a linear right-inverse R: F2^{d_codomain} -> F2^{n_H} such that
@@ -295,8 +287,7 @@ class LinearLayout:
         for lvl in HW_LEVELS:
             dim = int(self.hw_dims.get(lvl, 0))
             offsets[lvl] = (pos, pos + dim)
-            for b in range(dim):
-                labels.append((lvl, b))
+            labels.extend((lvl, b) for b in range(dim))
             pos += dim
         if len(self.L_out_cols) != pos or len(self.L_red_cols) != pos:
             raise ValueError(
@@ -339,7 +330,7 @@ class LinearLayout:
         L_out: np.ndarray | Sequence[Sequence[int]],
         L_red: np.ndarray | Sequence[Sequence[int]],
         affine_red_offset: int = 0,
-    ) -> "LinearLayout":
+    ) -> LinearLayout:
         arr_out = np.asarray(L_out, dtype=np.uint8)
         arr_red = np.asarray(L_red, dtype=np.uint8)
         return cls(
@@ -364,8 +355,8 @@ class ReductionStage:
 
     kappa: CombinatorKind
     hw_basis: tuple[int, ...]
-    d_carry: Optional[int] = None
-    W_carry_explicit: Optional[tuple[int, ...]] = None
+    d_carry: int | None = None
+    W_carry_explicit: tuple[int, ...] | None = None
 
     @property
     def dim(self) -> int:
@@ -403,7 +394,7 @@ class TypedReductionSchedule:
         self,
         layout: LinearLayout,
         stages: Sequence[ReductionStage],
-        h_out_cols: Optional[Sequence[int]] = None,
+        h_out_cols: Sequence[int] | None = None,
         name: str = "",
     ) -> None:
         self.layout = layout
@@ -449,7 +440,7 @@ class TypedReductionSchedule:
             cur_basis = list(h_red_rref)
             for idx in range(layout.n_hw):
                 unit = 1 << idx
-                if f2_rank(cur_basis + [unit]) > len(cur_basis):
+                if f2_rank([*cur_basis, unit]) > len(cur_basis):
                     complement_axes.append(idx)
                     cur_basis.append(unit)
             self.h_out_cols = f2_right_inverse_min_weight(
@@ -469,8 +460,8 @@ class TypedReductionSchedule:
 
         # Coalesce adjacent Butterfly stages so multi-level (Reg, Thr, Wrp) trees compare
         # canonically via their induced complete flag Fl(W_s).
-        merged_specs: list[tuple[CombinatorKind, list[int], Optional[int], Optional[tuple[int, ...]]]] = []
-        for st, c_cols_s in zip(self.raw_stages, self.stage_C_cols):
+        merged_specs: list[tuple[CombinatorKind, list[int], int | None, tuple[int, ...] | None]] = []
+        for st, c_cols_s in zip(self.raw_stages, self.stage_C_cols, strict=True):
             if (
                 st.kappa == "Butterfly"
                 and merged_specs
@@ -491,7 +482,7 @@ class TypedReductionSchedule:
 
         # Solve flat_c @ Coeff = v to decompose any v in span(flat_c) into stage components
         compiled: list[_CompiledStage] = []
-        for (kappa, c_list, d_carry_opt, w_carry_exp), (lo, hi) in zip(merged_specs, ranges):
+        for (kappa, c_list, d_carry_opt, w_carry_exp), (lo, hi) in zip(merged_specs, ranges, strict=True):
             c_tuple = tuple(c_list)
             d_s = len(c_tuple)
             w_rref = f2_rref_basis(c_tuple)
@@ -548,8 +539,6 @@ class TypedReductionSchedule:
         """Project C_red vectors onto W_s along the direct-sum complement (+)_(t != s) W_t."""
         if not vecs:
             return ()
-        # Express vecs in flat_c if flat_c spans them; handle general case via Solve
-        d_total = len(flat_c)
         # Build pivot table for flat_c once
         pivots: dict[int, tuple[int, int]] = {}
         for j, v in enumerate(flat_c):
@@ -629,7 +618,7 @@ def check_schedule_equivalence(
     if len(s1) != len(s2):
         return False
 
-    for a, b in zip(s1, s2):
+    for a, b in zip(s1, s2, strict=True):
         if a.kappa != b.kappa or a.d_s != b.d_s:
             return False
         if a.W_rref != b.W_rref:
@@ -640,14 +629,14 @@ def check_schedule_equivalence(
             # Full affine group GL(W_s) |x W_s; W_rref equality already proves W_s^(1) == W_s^(2)
             continue
 
-        elif kappa == "Atom_BlockScaled":
+        if kappa == "Atom_BlockScaled":
             if a.d_carry != b.d_carry:
                 return False
             if a.W_carry_rref != b.W_carry_rref:
                 return False
             continue
 
-        elif kappa == "Butterfly":
+        if kappa == "Butterfly":
             if a.C_cols == b.C_cols:
                 continue
             m_cols = f2_solve_transition(a.C_cols, b.C_cols)
@@ -672,23 +661,22 @@ def check_schedule_equivalence(
             diff_vec = a.swizzle_const ^ b.swizzle_const
             delta_cols = f2_solve_transition(
                 a.C_cols,
-                (diff_vec,) + a.C_cols[1:],
+                (diff_vec, *a.C_cols[1:]),
             )
             delta = 0 if diff_vec == 0 else (delta_cols[0] if delta_cols is not None else -1)
             if a.d_s == 1:
-                # m_cols == (1,), delta in {0, 1}
+                # Stabilizer subgroup for d_s=1 requires unit transition and 1-bit shift
                 if m_cols != (1,) or delta not in (0, 1):
                     return False
             elif a.d_s == 2:
-                # Stabilizer is {(I_2, 0), ([[1, 1], [0, 1]], [1, 0]^T)}
+                # Stabilizer subgroup of order 2 generated by upper-triangular shear + bit-0 flip
                 if not (
                     (m_cols == (1, 2) and delta == 0)
                     or (m_cols == (1, 3) and delta == 1)
                 ):
                     return False
-            else:
-                if not is_identity_f2(m_cols) or diff_vec != 0:
-                    return False
+            elif not is_identity_f2(m_cols) or diff_vec != 0:
+                return False
         else:
             raise ValueError(f"Unknown combinator {kappa}")
 
@@ -754,7 +742,7 @@ class ScaleScope:
         }
 
     @classmethod
-    def mxfp8_1x32_row_strip(cls, d_batch: int = 4, d_seq: int = 8, d_feat: int = 7) -> "ScaleScope":
+    def mxfp8_1x32_row_strip(cls, d_batch: int = 4, d_seq: int = 8, d_feat: int = 7) -> ScaleScope:
         shift = d_batch + d_seq
         basis = tuple(1 << (shift + i) for i in range(5))  # 32 = 2^5 feature elements
         return cls(d_batch, d_seq, d_feat, basis, name="MXFP8_1x32_RowStrip")
@@ -766,7 +754,7 @@ class ScaleScope:
         d_seq: int = 8,
         d_feat: int = 7,
         pack_batch_in_rows: bool = True,
-    ) -> "ScaleScope":
+    ) -> ScaleScope:
         """
         32x32 square activation block scale: reduces 5 row bits + 5 feature bits.
         When verify slots (l_q = 1 vs k+1) or sequence tokens share a 32-row tile,
@@ -778,19 +766,16 @@ class ScaleScope:
             # Say 3 seq bits (8 verify slots) + 2 batch bits = 32 rows per block
             n_seq_in_tile = min(3, d_seq)
             n_batch_in_tile = min(5 - n_seq_in_tile, d_batch)
-            for i in range(n_batch_in_tile):
-                row_bits.append(1 << i)
-            for j in range(n_seq_in_tile):
-                row_bits.append(1 << (d_batch + j))
+            row_bits.extend(1 << i for i in range(n_batch_in_tile))
+            row_bits.extend(1 << (d_batch + j) for j in range(n_seq_in_tile))
         else:
-            for j in range(min(5, d_seq)):
-                row_bits.append(1 << (d_batch + j))
+            row_bits.extend(1 << (d_batch + j) for j in range(min(5, d_seq)))
         shift = d_batch + d_seq
         feat_bits = [1 << (shift + i) for i in range(min(5, d_feat))]
         return cls(d_batch, d_seq, d_feat, tuple(row_bits + feat_bits), name="MXFP8_32x32_Square")
 
     @classmethod
-    def nvfp4_1x16_row_strip(cls, d_batch: int = 4, d_seq: int = 8, d_feat: int = 7) -> "ScaleScope":
+    def nvfp4_1x16_row_strip(cls, d_batch: int = 4, d_seq: int = 8, d_feat: int = 7) -> ScaleScope:
         shift = d_batch + d_seq
         basis = tuple(1 << (shift + i) for i in range(4))  # 16 = 2^4 feature elements
         return cls(d_batch, d_seq, d_feat, basis, name="NVFP4_1x16_RowStrip")
@@ -1205,8 +1190,8 @@ def synthesize_canonical_shuffle(
     for ev_j in evict_from_reg:
         # Pick a peer from peer_pool whose vector lies in W_R^* (or after modulo kept_vecs) and increases rank in W_R^*
         chosen_k = None
-        for k_idx, (p_lvl, p_slot, p_col) in enumerate(peer_pool):
-            if (p_col >> d_R) == 0 and f2_rank(kept_vecs + [p_col]) > len(kept_vecs):
+        for k_idx, (_p_lvl, _p_slot, p_col) in enumerate(peer_pool):
+            if (p_col >> d_R) == 0 and f2_rank([*kept_vecs, p_col]) > len(kept_vecs):
                 chosen_k = k_idx
                 break
         if chosen_k is None:
@@ -1330,7 +1315,7 @@ def raw_bits_tensor(t: torch.Tensor) -> np.ndarray:
     """Extract raw IEEE-754 integer bit patterns (distinguishing +0.0 from -0.0)."""
     if t.dtype == torch.float32:
         return t.detach().cpu().view(torch.uint32).numpy()
-    elif t.dtype == torch.bfloat16:
+    if t.dtype == torch.bfloat16:
         return t.detach().cpu().view(torch.uint16).numpy()
     raise ValueError(f"Unsupported dtype {t.dtype}")
 

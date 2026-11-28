@@ -149,8 +149,8 @@ def main() -> None:
     for label, K, N, seed in mm_shapes:
         x = seeded_bf16((4096, K), seed, dev)
         w = seeded_bf16((K, N), seed + 50, dev)
-        p_cb = check_parity_2d(lambda t: torch.mm(t, w), x, PARITY_BATCHES)
-        p_fio = check_parity_2d(lambda t: fio.batch_invariant_mm(t, w), x, PARITY_BATCHES)
+        p_cb = check_parity_2d(lambda t, w=w: torch.mm(t, w), x, PARITY_BATCHES)
+        p_fio = check_parity_2d(lambda t, w=w: fio.batch_invariant_mm(t, w), x, PARITY_BATCHES)
         print(
             f"[PARITY mm {label}] cuBLAS_miss={p_cb['total_bit_mismatches']} "
             f"fleet_invariant_miss={p_fio['total_bit_mismatches']}"
@@ -159,9 +159,9 @@ def main() -> None:
         for B in BENCH_BATCHES:
             xb = x[:B].contiguous()
             flops = 2.0 * B * N * K
-            t_cb = bench_cold(lambda: torch.mm(xb, w))
-            t_fio = bench_cold(lambda: fio.batch_invariant_mm(xb, w))
-            t_tml = bench_cold(lambda: tml["mm"](xb, w)) if (tml["available"] and tml["mm"]) else None
+            t_cb = bench_cold(lambda xb=xb, w=w: torch.mm(xb, w))
+            t_fio = bench_cold(lambda xb=xb, w=w: fio.batch_invariant_mm(xb, w))
+            t_tml = bench_cold(lambda xb=xb, w=w: tml["mm"](xb, w)) if (tml["available"] and tml["mm"]) else None
             row = {
                 "B": B,
                 "cublas_ms": t_cb["median_ms"],
@@ -183,12 +183,12 @@ def main() -> None:
 
     for V, seed in [(4096, 3001), (32000, 3004), (128256, 3006)]:
         x = seeded_bf16((4096, V), seed, dev)
-        p_fio = check_parity_2d(lambda t: fio.batch_invariant_log_softmax(t), x, PARITY_BATCHES)
+        p_fio = check_parity_2d(fio.batch_invariant_log_softmax, x, PARITY_BATCHES)
         rows = []
         for B in [1, 8, 32, 128, 512, 2048, 4096]:
             xb = x[:B].contiguous()
-            t_pt = bench_cold(lambda: F.log_softmax(xb, dim=-1))
-            t_fio = bench_cold(lambda: fio.batch_invariant_log_softmax(xb))
+            t_pt = bench_cold(lambda xb=xb: F.log_softmax(xb, dim=-1))
+            t_fio = bench_cold(lambda xb=xb: fio.batch_invariant_log_softmax(xb))
             row = {
                 "B": B,
                 "pytorch_ms": t_pt["median_ms"],

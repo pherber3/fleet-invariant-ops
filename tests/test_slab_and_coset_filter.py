@@ -21,7 +21,7 @@ def test_canonical_slab_plan_depends_only_on_k_and_n() -> None:
         (4096, 512): canonical_slab_plan(4096, 512),
         (4096, 256): canonical_slab_plan(4096, 256),
     }
-    for (K, N), (ns, st) in plans.items():
+    for (K, _N), (ns, st) in plans.items():
         k_tiles = (K + CANONICAL_BK - 1) // CANONICAL_BK
         assert ns >= 1 and st >= 1
         assert (ns - 1) * st < k_tiles <= ns * st

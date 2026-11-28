@@ -10,20 +10,20 @@ plus canonical FP32 ``.rn`` slab-folding operators.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Literal, Sequence
+from typing import Literal
 
 import torch
 import torch.distributed as dist
 
 from ..gemm import HAS_TRITON
-from ..slab_plan import CANONICAL_BK
+from ..slab_plan import CANONICAL_BK as CANONICAL_BK
 from ..verify.f2_flag_algebra import (
     LinearLayout,
     ReductionStage,
     TypedReductionSchedule,
 )
-
 
 HW_LEVELS_DIST: tuple[str, ...] = ("Reg", "Thr", "Wrp", "CTA_K", "Iter_K", "Rank")
 
@@ -300,10 +300,7 @@ def canonical_nvlink_butterfly_allreduce_fp32(
 
     n_elems = partial.numel()
     if algo == "auto":
-        if n_elems * 4 > 2 * 1024 * 1024 and n_elems % tp == 0:
-            algo = "rabenseifner"
-        else:
-            algo = "recursive_doubling"
+        algo = "rabenseifner" if (n_elems * 4 > 2 * 1024 * 1024 and n_elems % tp == 0) else "recursive_doubling"
 
     if algo == "allgather_bfly":
         gathered = torch.empty((tp, n_elems), device=partial.device, dtype=torch.float32)

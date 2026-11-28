@@ -12,7 +12,7 @@ canonical CPU fallbacks for:
 from __future__ import annotations
 
 import math
-from typing import Optional, Sequence
+from collections.abc import Sequence
 
 import numpy as np
 import torch
@@ -22,6 +22,7 @@ from .gemm import HAS_TRITON, _get_dev_meta
 if HAS_TRITON:
     import triton
     import triton.language as tl
+
     from .gemm import _fadd_rn, _fmul_rn
 
 
@@ -40,8 +41,8 @@ def _cpu_canonical_log_softmax(x_2d: torch.Tensor, out_dtype: torch.dtype) -> to
         row = x_np[r]
         if V <= 32768:
             m = np.max(row)
-            l = np.sum(np.exp(row - m), dtype=np.float32)
-            lse = np.float32(m + np.log(l))
+            l_sum = np.sum(np.exp(row - m), dtype=np.float32)
+            lse = np.float32(m + np.log(l_sum))
         else:
             m_acc = np.float32(-np.inf)
             l_acc = np.float32(0.0)
@@ -82,7 +83,7 @@ def _cpu_canonical_mean(x_2d: torch.Tensor, out_dtype: torch.dtype) -> torch.Ten
 
 
 def _cpu_canonical_rmsnorm(
-    x_2d: torch.Tensor, weight: Optional[torch.Tensor], eps: float
+    x_2d: torch.Tensor, weight: torch.Tensor | None, eps: float
 ) -> torch.Tensor:
     """Strictly row-independent canonical RMSNorm on CPU (non-recursive)."""
     orig_device = x_2d.device
@@ -105,11 +106,11 @@ def _cpu_canonical_rmsnorm(
 def _cpu_canonical_rmsnorm_backward(
     dy_2d: torch.Tensor,
     x_2d: torch.Tensor,
-    weight: Optional[torch.Tensor],
+    weight: torch.Tensor | None,
     eps: float,
     need_dx: bool,
     need_dw: bool,
-) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     """Strictly row-independent RMSNorm backward on CPU (non-recursive)."""
     orig_device = x_2d.device
     x_np = x_2d.detach().cpu().to(torch.float32).contiguous().numpy()
@@ -153,8 +154,8 @@ if HAS_TRITON:
         mask = offs < n_cols
         x = tl.load(x_ptr + row * stride_xm + offs, mask=mask, other=-float("inf")).to(tl.float32)
         m = tl.max(x, axis=0)
-        l = tl.sum(tl.where(mask, tl.exp(x - m), -0.0), axis=0)
-        lse = m + tl.log(l)
+        l_sum = tl.sum(tl.where(mask, tl.exp(x - m), -0.0), axis=0)
+        lse = m + tl.log(l_sum)
         tl.store(out_ptr + row * stride_om + offs, (x - lse).to(out_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit
@@ -300,7 +301,7 @@ if HAS_TRITON:
 # 3. Public Batch-Invariant Reduction Operators & Autograd RMSNorm
 # ==============================================================================
 
-def _rmsnorm_forward_2d(x_2d: torch.Tensor, w_1d: Optional[torch.Tensor], eps_val: float) -> torch.Tensor:
+def _rmsnorm_forward_2d(x_2d: torch.Tensor, w_1d: torch.Tensor | None, eps_val: float) -> torch.Tensor:
     D = x_2d.shape[1]
     if not x_2d.is_cuda or not HAS_TRITON or D > 32768:
         return _cpu_canonical_rmsnorm(x_2d, w_1d, eps_val)
@@ -325,7 +326,7 @@ class _BatchInvariantRMSNormFn(torch.autograd.Function):
     def forward(
         ctx,
         x: torch.Tensor,
-        w: Optional[torch.Tensor],
+        w: torch.Tensor | None,
         D: int,
         eps_val: float,
     ) -> torch.Tensor:
@@ -426,10 +427,10 @@ def batch_invariant_log_softmax(
 
 def batch_invariant_mean(
     x: torch.Tensor,
-    dim: Optional[int | Sequence[int]] = None,
+    dim: int | Sequence[int] | None = None,
     keepdim: bool = False,
     *,
-    dtype: Optional[torch.dtype] = None,
+    dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """Batch- and fleet-invariant `torch.mean(x, dim=dim, keepdim=keepdim, dtype=dtype)`."""
     out_dtype = dtype if dtype is not None else x.dtype
@@ -477,8 +478,8 @@ def batch_invariant_mean(
 def batch_invariant_rmsnorm(
     x: torch.Tensor,
     normalized_shape_or_weight: Sequence[int] | int | torch.Tensor,
-    weight: Optional[torch.Tensor] = None,
-    eps: Optional[float] = None,
+    weight: torch.Tensor | None = None,
+    eps: float | None = None,
 ) -> torch.Tensor:
     """
     Batch- and fleet-invariant `F.rms_norm` with full autograd support.
@@ -513,10 +514,10 @@ def batch_invariant_rmsnorm(
 
 
 __all__ = [
+    "_BatchInvariantRMSNormFn",
     "_cpu_canonical_log_softmax",
     "_cpu_canonical_mean",
     "_cpu_canonical_rmsnorm",
-    "_BatchInvariantRMSNormFn",
     "batch_invariant_log_softmax",
     "batch_invariant_mean",
     "batch_invariant_rmsnorm",

@@ -24,9 +24,10 @@ that deterministically triggers nonzero ULP divergence on run #1:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import time
-from typing import Literal, Optional, Sequence
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Literal
 
 import torch
 
@@ -57,7 +58,7 @@ class DivergenceWitness:
     expected_s2: float = 0.0
     synthesis_time_us: float = 0.0
 
-    def to_tensor(self, dtype: Optional[torch.dtype] = None) -> torch.Tensor:
+    def to_tensor(self, dtype: torch.dtype | None = None) -> torch.Tensor:
         dt = dtype or (torch.bfloat16 if self.dtype == "bf16" else torch.float32)
         arr = torch.zeros((self.n_elems,), dtype=dt)
         for idx, val in self.nonzero_positions:
@@ -184,7 +185,7 @@ def synthesize_divergence_witness(
         for k in range(d):
             # Insert c1_cols[k] into incremental XOR basis
             v1 = c1_cols[k]
-            for b, m in zip(basis, msbs):
+            for b, m in zip(basis, msbs, strict=True):
                 if v1 & m:
                     v1 ^= b
             if v1:
@@ -192,7 +193,7 @@ def synthesize_divergence_witness(
                 msbs.append(1 << (v1.bit_length() - 1))
             # Check membership of c2_cols[k] in span(c1_cols[:k+1])
             v2 = c2_cols[k]
-            for b, m in zip(basis, msbs):
+            for b, m in zip(basis, msbs, strict=True):
                 if v2 & m:
                     v2 ^= b
             if v2 != 0:

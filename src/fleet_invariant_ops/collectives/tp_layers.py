@@ -22,7 +22,7 @@ across ``TP in {1, 2, 4, 8, 16}`` and batch sizes:
 from __future__ import annotations
 
 import math
-from typing import Literal, Optional
+from typing import Literal
 
 import torch
 import torch.distributed as dist
@@ -156,7 +156,7 @@ class ColumnParallelLinear(nn.Module):
     def load_from_full_weight(
         self,
         full_weight: torch.Tensor,
-        full_bias: Optional[torch.Tensor] = None,
+        full_bias: torch.Tensor | None = None,
     ) -> None:
         assert full_weight.shape == (self.out_features, self.in_features)
         lo = self.rank * self.out_features_per_partition
@@ -198,8 +198,8 @@ class RowParallelLinear(nn.Module):
         n_slabs_global: int = 8,
         bias: bool = False,
         block_k: int = CANONICAL_BK,
-        group: Optional[dist.ProcessGroup] = None,
-        oneshot: Optional[NVLinkOneShotButterfly] = None,
+        group: dist.ProcessGroup | None = None,
+        oneshot: NVLinkOneShotButterfly | None = None,
         collective_algo: Literal["auto", "recursive_doubling", "rabenseifner", "allgather_bfly"] = "auto",
         dtype: torch.dtype = torch.float32,
     ) -> None:
@@ -229,7 +229,7 @@ class RowParallelLinear(nn.Module):
     def load_from_full_weight(
         self,
         full_weight: torch.Tensor,
-        full_bias: Optional[torch.Tensor] = None,
+        full_bias: torch.Tensor | None = None,
     ) -> None:
         assert full_weight.shape == (self.out_features, self.in_features)
         lo = self.rank * self.in_features_per_partition
@@ -301,8 +301,8 @@ class CanonicalTPTransformerBlock(nn.Module):
         n_slabs_global: int = 8,
         eps: float = 1e-6,
         block_k: int = CANONICAL_BK,
-        group: Optional[dist.ProcessGroup] = None,
-        oneshot: Optional[NVLinkOneShotButterfly] = None,
+        group: dist.ProcessGroup | None = None,
+        oneshot: NVLinkOneShotButterfly | None = None,
         dtype: torch.dtype = torch.float32,
     ) -> None:
         super().__init__()
@@ -393,8 +393,8 @@ class CanonicalTPTransformerBlock(nn.Module):
                     scores = (k_ctx * q_vec[None, :]).sum(dim=-1) * scale
                     m = scores.max()
                     p = torch.exp(scores - m)
-                    l = p.sum()
-                    out[b, t, h] = (p[:, None] * v_ctx).sum(dim=0) / l
+                    l_sum = p.sum()
+                    out[b, t, h] = (p[:, None] * v_ctx).sum(dim=0) / l_sum
         return out.to(q.dtype)
 
     def forward_attention_partial_fp32(self, x: torch.Tensor) -> torch.Tensor:

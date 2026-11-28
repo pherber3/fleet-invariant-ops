@@ -18,6 +18,7 @@ Unifies:
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import hashlib
 import os
@@ -25,8 +26,9 @@ import shutil
 import subprocess
 import tempfile
 import time
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any, Callable, Optional, Sequence
+from typing import Any
 
 import numpy as np
 import torch
@@ -63,10 +65,10 @@ def _cpu_canonical_gemm(
     a: torch.Tensor,
     b_raw: torch.Tensor,
     b_transposed: bool,
-    bias: Optional[torch.Tensor] = None,
+    bias: torch.Tensor | None = None,
     alpha: float = 1.0,
     beta: float = 1.0,
-    out: Optional[torch.Tensor] = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """
     Strictly row-independent canonical slab-folded GEMM on CPU using NumPy FP32 so it
@@ -224,7 +226,7 @@ if HAS_TRITON:
                         acc = tl.dot(a, b, acc)
             else:
                 acc = tl.full((BLOCK_M, BLOCK_N), -0.0, dtype=tl.float32)
-                for s in range(0, N_SLABS):
+                for s in range(N_SLABS):
                     ki_start = s * SLAB_TILES
                     ki_end = tl.minimum(ki_start + SLAB_TILES, k_tiles)
                     slab_acc = tl.full((BLOCK_M, BLOCK_N), -0.0, dtype=tl.float32)
@@ -389,25 +391,25 @@ if HAS_TRITON:
         acc = tl.full((BLOCK_M, BLOCK_N), -0.0, dtype=tl.float32)
         for _ in range(ki_start, ki_full_end):
             a = tl.load(a_ptrs)
-            if EVICT_B:
+            if EVICT_B:  # noqa: SIM108 — Triton AST requires statement-level constexpr branch
                 b = tl.load(b_ptrs, eviction_policy="evict_first")
             else:
                 b = tl.load(b_ptrs)
-            if USE_IEEE_FP32:
+            if USE_IEEE_FP32:  # noqa: SIM108 — Triton AST requires statement-level constexpr branch
                 acc = tl.dot(a, b, acc, input_precision="ieee")
             else:
                 acc = tl.dot(a, b, acc)
             a_ptrs += BLOCK_K * stride_ak
             b_ptrs += BLOCK_K * stride_bk
 
-        if ki_end > full_k_tiles:
+        if ki_end > full_k_tiles:  # noqa: SIM102 — Triton AST disallows Python `and` on runtime scalars
             if ki_start <= full_k_tiles:
                 k_rem = K - full_k_tiles * BLOCK_K
                 if k_rem > 0:
                     k_mask = offs_k < k_rem
                     a = tl.load(a_ptrs, mask=k_mask[None, :], other=0.0)
                     b = tl.load(b_ptrs, mask=k_mask[:, None], other=0.0)
-                    if USE_IEEE_FP32:
+                    if USE_IEEE_FP32:  # noqa: SIM108 — Triton AST requires statement-level constexpr branch
                         acc = tl.dot(a, b, acc, input_precision="ieee")
                     else:
                         acc = tl.dot(a, b, acc)
@@ -450,7 +452,7 @@ if HAS_TRITON:
         offs_am = offs_m % M
         offs_bn = offs_n % N
         offs_k = tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK_K), BLOCK_K), BLOCK_K)
-        if not B_K_CONTIG:
+        if not B_K_CONTIG:  # noqa: SIM102 — Triton AST requires separate constexpr guard
             if N % BLOCK_N == 0:
                 offs_bn = tl.max_contiguous(tl.multiple_of(offs_bn, BLOCK_N), BLOCK_N)
         mask_m = offs_m < M
@@ -539,7 +541,7 @@ _TMA_BEST_CACHE: dict[tuple[int, int, int, int, bool, bool, int], tuple[int, int
 _TMA_2STG_BEST: dict[tuple[int, int, int, int, bool, bool, int], tuple[int, int, int, int, bool]] = {}
 _LARGE_NARROW_BEST: dict[tuple[int, int, int, int, bool, bool, int], tuple[str, Any]] = {}
 _INIT_META: dict[str, Any] = {}
-_TCGEN05_LIB: Optional[ctypes.CDLL] = None
+_TCGEN05_LIB: ctypes.CDLL | None = None
 _TCGEN05_META: dict[str, Any] = {"available": False}
 
 
@@ -568,7 +570,7 @@ def _get_dev_meta(device: torch.device) -> tuple[int, int]:
     return sm_num, num_sms
 
 
-def _get_atom_filter(device: torch.device) -> tuple[Optional[str], dict[tuple[int, int, int, int, bool], str]]:
+def _get_atom_filter(device: torch.device) -> tuple[str | None, dict[tuple[int, int, int, int, bool], str]]:
     _, _, cc_key = _get_dev_info(device)
     probe = _ATOM_CACHE.get(cc_key)
     if probe is None:
@@ -814,10 +816,8 @@ def _load_tcgen05_extension(sm_num: int) -> dict[str, Any]:
         ]
         pr = subprocess.run(cmd, capture_output=True, text=True)
         if pr.returncode != 0:
-            try:
+            with contextlib.suppress(OSError):
                 tmp_so.unlink(missing_ok=True)
-            except OSError:
-                pass
             _TCGEN05_META["error"] = pr.stderr[:1200]
             return _TCGEN05_META
         os.replace(tmp_so, so_path)
@@ -833,11 +833,11 @@ def _load_tcgen05_extension(sm_num: int) -> dict[str, Any]:
     lib.tcgen05_slabfold_bf16.restype = ctypes.c_int
     _TCGEN05_LIB = lib
 
-    spill_lines = [l.strip() for l in ptxas_stderr.splitlines() if "spill" in l or "Used " in l]
+    spill_lines = [line.strip() for line in ptxas_stderr.splitlines() if "spill" in line or "Used " in line]
     zero_spills = all(
-        "0 bytes spill stores, 0 bytes spill loads" in l
-        for l in ptxas_stderr.splitlines()
-        if "spill stores" in l
+        "0 bytes spill stores, 0 bytes spill loads" in line
+        for line in ptxas_stderr.splitlines()
+        if "spill stores" in line
     )
     _TCGEN05_META = {
         "checked": True,
@@ -1003,7 +1003,7 @@ def _call_tcgen05(
     a: torch.Tensor,
     b_raw: torch.Tensor,
     c: torch.Tensor,
-    bias: Optional[torch.Tensor],
+    bias: torch.Tensor | None,
     n_slabs: int,
     slab_tiles: int,
     num_sms: int,
@@ -1036,7 +1036,7 @@ def _get_dummy_sk1_bufs(device: torch.device, capturing: bool) -> tuple[torch.Te
 
 
 def _run_tma_n1(
-    a: torch.Tensor, b_raw: torch.Tensor, c: torch.Tensor, bias: Optional[torch.Tensor],
+    a: torch.Tensor, b_raw: torch.Tensor, c: torch.Tensor, bias: torch.Tensor | None,
     slab_tiles: int, b_transposed: bool, num_sms: int, sm_num: int,
 ) -> None:
     M, K = a.shape
@@ -1077,7 +1077,8 @@ def _run_tma_n1(
             (128, 256, 4, 4, True, True),
             (128, 128, 4, 4, True, False),
             (128, 256, 4, 3, True, True),
-        ] + raw_cands
+            *raw_cands,
+        ]
 
     dom, amap = _get_atom_filter(a.device)
     cands = [
@@ -1091,7 +1092,7 @@ def _run_tma_n1(
 
 
 def _run_2stg_tma_splitk(
-    a: torch.Tensor, b_raw: torch.Tensor, c: torch.Tensor, bias: Optional[torch.Tensor],
+    a: torch.Tensor, b_raw: torch.Tensor, c: torch.Tensor, bias: torch.Tensor | None,
     n_slabs: int, slab_tiles: int, b_transposed: bool, sm_num: int,
 ) -> None:
     M, K = a.shape
@@ -1149,7 +1150,7 @@ def _run_2stg_tma_splitk(
 
 
 def _run_large_narrow_tma(
-    a: torch.Tensor, b_raw: torch.Tensor, c: torch.Tensor, bias: Optional[torch.Tensor],
+    a: torch.Tensor, b_raw: torch.Tensor, c: torch.Tensor, bias: torch.Tensor | None,
     n_slabs: int, slab_tiles: int, b_transposed: bool, num_sms: int, sm_num: int,
 ) -> None:
     M, K = a.shape
@@ -1234,7 +1235,7 @@ def _launch_splitk_direct(
     a: torch.Tensor,
     b_view: torch.Tensor,
     c: torch.Tensor,
-    bias: Optional[torch.Tensor],
+    bias: torch.Tensor | None,
     ws: torch.Tensor,
     sem: torch.Tensor,
     n_slabs: int,
@@ -1273,8 +1274,8 @@ def _unified_gemm_dispatch(
     a: torch.Tensor,
     b_raw: torch.Tensor,
     b_transposed: bool,
-    bias: Optional[torch.Tensor] = None,
-    out: Optional[torch.Tensor] = None,
+    bias: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     # Zero-copy recognition of transposed 2D views (e.g., `torch.mm(x, weight.t())`, `torch.addmm(b, x, weight.t())`)
     if not b_raw.is_contiguous() and b_raw.ndim == 2 and b_raw.t().is_contiguous():
@@ -1289,8 +1290,8 @@ def _unified_gemm_dispatch(
     assert (b_raw.shape[1] if b_transposed else b_raw.shape[0]) == K
 
     # Only 1D [N] bias fuses inside the GPU GEMM epilogue; general broadcastable 2D/scalar biases add after GEMM
-    fused_bias: Optional[torch.Tensor] = None
-    post_bias: Optional[torch.Tensor] = None
+    fused_bias: torch.Tensor | None = None
+    post_bias: torch.Tensor | None = None
     if bias is not None:
         if bias.ndim == 1 and bias.shape[0] == N:
             fused_bias = bias if bias.is_contiguous() else bias.contiguous()
@@ -1371,11 +1372,13 @@ def _unified_gemm_dispatch(
                     split_k=min(4, n_slabs),
                 )
                 return _finish(c)
-            grid = lambda META: (
-                ((M + META["BLOCK_M"] - 1) // META["BLOCK_M"]) * ((N + META["BLOCK_N"] - 1) // META["BLOCK_N"]),
-                META["SPLIT_K"],
-            )
-            tuner[grid](
+            def _grid_sk(meta: dict[str, Any]) -> tuple[int, int]:
+                return (
+                    ((M + meta["BLOCK_M"] - 1) // meta["BLOCK_M"]) * ((N + meta["BLOCK_N"] - 1) // meta["BLOCK_N"]),
+                    meta["SPLIT_K"],
+                )
+
+            tuner[_grid_sk](
                 a, b_view, c, fused_bias if fused_bias is not None else c, ws, sem,
                 M, N, K, n_slabs, slab_tiles,
                 _m_bucket(M), (N + 63) >> 6, (K + 63) >> 6, n_slabs,
@@ -1395,11 +1398,14 @@ def _unified_gemm_dispatch(
             split_k=1,
         )
         return _finish(c)
-    grid = lambda META: (
-        ((M + META["BLOCK_M"] - 1) // META["BLOCK_M"]) * ((N + META["BLOCK_N"] - 1) // META["BLOCK_N"]),
-        1,
-    )
-    tuner[grid](
+
+    def _grid_ldg(meta: dict[str, Any]) -> tuple[int, int]:
+        return (
+            ((M + meta["BLOCK_M"] - 1) // meta["BLOCK_M"]) * ((N + meta["BLOCK_N"] - 1) // meta["BLOCK_N"]),
+            1,
+        )
+
+    tuner[_grid_ldg](
         a, b_view, c, fused_bias if fused_bias is not None else c, dummy_ws, dummy_sem,
         M, N, K, n_slabs, slab_tiles,
         _m_bucket(M), (N + 63) >> 6, (K + 63) >> 6, n_slabs,
@@ -1411,12 +1417,12 @@ def _unified_gemm_dispatch(
 
 
 __all__ = [
-    "HAS_TRITON",
     "HAS_HOST_TMA",
+    "HAS_TRITON",
     "_ATOM_CACHE",
+    "_autotune_cached",
     "_cpu_canonical_gemm",
     "_get_dev_meta",
-    "_autotune_cached",
     "_unified_gemm_dispatch",
     "discover_silicon_atom_cosets",
     "init_fleet_invariant_ops",

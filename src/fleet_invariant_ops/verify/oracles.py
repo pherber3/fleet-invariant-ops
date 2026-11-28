@@ -12,7 +12,8 @@ Provides:
 
 from __future__ import annotations
 
-from typing import Literal, Optional, Sequence
+from collections.abc import Sequence
+from typing import Literal
 
 from .f2_flag_algebra import (
     CombinatorKind,
@@ -51,7 +52,7 @@ def enumerate_gl_f2(d: int) -> list[tuple[int, ...]]:
 def enumerate_agl_schedules(
     d: int,
     combinator: CombinatorKind,
-    d_carry: Optional[int] = None,
+    d_carry: int | None = None,
 ) -> list[TypedReductionSchedule]:
     """
     Enumerate ALL |AGL_d(F2)| = |GL_d(F2)| * 2^d affine reduction schedules
@@ -156,10 +157,7 @@ def _emit_f32_trunc_magnitude(total_int: int, quantum_exp: int) -> int:
 
     if top_exp >= -126:
         raw_out_exp = top_exp + 127
-        if bl - 1 >= 23:
-            mant24 = mag >> (bl - 1 - 23)
-        else:
-            mant24 = mag << (23 - (bl - 1))
+        mant24 = (mag >> (bl - 1 - 23)) if (bl - 1 >= 23) else (mag << (23 - (bl - 1)))
         frac23 = mant24 & 0x7FFFFF
         return (out_sign << 31) | (raw_out_exp << 23) | frac23
 
@@ -176,7 +174,7 @@ def tcgen05_mma_oracle_u32(
     b_u32_seq: Sequence[int],
     c_u32: int,
     ab_format: Literal["tf32", "bf16"] = "tf32",
-    d_carry: Optional[int] = None,
+    d_carry: int | None = None,
     carry_guard_bits: int = 4,
 ) -> int:
     """
@@ -204,12 +202,12 @@ def tcgen05_mma_oracle_u32(
         inf_signs.add(c_sign)
 
     # Decode products
-    products: list[Optional[tuple[int, int, int]]] = []  # (signed_prod_mant, prod_lsb_exp, prod_unb_exp)
+    products: list[tuple[int, int, int] | None] = []  # (signed_prod_mant, prod_lsb_exp, prod_unb_exp)
     nonzero_exps: list[int] = []
     if c_kind == "finite":
         nonzero_exps.append(c_unb)
 
-    for a_raw, b_raw in zip(a_u32_seq, b_u32_seq):
+    for a_raw, b_raw in zip(a_u32_seq, b_u32_seq, strict=True):
         ak, asign, amant, alsb, aunb = _decode_truncated_container(a_raw, frac_bits)
         bk, bsign, bmant, blsb, bunb = _decode_truncated_container(b_raw, frac_bits)
 

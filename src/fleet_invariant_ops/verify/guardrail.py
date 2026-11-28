@@ -18,10 +18,10 @@ Evaluates 14 realistic RL-agent kernel candidates (`SOL-ExecBench` / `KernelBenc
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
 import time
-from typing import Literal, Optional
+from dataclasses import dataclass
+from typing import Literal
 
 from .f2_flag_algebra import (
     ScaleScope,
@@ -30,7 +30,6 @@ from .f2_flag_algebra import (
 )
 from .ir_extractor import audit_ptx, audit_sass_functions
 from .witness import synthesize_divergence_witness
-
 
 # ---------------------------------------------------------------------------
 # 1. Exact Olver/Higham `Relative` Bound Calculator from Reduction Tree Height
@@ -123,7 +122,7 @@ class KernelCandidateSpec:
     cand_schedule: TypedReductionSchedule
     spec_accum_dtype: str
     cand_accum_dtype: str
-    scale_scope: Optional[ScaleScope] = None
+    scale_scope: ScaleScope | None = None
     # Pre-extracted compiler IR / PTX / SASS telemetry flags (from `ir_schedule_extractor`)
     has_unqualified_ffma: bool = False
     has_approx_transcendental: bool = False
@@ -132,8 +131,8 @@ class KernelCandidateSpec:
     has_cross_request_warp_vote: bool = False
     allows_coset_reassociation: bool = True
     # Optional real PTX/SASS snippet to verify end-to-end parsing
-    ptx_snippet: Optional[str] = None
-    sass_snippet: Optional[str] = None
+    ptx_snippet: str | None = None
+    sass_snippet: str | None = None
 
 
 @dataclass(frozen=True)
@@ -146,7 +145,7 @@ class GuardrailVerdict:
     bit_identical_epsilon_zero: bool
     ref_certificate: RelativeCertificate
     cand_certificate: RelativeCertificate
-    witness_mechanism: Optional[str]
+    witness_mechanism: str | None
     check_latency_us: float
 
 
@@ -204,12 +203,13 @@ def evaluate_stage2_guardrail(cand: KernelCandidateSpec) -> GuardrailVerdict:
         reasons.append("WARP_VOTE_CROSS_REQUEST_LEAK")
 
     # 3. Quantization Scale-Scope subspace projection check (pi_batch == {0}, pi_seq == {0})
-    if cand.scale_scope is not None:
-        if not cand.scale_scope.is_batch_invariant() or not cand.scale_scope.is_seq_invariant():
-            reasons.append(
-                f"SCALE_SCOPE_CROSS_ROW_LEAK(batch_inv={cand.scale_scope.is_batch_invariant()},"
-                f"seq_inv={cand.scale_scope.is_seq_invariant()})"
-            )
+    if cand.scale_scope is not None and (
+        not cand.scale_scope.is_batch_invariant() or not cand.scale_scope.is_seq_invariant()
+    ):
+        reasons.append(
+            f"SCALE_SCOPE_CROSS_ROW_LEAK(batch_inv={cand.scale_scope.is_batch_invariant()},"
+            f"seq_inv={cand.scale_scope.is_seq_invariant()})"
+        )
 
     # 4. Exact F2 stabilizer coset check + Olver/Higham Relative certificates
     bit_identical = check_schedule_equivalence(cand.ref_schedule, cand.cand_schedule)
