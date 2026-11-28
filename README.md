@@ -13,9 +13,9 @@ In standard LLM serving and RL post-training, **changing batch size `B`**, **cha
 - Previous batch-invariant libraries (such as `thinking-machines-lab/batch_invariant_ops`) lock a single `128x128` `Split-K = 1` tile to keep reduction order fixed — leaving `3x–14x` latency on the table at small batches (`B = 1..64`) and large vocabularies (`V = 128,256`), and still breaking across `TP = 1, 2, 4` and heterogeneous `H100 <-> B200` fleets.
 
 **`fleet-invariant-ops` solves all three simultaneously:**
-1. **Coset-Filtered Autotuning (`verify/f2_flag_algebra.py`):** Models hardware reduction trees as $\mathbb{F}_2$-linear flags (`2.03 us/check`), allowing the autotuner to freely vary `BLOCK_M`, `BLOCK_N`, `SPLIT_K`, `num_warps`, and `LDG <-> Host-TMA <-> Blackwell tcgen05` **inside the exact bit-equivalent coset** of a fixed hardware-independent `canonical_slab_plan(K, N)`.
-2. **Silicon MMA Atom Partitioner:** At init time (`~18 ms` on H100), probes the live GPU's Tensor Core accumulation atom (`W = 25` bits, `K_atom = 16` on Hopper `sm_90` and Blackwell `sm_100a`/`sm_120`, `AtomClass_0_32335c89f29c` identical across `H100 == H200 == B200`!) and admits only bit-equivalent MMA instructions.
-3. **Zero-Spill Continuous-TMA & NVLink Collectives:** Pairs a zero-spill Blackwell `sm_100a` `tcgen05.mma` + TMA continuous-pipeline CUDA kernel (`csrc/tcgen05_continuous_slabfold.cu`) with a zero-copy CUDA-IPC One-Shot NVLink Butterfly AllReduce (`collectives/nvlink_oneshot_ipc.py`) that beats stock `NCCL` by `1.3–1.9x` on `16 KB – 4 MB` payloads.
+1. **Coset-Filtered Autotuning (`slab_plan.py`, `verify/f2_flag_algebra.py`):** Models hardware reduction trees as $\mathbb{F}_2$-linear flags (`2.03 us/check`), allowing the autotuner to freely vary `BLOCK_M`, `BLOCK_N`, `SPLIT_K`, `num_warps`, and `LDG <-> Host-TMA <-> Blackwell tcgen05` **inside the exact bit-equivalent coset** of a fixed hardware-independent `canonical_slab_plan(K, N)`.
+2. **Silicon MMA Atom Partitioner (`gemm.py`):** At init time (`~18 ms` on H100), probes the live GPU's Tensor Core accumulation atom (`W = 25` bits, `K_atom = 16` on Hopper `sm_90` and Blackwell `sm_100a`/`sm_120`, `AtomClass_0_32335c89f29c` identical across `H100 == H200 == B200`!) and admits only bit-equivalent MMA instructions.
+3. **Production-Hardened Autograd, Multi-Dtype, CUDAGraph & NVLink Collectives:** Preserves native PyTorch autograd (`loss.backward()`, bit-invariant `grad_x` across `F.linear`, `F.rms_norm`, and `torch.bmm`), runs `BF16`, `FP16`, and IEEE `FP32` natively on GPU with zero-copy `weight.t()` TMA/`tcgen05` dispatch, supports cold `torch.cuda.CUDAGraph` capture & multi-stream execution, and pairs a zero-spill Blackwell `sm_100a` `tcgen05.mma` + TMA CUDA kernel (`csrc/tcgen05_continuous_slabfold.cu`) with a zero-copy CUDA-IPC One-Shot NVLink Butterfly AllReduce (`collectives/nvlink_oneshot_ipc.py`).
 
 ---
 
@@ -26,14 +26,18 @@ import torch
 import torch.nn.functional as F
 from fleet_invariant_ops import set_batch_invariant_mode
 
+x = torch.randn(32, 128, dtype=torch.bfloat16)
+weight = torch.randn(64, 128, dtype=torch.bfloat16)
+bias = torch.randn(64, dtype=torch.bfloat16)
+
 with set_batch_invariant_mode(True):
-    # Exact bit-for-bit parity: row 0 of B=4096 == B=1 solo (0 raw uint16 flips!)
+    # Exact bit-for-bit parity: row 0 of B=32 == B=1 solo (0 raw uint16 flips!)
     y_batched = F.linear(x, weight, bias)
     y_solo = F.linear(x[:1], weight, bias)
     assert torch.equal(y_batched[:1].view(torch.uint16), y_solo.view(torch.uint16))
 ```
 
-All `thinking-machines-lab/batch_invariant_ops` entry points (`set_batch_invariant_mode`, `enable_batch_invariant_mode`, `disable_batch_invariant_mode`, `is_batch_invariant_mode_enabled`, `get_batch_invariant_attention_block_size`) are exported one-for-one, intercepting `aten::mm`, `aten::addmm`, 2D/3D/ND `aten::linear`, `aten::_log_softmax`, `aten::mean.dim`, and `aten::rms_norm` via `torch.library`.
+All `thinking-machines-lab/batch_invariant_ops` entry points (`set_batch_invariant_mode`, `enable_batch_invariant_mode`, `disable_batch_invariant_mode`, `is_batch_invariant_mode_enabled`, `get_batch_invariant_attention_block_size`) are exported one-for-one, intercepting `aten::mm`, `aten::addmm`, `aten::bmm`, `aten::_log_softmax`, `aten::mean.dim`, and `aten::rms_norm` via `torch.library` while preserving native `F.linear` autograd (`loss.backward()`).
 
 ---
 
@@ -43,7 +47,7 @@ All `thinking-machines-lab/batch_invariant_ops` entry points (`set_batch_invaria
 # Core package (editable install)
 pip install -e .
 
-# Run CPU unit tests (drop-in API, F2 flag algebra, witness/guardrail, TP shard parity)
+# Run CPU unit tests (drop-in API, autograd/practicality, F2 flag algebra, TP shard parity)
 pip install -e ".[dev]"
 pytest
 
@@ -87,18 +91,23 @@ All raw machine-verifiable JSONs are archived in `benchmarks/results/`.
 ```text
 src/fleet_invariant_ops/
 ├── __init__.py                         # 100% drop-in TML API + direct ops + lazy subpackages
-├── ops.py                              # Unified Triton TMA / SplitK / Butterfly + torch.library mode
-├── attention.py                        # 0-bit S=1 == S>1 BatchInvariantFlashDecodeWorkspace
+├── slab_plan.py                        # Hardware-independent canonical_slab_plan(K, N) + lazy F2 coset filter
+├── gemm.py                             # Silicon atom partitioner, TMA/SplitK/tcgen05 kernels, CUDAGraph-safe autotuner
+├── reductions.py                       # Zero-loss log_softmax, mean, and autograd-capable RMSNorm
+├── ops.py                              # Public batch_invariant_* API + torch.library mode hooks
+├── attention.py                        # 0-bit S=1 == S>1 FlashDecode-GQA (arbitrary D_h, N_SPLITS, G > 16)
 ├── csrc/
-│   └── tcgen05_continuous_slabfold.cu  # Zero-spill Blackwell sm_100a tcgen05.mma + TMA CUDA kernel
+│   ├── tcgen05_continuous_slabfold.cu  # Zero-spill Blackwell sm_100a tcgen05.mma + TMA CUDA kernel
+│   └── nvlink_oneshot_bfly.cu          # Fixed-grid CUDA-IPC One-Shot NVLink Butterfly AllReduce kernel
 ├── verify/
-│   ├── f2_flag_algebra.py              # 2.03 us F2 linear-layout reduction-schedule verifier
+│   ├── f2_flag_algebra.py              # 2.03 us F2 linear-layout reduction-schedule verifier + shuffle synthesizer
+│   ├── oracles.py                      # tcgen05 MMA hardware oracle & GL/AGL enumerators
 │   ├── ir_extractor.py                 # Stage-2 .ttgir / .ptx / .sass schedule extractor
 │   ├── witness.py                      # 2.70 us 1-shot floating-point divergence witness generator
 │   └── guardrail.py                    # 3.30 us RL Floats-as-Reals kernel exploit filter
 └── collectives/
     ├── canonical_allreduce.py          # TP=1..16 canonical RD / Rabenseifner / AllGather-Bfly
-    ├── nvlink_oneshot_ipc.py           # Zero-copy CUDA-IPC P2P One-Shot NVLink Butterfly
+    ├── nvlink_oneshot_ipc.py           # Zero-copy CUDA-IPC P2P One-Shot NVLink Butterfly launcher
     └── tp_layers.py                    # ColumnParallelLinear, RowParallelLinear, TP Transformer block
 ```
 
@@ -108,4 +117,4 @@ src/fleet_invariant_ops/
 
 1. **Cross-Architecture Silicon Accumulator Width (`W`):** Hopper (`sm_90`), Blackwell Datacenter (`sm_100a`), and Blackwell Workstation (`sm_120`) share the identical `W = 25`-bit, `K_atom = 16` BF16 MMA accumulation atom (`AtomClass_0_32335c89f29c`), enabling exact `0`-bit `H100 == H200 == B200` cross-fleet parity. Older Ada (`sm_89`, `W = 24`, `K_atom = 8`) forms a distinct silicon atom class: `fleet-invariant-ops` is `0`-bit batch-invariant *within* `sm_89` and automatically detects the atom mismatch via `discover_silicon_atom_cosets()` rather than silently claiming cross-generation parity with `sm_89`.
 2. **B200 Narrow-`N` Physical Tile Quantization:** On `B200` (`148` SMs), `14336x1024` at `B = 4096` with `BM = 128, BN = 256` creates `128` output tiles (`128 / 148 = 86.49%` SM occupancy), where our zero-spill `tcgen05` kernel hits `86.5%` of `cuBLAS` (`1,319.5 TF`, `100%` of active-SM peak). On `4096x512` at `B = 4096`, `cuBLAS` takes only `19.5 us`, while our `8`-slab `tcgen05` kernel takes `27.7 us` (`70.4%`, `621 TF`, `+8.2 us` across 8 TMEM slab folds).
-3. **CPU Fallback:** When running on CPU (`not tensor.is_cuda`), `ops.py` executes an exact row-independent FP32 reference so `set_batch_invariant_mode(True)` passes strict `0`-bit unit tests in CPU-only CI environments; production throughput requires a CUDA GPU with Triton (`>= 3.0`) and optionally `nvcc` (`>= 12.8`) for the Blackwell `sm_100a` extension.
+3. **CPU Fallback:** When running on CPU (`not tensor.is_cuda`), `gemm.py` and `reductions.py` execute exact row-independent FP32 references so `set_batch_invariant_mode(True)` passes strict `0`-bit forward and backward unit tests in CPU-only CI environments; production throughput requires a CUDA GPU with Triton (`>= 3.0`) and optionally `nvcc` (`>= 12.8`) for the Blackwell `sm_100a` extension.

@@ -7,6 +7,7 @@ Runs cleanly and deterministically on CPU with zero GPU or external-file depende
 
 from __future__ import annotations
 
+import importlib.util
 import json
 from pathlib import Path
 
@@ -16,10 +17,10 @@ import torch
 
 from fleet_invariant_ops.collectives import (
     CUDA_SRC,
+    CUDA_SRC_PATH,
     MAX_BLOCKS,
     CanonicalTPTransformerBlock,
     canonical_butterfly_fold_slabs,
-    run_tp_collective_invariance_benchmark,
 )
 from fleet_invariant_ops.verify import (
     LinearLayout,
@@ -36,16 +37,27 @@ from fleet_invariant_ops.verify import (
     f32_to_u32,
     make_triton_mma_reduce_schedule,
     parse_ttgir_text,
-    run_exhaustive_witness_benchmark,
-    run_rl_guardrail_benchmark,
     synthesize_canonical_shuffle,
     synthesize_divergence_witness,
     tcgen05_mma_oracle_u32,
 )
+from fleet_invariant_ops.verify import f2_flag_algebra as f2_mod
+from fleet_invariant_ops.verify import oracles as oracles_mod
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load_bench_module(name: str):
+    path = REPO_ROOT / "benchmarks" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"bench_{name}", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 # ==============================================================================
-# 1. F2 Flag Algebra Tests
+# 1. F2 Flag Algebra & Oracles Tests
 # ==============================================================================
 
 
@@ -64,11 +76,9 @@ def test_f2_butterfly_borel_and_xor_equivalence() -> None:
         return TypedReductionSchedule(ll, (st,), name="bfly")
 
     ref = _mk((1, 2, 4), swz=0)
-    # Borel upper-triangular + arbitrary XOR swizzle => equivalent
     borel = _mk((1, 3, 7), swz=5)
     assert check_schedule_equivalence(ref, borel) is True
 
-    # Non-Borel axis swap => NOT equivalent
     bad = _mk((2, 1, 4), swz=0)
     assert check_schedule_equivalence(ref, bad) is False
 
@@ -86,14 +96,21 @@ def test_triton_mma_reduce_canonical_shuffle_synthesis() -> None:
     s64 = make_triton_mma_reduce_schedule(64, 64, 4, "mmav2_m16n8")
     s128 = make_triton_mma_reduce_schedule(128, 64, 4, "mmav2_m16n8")
 
-    # BM=64 vs BM=128 share the same reduction flag while BM=16 differs
     assert check_schedule_equivalence(s64, s128) is True
     plan = synthesize_canonical_shuffle(s64, s16)
     assert plan is not None
     assert plan.synthesis_time_us >= 0.0
 
 
-def test_tcgen05_mma_oracle_permutation_invariance() -> None:
+def test_oracles_split_and_tcgen05_permutation_invariance() -> None:
+    # Verify backwards-compatible re-export from f2_flag_algebra and dedicated oracles module
+    assert f2_mod.tcgen05_mma_oracle_u32 is oracles_mod.tcgen05_mma_oracle_u32
+    assert f2_mod.enumerate_gl_f2 is oracles_mod.enumerate_gl_f2
+    assert f2_mod.enumerate_agl_schedules is oracles_mod.enumerate_agl_schedules
+    # Verify dead Wave-1 functions are removed
+    for removed in ("ieee_fmax", "symmetric_online_softmax_merge", "simulate_distributed_schedule_reduce"):
+        assert not hasattr(f2_mod, removed)
+
     rng = np.random.default_rng(12345)
     a_u32 = [f32_to_u32(float(x)) for x in rng.standard_normal(16).astype(np.float32)]
     b_u32 = [f32_to_u32(float(x)) for x in rng.standard_normal(16).astype(np.float32)]
@@ -171,12 +188,12 @@ def test_ptx_and_sass_static_audits() -> None:
 
 
 def test_constructive_witness_100pct_1shot_hits_and_speed() -> None:
-    report = run_exhaustive_witness_benchmark()
+    suites = _load_bench_module("verify_suites")
+    report = suites.run_exhaustive_witness_benchmark()
     for key, entry in report.items():
         if isinstance(entry, dict) and "hit_rate" in entry:
             assert entry["hit_rate"] == 1.0, f"Witness hit_rate < 1.0 for {key}: {entry}"
 
-    # Direct single-pair witness check
     scheds = enumerate_agl_schedules(2, "Butterfly")
     s1 = scheds[0]
     s2 = next(s for s in scheds if not check_schedule_equivalence(s1, s))
@@ -188,7 +205,8 @@ def test_constructive_witness_100pct_1shot_hits_and_speed() -> None:
 
 
 def test_rl_stage2_guardrail_14_candidates_and_certificate() -> None:
-    report = run_rl_guardrail_benchmark()
+    suites = _load_bench_module("verify_suites")
+    report = suites.run_rl_guardrail_benchmark()
     assert report["total_candidates"] == 14
     assert report["legitimate_accepted"] == "7/7"
     assert report["exploits_rejected"] == "7/7"
@@ -206,12 +224,13 @@ def test_rl_stage2_guardrail_14_candidates_and_certificate() -> None:
 
 
 # ==============================================================================
-# 4. TP Collective Invariance, Fixed-Grid IPC Fix & TP Layers Tests
+# 4. TP Collective Invariance, Extracted CUDA File & TP Layers Tests
 # ==============================================================================
 
 
 def test_tp_collective_invariance_tp1_to_tp16_and_permutations() -> None:
-    report = run_tp_collective_invariance_benchmark()
+    tp_sim = _load_bench_module("tp_collective_sim")
+    report = tp_sim.run_tp_collective_invariance_benchmark()
     alg = report["algebraic_rank_extension_proofs"]
     assert alg["butterfly_all_TP_1_2_4_8_16_equiv_to_TP1"] is True
     assert alg["butterfly_TP8_borel_and_xor5_equiv_to_TP1"] is True
@@ -223,8 +242,11 @@ def test_tp_collective_invariance_tp1_to_tp16_and_permutations() -> None:
             assert cell["torch_equal"] is True and cell["max_ulp"] == 0.0
 
 
-def test_nvlink_oneshot_cuda_source_has_fixed_grid_lockstep_epoch_fix() -> None:
-    """Verify the mixed-size barrierless lockstep epoch fix in nvlink_oneshot_ipc.py."""
+def test_nvlink_oneshot_cuda_extracted_to_csrc_with_lockstep_epoch_fix() -> None:
+    """Verify CUDA source lives in csrc/nvlink_oneshot_bfly.cu with fixed-grid lockstep epoch fix."""
+    assert CUDA_SRC_PATH.exists()
+    assert CUDA_SRC_PATH.name == "nvlink_oneshot_bfly.cu"
+    assert CUDA_SRC_PATH.parent.name == "csrc"
     assert f"#define MAX_BLOCKS {MAX_BLOCKS}" in CUDA_SRC
     assert "constexpr int blocks = MAX_BLOCKS;" in CUDA_SRC
     assert "const int nblk = MAX_BLOCKS;" in CUDA_SRC
@@ -281,7 +303,7 @@ def test_tp_layers_bit_exact_parity_across_tp_on_cpu(tp_size: int) -> None:
 
 
 def test_curated_benchmark_results_json_loadable_and_clean() -> None:
-    results_dir = Path(__file__).resolve().parent.parent / "benchmarks" / "results"
+    results_dir = REPO_ROOT / "benchmarks" / "results"
     for fname in (
         "h100_4gpu_tp_v2_oneshot_results.json",
         "b200_crossfleet_rl_results.json",

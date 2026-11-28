@@ -497,11 +497,13 @@ int launch_impl(
 
     constexpr int SMEM_BYTES = NUM_STAGES * (128 * 64 * 2 + 64 * BN * 2) + 10240 + 512;
     auto* fn = tcgen05_continuous_slabfold_kernel<BN, NUM_STAGES, TMEM_COLS, TMEM_SLOTS, MIN_BLOCKS, B_TRANSPOSED, HAS_BIAS>;
-    static bool attr_set = false;
-    if (!attr_set) {
+    static bool attr_set[64] = {false};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev >= 0 && dev < 64 && !attr_set[dev]) {
         cudaError_t e = cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES);
         if (e != cudaSuccess) return -3;
-        attr_set = true;
+        attr_set[dev] = true;
     }
 
     int num_tiles = ((M + 127) / 128) * ((N + BN - 1) / BN);

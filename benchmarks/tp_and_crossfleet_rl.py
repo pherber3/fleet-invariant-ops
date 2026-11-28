@@ -4,14 +4,13 @@ TP-Invariance, Cross-Fleet RL Rollout Parity & Static Verifier Benchmark CLI
 
 Modes:
   - ``--mode summary``: Prints the curated hardware measurements from
-    ``benchmarks/results/`` (4x H100 NVLink ``TP=1..4`` One-Shot IPC,
+    ``benchmarks/results/`` (4x NVLink ``TP=1..4`` One-Shot IPC,
     heterogeneous ``H100 TP=2 decode == B200 TP=1 prefill`` RL importance
     sampling, and static F2 verifier / witness / guardrail results).
   - ``--mode cpu-sim``: Runs live local CPU verification of:
-      1. ``verify.witness.run_exhaustive_witness_benchmark()`` (100% 1-shot hit rate)
-      2. ``verify.guardrail.run_rl_guardrail_benchmark()`` (14/14 guardrail accuracy)
-      3. ``collectives.canonical_allreduce.run_tp_collective_invariance_benchmark()``
-         (``TP = 1, 2, 4, 8, 16`` 0-ULP shard parity + Borel/XOR permutation invariance)
+      1. ``benchmarks/verify_suites.py`` (100% 1-shot witness hit rate + 14/14 guardrail)
+      2. ``benchmarks/tp_collective_sim.py`` (``TP = 1, 2, 4, 8, 16`` 0-ULP shard parity
+         + Borel/XOR rank permutation invariance)
   - ``--mode multi-gpu-tp``: Runs live ``torch.distributed`` NCCL/NVLink
     canonical butterfly AllReduce parity check (launch via ``torchrun``).
 """
@@ -20,22 +19,26 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 
 import torch
 import torch.distributed as dist
 
-from fleet_invariant_ops.collectives import (
-    canonical_nvlink_butterfly_allreduce_fp32,
-    run_tp_collective_invariance_benchmark,
-)
-from fleet_invariant_ops.verify import (
-    run_exhaustive_witness_benchmark,
-    run_rl_guardrail_benchmark,
-)
+from fleet_invariant_ops.collectives import canonical_nvlink_butterfly_allreduce_fp32
 
-RESULTS_DIR = Path(__file__).resolve().parent / "results"
+BENCH_DIR = Path(__file__).resolve().parent
+RESULTS_DIR = BENCH_DIR / "results"
+
+
+def _load_sibling_module(name: str):
+    path = BENCH_DIR / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def _run_summary() -> None:
@@ -92,16 +95,16 @@ def _run_summary() -> None:
 
 def _run_cpu_sim() -> None:
     print("Running live CPU verification (witness + RL guardrail + TP=1..16 collectives)...")
-    w = run_exhaustive_witness_benchmark()
-    g = run_rl_guardrail_benchmark()
-    c = run_tp_collective_invariance_benchmark()
+    verify_suites = _load_sibling_module("verify_suites")
+    tp_sim = _load_sibling_module("tp_collective_sim")
+    w = verify_suites.run_exhaustive_witness_benchmark()
+    g = verify_suites.run_rl_guardrail_benchmark()
+    c = tp_sim.run_tp_collective_invariance_benchmark()
     print(
         json.dumps(
             {
-                "witness_summary": w.get("summary", w),
-                "rl_guardrail_summary": {
-                    k: v for k, v in g.items() if k != "verdicts"
-                },
+                "witness_summary": w.get("timing_us", w),
+                "rl_guardrail_summary": {k: v for k, v in g.items() if k != "verdicts"},
                 "tp_algebraic_proofs": c["algebraic_rank_extension_proofs"],
             },
             indent=2,

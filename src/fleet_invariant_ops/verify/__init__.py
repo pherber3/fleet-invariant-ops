@@ -1,6 +1,6 @@
 """
-Typed F2 Flag-Coset Verifier, IR Extractor, Divergence Witness & RL Guardrail
-=============================================================================
+Typed F2 Flag-Coset Verifier, IR Extractor, Oracles, Divergence Witness & RL Guardrail
+======================================================================================
 
 Static algebraic verification for floating-point reduction invariance over
 ``AGL_d(F2) = GL_d(F2) |x F2^d``.
@@ -16,8 +16,6 @@ from .f2_flag_algebra import (
     ShuffleExchangeStep,
     TypedReductionSchedule,
     check_schedule_equivalence,
-    enumerate_agl_schedules,
-    enumerate_gl_f2,
     f2_invert,
     f2_matmul,
     f2_matvec,
@@ -29,20 +27,16 @@ from .f2_flag_algebra import (
     is_unit_upper_triangular_f2,
     make_triton_mma_reduce_schedule,
     max_ulp_diff_f32,
-    simulate_distributed_schedule_reduce,
     synthesize_canonical_shuffle,
-    tcgen05_mma_oracle_u32,
     u32_to_f32,
 )
 from .guardrail import (
     GuardrailVerdict,
     KernelCandidateSpec,
     RelativeCertificate,
-    build_14_candidate_suite,
     compute_schedule_tree_height,
     emit_relative_certificate,
     evaluate_stage2_guardrail,
-    run_rl_guardrail_benchmark,
 )
 from .ir_extractor import (
     ParsedBlockedAttr,
@@ -54,19 +48,21 @@ from .ir_extractor import (
     PTXAuditReport,
     SASSFunctionAudit,
     audit_ptx,
-    audit_real_ir_corpora,
     audit_sass_functions,
     blocked_attr_to_schedule,
     extract_reduce_schedules_from_ttgir,
     linear_attr_to_schedule,
     mma_attr_to_schedule,
-    parse_flag_algebra_triton_headers,
     parse_ttgir_text,
+)
+from .oracles import (
+    enumerate_agl_schedules,
+    enumerate_gl_f2,
+    tcgen05_mma_oracle_u32,
 )
 from .witness import (
     DivergenceWitness,
     eval_schedule_on_witness,
-    run_exhaustive_witness_benchmark,
     synthesize_divergence_witness,
 )
 
@@ -92,10 +88,8 @@ __all__ = [
     "ShuffleExchangeStep",
     "TypedReductionSchedule",
     "audit_ptx",
-    "audit_real_ir_corpora",
     "audit_sass_functions",
     "blocked_attr_to_schedule",
-    "build_14_candidate_suite",
     "check_schedule_equivalence",
     "compute_schedule_tree_height",
     "emit_relative_certificate",
@@ -117,11 +111,7 @@ __all__ = [
     "make_triton_mma_reduce_schedule",
     "max_ulp_diff_f32",
     "mma_attr_to_schedule",
-    "parse_flag_algebra_triton_headers",
     "parse_ttgir_text",
-    "run_exhaustive_witness_benchmark",
-    "run_rl_guardrail_benchmark",
-    "simulate_distributed_schedule_reduce",
     "synthesize_canonical_shuffle",
     "synthesize_divergence_witness",
     "tcgen05_mma_oracle_u32",

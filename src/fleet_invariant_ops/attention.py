@@ -4,10 +4,12 @@ Batch-Invariant FlashDecoding-GQA Attention (`attention.py`).
 Provides:
   - `get_batch_invariant_attention_block_size()` (drop-in TML compatibility helper, returns `64`).
   - `BatchInvariantFlashDecodeWorkspace` and `flashdecode_gqa_bi_forward(...)`:
-    3D-grid `(H_kv, N_SPLITS, S)` Triton FlashDecoding-GQA locking `BLOCK_M = 16`,
-    `BLOCK_N = 64`, `N_SPLITS`, and the per-query-slot causal loop identically across
-    `S = 1` autoregressive decode and `S > 1` batched speculative verification (`0` raw
-    `uint16` bit mismatches!), with optional zero-extra-HBM-read in-register Page-LSE
+    3D-grid `(H_kv, N_SPLITS, S * ceil(G / 16))` Triton FlashDecoding-GQA locking
+    `BLOCK_M = 16`, `BLOCK_N = 64`, `N_SPLITS`, and the per-query-slot causal loop
+    identically across `S = 1` autoregressive decode and `S > 1` batched speculative
+    verification (`0` raw `uint16` bit mismatches!), supporting arbitrary non-power-of-2
+    head dimensions `D_h` (e.g., `80`, `96`), arbitrary `N_SPLITS` (e.g., `3`), and
+    MQA/GQA group sizes `G > 16` (e.g., `G = 32`), with optional in-register Page-LSE
     export (`bf16(LSE_page - LSE_full)`, `0.03125 B/tok/KV-head` at `P = 64`) and a
     deterministic CPU fallback for local unit tests.
 """
@@ -29,6 +31,13 @@ except Exception:
     HAS_TRITON = False
 
 CANONICAL_ATTENTION_BLOCK_SIZE: int = 64
+
+
+def _next_pow2(x: int, min_val: int = 1) -> int:
+    v = max(min_val, 1)
+    while v < x:
+        v <<= 1
+    return v
 
 
 def get_batch_invariant_attention_block_size() -> int:
@@ -58,23 +67,30 @@ if HAS_TRITON:
         N_PAGES_PREF: tl.constexpr,
         N_SPLITS: tl.constexpr,
         G_LEN: tl.constexpr,
-        BLOCK_M: tl.constexpr,   # Fixed 16 across S=1 and S>1 (identical HMMA atom)
+        NUM_G_CHUNKS: tl.constexpr,
+        BLOCK_M: tl.constexpr,   # Fixed 16 across S=1, S>1, and all G (identical HMMA atom)
         BLOCK_N: tl.constexpr,   # Fixed 64 (exact page size P = 64)
         D_H: tl.constexpr,
+        BLOCK_D: tl.constexpr,   # next_power_of_2(D_H) for arbitrary non-pow2 D_H (e.g. 80, 96)
         EXPORT_PAGELSE: tl.constexpr,
     ):
         h_idx = tl.program_id(0)
         sp_idx = tl.program_id(1)
-        s_idx = tl.program_id(2)
+        pid2 = tl.program_id(2)
+        s_idx = pid2 // NUM_G_CHUNKS
+        g_chunk = pid2 % NUM_G_CHUNKS
 
         pages_per_split = (N_PAGES_TOT + N_SPLITS - 1) // N_SPLITS
         p_start = tl.minimum(sp_idx * pages_per_split, N_PAGES_TOT)
         p_end = tl.minimum(p_start + pages_per_split, N_PAGES_TOT)
 
-        g_offs = tl.arange(0, BLOCK_M)
-        d_offs = tl.arange(0, D_H)
+        g_offs = g_chunk * BLOCK_M + tl.arange(0, BLOCK_M)
+        d_offs = tl.arange(0, BLOCK_D)
         n_offs = tl.arange(0, BLOCK_N)
         g_mask = g_offs < G_LEN
+        d_mask = d_offs < D_H
+        gd_mask = g_mask[:, None] & d_mask[None, :]
+        kv_mask = (n_offs[:, None] < BLOCK_N) & d_mask[None, :]
 
         q_ptrs = (
             Q_ptr
@@ -83,12 +99,12 @@ if HAS_TRITON:
             + g_offs[:, None] * stride_qg
             + d_offs[None, :] * stride_qd
         )
-        q = tl.load(q_ptrs, mask=g_mask[:, None], other=0.0)
+        q = tl.load(q_ptrs, mask=gd_mask, other=0.0)
         q_pos = tl.load(Q_pos_ptr + s_idx)
 
         m_i = tl.full([BLOCK_M], -1.0e30, dtype=tl.float32)
         l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
-        acc = tl.zeros([BLOCK_M, D_H], dtype=tl.float32)
+        acc = tl.zeros([BLOCK_M, BLOCK_D], dtype=tl.float32)
 
         k_base = K_ptr + h_idx * stride_kh
         v_base = V_ptr + h_idx * stride_vh
@@ -99,8 +115,8 @@ if HAS_TRITON:
                 k_pos = t0 + n_offs
                 k_ptrs = k_base + k_pos[:, None] * stride_kt + d_offs[None, :] * stride_kd
                 v_ptrs = v_base + k_pos[:, None] * stride_vt + d_offs[None, :] * stride_vd
-                k = tl.load(k_ptrs)
-                v = tl.load(v_ptrs)
+                k = tl.load(k_ptrs, mask=kv_mask, other=0.0)
+                v = tl.load(v_ptrs, mask=kv_mask, other=0.0)
 
                 qk = tl.dot(q, tl.trans(k)) * sm_scale
                 causal = (k_pos[None, :] <= q_pos) & g_mask[:, None]
@@ -152,7 +168,7 @@ if HAS_TRITON:
             + sp_idx * stride_plsp
             + g_offs * stride_plg
         )
-        tl.store(po_ptrs, out_split, mask=g_mask[:, None])
+        tl.store(po_ptrs, out_split, mask=gd_mask)
         tl.store(pl_ptrs, lse_split, mask=g_mask)
 
     @triton.jit
@@ -166,14 +182,18 @@ if HAS_TRITON:
         stride_oh, stride_os, stride_og, stride_od,
         stride_lfh, stride_lfs, stride_lfg,
         N_SPLITS: tl.constexpr,
+        BLOCK_SP: tl.constexpr,
         D_H: tl.constexpr,
+        BLOCK_D: tl.constexpr,
     ):
         h_idx = tl.program_id(0)
         s_idx = tl.program_id(1)
         g_idx = tl.program_id(2)
 
-        sp_offs = tl.arange(0, N_SPLITS)
-        d_offs = tl.arange(0, D_H)
+        sp_offs = tl.arange(0, BLOCK_SP)
+        d_offs = tl.arange(0, BLOCK_D)
+        sp_mask = sp_offs < N_SPLITS
+        d_mask = d_offs < D_H
 
         lse_ptrs = (
             Part_LSE_ptr
@@ -182,9 +202,9 @@ if HAS_TRITON:
             + sp_offs * stride_plsp
             + g_idx * stride_plg
         )
-        lse_s = tl.load(lse_ptrs)
+        lse_s = tl.load(lse_ptrs, mask=sp_mask, other=-1.0e30)
         m_max = tl.max(lse_s, axis=0)
-        w = tl.where(lse_s > -1.0e20, tl.exp(lse_s - m_max), 0.0)
+        w = tl.where(sp_mask & (lse_s > -1.0e20), tl.exp(lse_s - m_max), 0.0)
         w_sum = tl.sum(w, axis=0)
         lse_full = m_max + tl.log(tl.maximum(w_sum, 1.0e-30))
         w_norm = w / tl.maximum(w_sum, 1.0e-30)
@@ -197,11 +217,11 @@ if HAS_TRITON:
             + g_idx * stride_pog
             + d_offs[None, :] * stride_pod
         )
-        po = tl.load(po_ptrs)
+        po = tl.load(po_ptrs, mask=sp_mask[:, None] & d_mask[None, :], other=0.0)
         out_row = tl.sum(po * w_norm[:, None], axis=0)
 
         o_ptrs = Out_ptr + h_idx * stride_oh + s_idx * stride_os + g_idx * stride_og + d_offs * stride_od
-        tl.store(o_ptrs, out_row.to(tl.bfloat16))
+        tl.store(o_ptrs, out_row.to(tl.bfloat16), mask=d_mask)
         tl.store(LSE_Full_ptr + h_idx * stride_lfh + s_idx * stride_lfs + g_idx * stride_lfg, lse_full)
 
 
@@ -226,10 +246,11 @@ class BatchInvariantFlashDecodeWorkspace:
         self.D_h = D_h
         self.n_splits = n_splits
         self.n_pages_pref = n_pages_pref
-        bm = 16
-        while bm < G:
-            bm *= 2
-        self.block_m = bm
+        # Always lock BLOCK_M = 16 and chunk G > 16 along the grid so the HMMA atom never changes
+        self.block_m = 16
+        self.num_g_chunks = (G + self.block_m - 1) // self.block_m
+        self.block_d = _next_pow2(D_h, min_val=16)
+        self.block_sp = _next_pow2(n_splits, min_val=2)
         self.part_o = torch.empty((H_kv, S, n_splits, G, D_h), dtype=torch.float32, device=dev)
         self.part_lse = torch.empty((H_kv, S, n_splits, G), dtype=torch.float32, device=dev)
         self.out = torch.empty((H_kv, S, G, D_h), dtype=torch.bfloat16, device=dev)
@@ -249,7 +270,7 @@ def _flashdecode_gqa_bi_cpu_ref(
     ws: BatchInvariantFlashDecodeWorkspace,
     export_pagelse: bool,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-    """Exact per-slot `(h, s)` independent FP32 CPU reference matching the 3D-grid schedule."""
+    """Exact per-slot `(h, s)` independent FP32 CPU reference matching the chunked 3D-grid schedule."""
     H_kv, G, S, D_h = ws.H_kv, ws.G, ws.S, ws.D_h
     block_n = CANONICAL_ATTENTION_BLOCK_SIZE
     T_cap = k.shape[2]
@@ -257,15 +278,15 @@ def _flashdecode_gqa_bi_cpu_ref(
     pages_per_split = (n_pages_tot + ws.n_splits - 1) // ws.n_splits
     sm_scale = 1.0 / math.sqrt(D_h)
 
-    q_4d = q.view(H_kv, G, S, D_h).transpose(1, 2).contiguous().float()
-    k_3d = k[0].float()
-    v_3d = v[0].float()
-    q_pos_list = [int(x) for x in q_pos.tolist()]
+    q_4d = q.detach().cpu().view(H_kv, G, S, D_h).transpose(1, 2).contiguous().float()
+    k_3d = k[0].detach().cpu().float()
+    v_3d = v[0].detach().cpu().float()
+    q_pos_list = [int(x) for x in q_pos.detach().cpu().tolist()]
 
-    out_buf = torch.empty((H_kv, S, G, D_h), dtype=torch.bfloat16, device=q.device)
-    lse_full_buf = torch.empty((H_kv, S, G), dtype=torch.float32, device=q.device)
+    out_buf = torch.empty((H_kv, S, G, D_h), dtype=torch.bfloat16, device="cpu")
+    lse_full_buf = torch.empty((H_kv, S, G), dtype=torch.float32, device="cpu")
     page_lse_buf = (
-        torch.full((H_kv, S, ws.n_pages_pref, G), -1.0e30, dtype=torch.float32, device=q.device)
+        torch.full((H_kv, S, ws.n_pages_pref, G), -1.0e30, dtype=torch.float32, device="cpu")
         if export_pagelse
         else None
     )
@@ -325,11 +346,11 @@ def _flashdecode_gqa_bi_cpu_ref(
             out_row = (part_o * w_norm[:, :, None]).sum(dim=0)
             out_buf[h, s] = out_row.to(torch.bfloat16)
 
-    out_4d = out_buf.transpose(1, 2).contiguous().view(1, H_kv * G, S, D_h)
+    out_4d = out_buf.transpose(1, 2).contiguous().view(1, H_kv * G, S, D_h).to(q.device)
     if not export_pagelse or page_lse_buf is None:
         return out_4d, None
     lm_bf16 = (page_lse_buf - lse_full_buf.unsqueeze(2)).amax(dim=3).to(torch.bfloat16)
-    return out_4d, lm_bf16.float().amax(dim=0)
+    return out_4d, lm_bf16.float().amax(dim=0).to(q.device)
 
 
 def flashdecode_gqa_bi_forward(
@@ -342,6 +363,9 @@ def flashdecode_gqa_bi_forward(
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """
     Execute strictly 0-bit `S=1 == S>1` batch-invariant FlashDecoding-GQA.
+
+    Supports arbitrary non-power-of-2 `D_h` (e.g. `80, 96`), arbitrary `n_splits` (e.g. `3`),
+    and MQA/GQA group sizes `G > 16` (e.g. `32`).
 
     Returns:
       - `out_4d`: `[1, H_q, S, D_h]` bf16 (`0` raw `uint16` flips between `S=1` and `S>1`)
@@ -360,7 +384,7 @@ def flashdecode_gqa_bi_forward(
     v_3d = v[0]
     sm_scale = 1.0 / math.sqrt(D_h)
 
-    _flashdecode_gqa_bi_stage1_kernel[(H_kv, ws.n_splits, S)](
+    _flashdecode_gqa_bi_stage1_kernel[(H_kv, ws.n_splits, S * ws.num_g_chunks)](
         q_4d, k_3d, v_3d, q_pos,
         ws.part_o, ws.part_lse, ws.page_lse,
         q_4d.stride(0), q_4d.stride(1), q_4d.stride(2), q_4d.stride(3),
@@ -374,9 +398,11 @@ def flashdecode_gqa_bi_forward(
         N_PAGES_PREF=ws.n_pages_pref,
         N_SPLITS=ws.n_splits,
         G_LEN=G,
+        NUM_G_CHUNKS=ws.num_g_chunks,
         BLOCK_M=ws.block_m,
         BLOCK_N=CANONICAL_ATTENTION_BLOCK_SIZE,
         D_H=D_h,
+        BLOCK_D=ws.block_d,
         EXPORT_PAGELSE=export_pagelse,
         num_warps=4,
     )
@@ -388,7 +414,9 @@ def flashdecode_gqa_bi_forward(
         ws.out.stride(0), ws.out.stride(1), ws.out.stride(2), ws.out.stride(3),
         ws.lse_full.stride(0), ws.lse_full.stride(1), ws.lse_full.stride(2),
         N_SPLITS=ws.n_splits,
+        BLOCK_SP=ws.block_sp,
         D_H=D_h,
+        BLOCK_D=ws.block_d,
         num_warps=2,
     )
 

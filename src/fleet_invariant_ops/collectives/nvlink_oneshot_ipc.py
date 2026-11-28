@@ -46,385 +46,22 @@ MAX_BLOCKS: int = 128
 MAX_ONESHOT_BYTES: int = 16 * 1024 * 1024  # 16 MB FP32 (4,194,304 floats)
 ONESHOT_CROSSOVER_BYTES: int = 8 * 1024 * 1024  # Crossover above 8 MB
 
-CUDA_SRC = r"""
-#include <cuda_runtime.h>
-#include <cuda_bf16.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <string.h>
+CUDA_SRC_PATH: Path = Path(__file__).resolve().parent.parent / "csrc" / "nvlink_oneshot_bfly.cu"
+CUDA_SRC: str = CUDA_SRC_PATH.read_text(encoding="utf-8")
 
-#define MAX_TP 4
-#define MAX_BLOCKS 128
-
-struct OneShotContext {
-    int rank;
-    int tp;
-    size_t buf_bytes;
-    int p2p_ok;
-    float* peer_data[2][MAX_TP];
-    uint32_t* peer_flags[MAX_TP];
-    uint32_t* dev_block_epoch;  // Lockstep monotonic epoch across fixed grid=MAX_BLOCKS
-};
-
-__device__ __forceinline__ float fadd_rn(float a, float b) {
-    float out;
-    asm("add.rn.f32 %0, %1, %2;" : "=f"(out) : "f"(a), "f"(b));
-    return out;
-}
-
-__device__ __forceinline__ float4 fadd4_rn(float4 a, float4 b) {
-    float4 r;
-    r.x = fadd_rn(a.x, b.x);
-    r.y = fadd_rn(a.y, b.y);
-    r.z = fadd_rn(a.z, b.z);
-    r.w = fadd_rn(a.w, b.w);
-    return r;
-}
-
-__device__ __forceinline__ float4 ld_cg_f4(const float4* ptr) {
-    float4 v;
-    asm volatile(
-        "ld.global.cg.v4.f32 {%0, %1, %2, %3}, [%4];"
-        : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
-        : "l"(ptr)
-    );
-    return v;
-}
-
-__device__ __forceinline__ float ld_cg_f1(const float* ptr) {
-    float v;
-    asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(v) : "l"(ptr));
-    return v;
-}
-
-template <int TP, int OUT_BF16>
-__global__ void oneshot_bfly_kernel(
-    const float* __restrict__ src,
-    void* __restrict__ dst,
-    size_t n_elems,
-    int rank,
-    float* p0_s0, float* p1_s0, float* p2_s0, float* p3_s0,
-    float* p0_s1, float* p1_s1, float* p2_s1, float* p3_s1,
-    uint32_t* f0, uint32_t* f1, uint32_t* f2, uint32_t* f3,
-    uint32_t* __restrict__ dev_block_epoch
-) {
-    // Fixed grid = MAX_BLOCKS guarantees every CTA bid in [0, MAX_BLOCKS)
-    // advances dev_block_epoch[bid] in strict lockstep on every call, so
-    // ep and double-buffer slot (ep & 1u) can NEVER skew across mixed-size
-    // barrierless streams or CUDA Graphs.
-    const int bid = blockIdx.x;
-    const int tid = threadIdx.x;
-    const int nblk = MAX_BLOCKS;
-
-    __shared__ uint32_t s_ep;
-    if (tid == 0) {
-        s_ep = dev_block_epoch[bid] + 1u;
-        dev_block_epoch[bid] = s_ep;
-    }
-    __syncthreads();
-    const uint32_t ep = s_ep;
-    const int slot = (int)(ep & 1u);
-
-    float* pdata[4];
-    if (slot == 0) {
-        pdata[0] = p0_s0; pdata[1] = p1_s0; pdata[2] = p2_s0; pdata[3] = p3_s0;
-    } else {
-        pdata[0] = p0_s1; pdata[1] = p1_s1; pdata[2] = p2_s1; pdata[3] = p3_s1;
-    }
-    uint32_t* pflags[4] = {f0, f1, f2, f3};
-
-    const size_t n_vec = n_elems >> 2;
-    const size_t chunk = (n_vec + (size_t)nblk - 1) / (size_t)nblk;
-    const size_t raw_lo = (size_t)bid * chunk;
-    const size_t v_lo = (raw_lo < n_vec) ? raw_lo : n_vec;
-    const size_t v_hi = (v_lo + chunk < n_vec) ? (v_lo + chunk) : n_vec;
-
-    // 1. Copy src slice into local double-buffered IPC slot
-    float* self_buf = pdata[rank];
-    if (src != self_buf) {
-        const float4* src_v4 = reinterpret_cast<const float4*>(src);
-        float4* self_v4 = reinterpret_cast<float4*>(self_buf);
-        for (size_t i = v_lo + tid; i < v_hi; i += blockDim.x) {
-            self_v4[i] = src_v4[i];
-        }
-        if (bid == nblk - 1) {
-            size_t tail = n_vec << 2;
-            for (size_t j = tail + tid; j < n_elems; j += blockDim.x) {
-                self_buf[j] = src[j];
-            }
-        }
-    }
-    __syncthreads();
-
-    // 2. Per-block system-scope NVLink barrier (all MAX_BLOCKS CTAs participate in lockstep!)
-    if (tid == 0) {
-        asm volatile("fence.acq_rel.sys;" ::: "memory");
-        #pragma unroll
-        for (int p = 0; p < TP; ++p) {
-            if (p != rank) {
-                uint32_t* dst_flag = pflags[p] + bid * TP + rank;
-                asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(dst_flag), "r"(ep) : "memory");
-            }
-        }
-        #pragma unroll
-        for (int p = 0; p < TP; ++p) {
-            if (p != rank) {
-                uint32_t* my_flag = pflags[rank] + bid * TP + p;
-                uint32_t got = 0;
-                do {
-                    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(got) : "l"(my_flag) : "memory");
-                } while (got < ep);
-            }
-        }
-    }
-    __syncthreads();
-
-    // 3. Direct NVLink P2P float4 reads + canonical binary butterfly tree in IEEE .rn FP32
-    const float4* v0p = reinterpret_cast<const float4*>(pdata[0]);
-    const float4* v1p = reinterpret_cast<const float4*>(pdata[1]);
-    const float4* v2p = (TP == 4) ? reinterpret_cast<const float4*>(pdata[2]) : nullptr;
-    const float4* v3p = (TP == 4) ? reinterpret_cast<const float4*>(pdata[3]) : nullptr;
-
-    for (size_t i = v_lo + tid; i < v_hi; i += blockDim.x) {
-        float4 a0 = ld_cg_f4(v0p + i);
-        float4 a1 = ld_cg_f4(v1p + i);
-        float4 s01 = fadd4_rn(a0, a1);
-        float4 res;
-        if constexpr (TP == 2) {
-            res = s01;
-        } else {
-            float4 a2 = ld_cg_f4(v2p + i);
-            float4 a3 = ld_cg_f4(v3p + i);
-            float4 s23 = fadd4_rn(a2, a3);
-            res = fadd4_rn(s01, s23);
-        }
-        if constexpr (OUT_BF16) {
-            __nv_bfloat16* out16 = reinterpret_cast<__nv_bfloat16*>(dst);
-            const size_t base = i << 2;
-            out16[base + 0] = __float2bfloat16_rn(res.x);
-            out16[base + 1] = __float2bfloat16_rn(res.y);
-            out16[base + 2] = __float2bfloat16_rn(res.z);
-            out16[base + 3] = __float2bfloat16_rn(res.w);
-        } else {
-            reinterpret_cast<float4*>(dst)[i] = res;
-        }
-    }
-
-    if (bid == nblk - 1) {
-        size_t tail = n_vec << 2;
-        for (size_t j = tail + tid; j < n_elems; j += blockDim.x) {
-            float a0 = ld_cg_f1(pdata[0] + j);
-            float a1 = ld_cg_f1(pdata[1] + j);
-            float res = fadd_rn(a0, a1);
-            if constexpr (TP == 4) {
-                float a2 = ld_cg_f1(pdata[2] + j);
-                float a3 = ld_cg_f1(pdata[3] + j);
-                res = fadd_rn(res, fadd_rn(a2, a3));
-            }
-            if constexpr (OUT_BF16) {
-                reinterpret_cast<__nv_bfloat16*>(dst)[j] = __float2bfloat16_rn(res);
-            } else {
-                reinterpret_cast<float*>(dst)[j] = res;
-            }
-        }
-    }
-}
-
-extern "C" {
-
-void* oneshot_alloc_local(
-    int rank, int tp, size_t buf_bytes,
-    unsigned char* out_h_d0,
-    unsigned char* out_h_d1,
-    unsigned char* out_h_fl
-) {
-    if (tp != 2 && tp != 4) return nullptr;
-    OneShotContext* ctx = new OneShotContext();
-    memset(ctx, 0, sizeof(OneShotContext));
-    ctx->rank = rank;
-    ctx->tp = tp;
-    ctx->buf_bytes = buf_bytes;
-    ctx->p2p_ok = 1;
-
-    cudaError_t e;
-    e = cudaMalloc(&ctx->peer_data[0][rank], buf_bytes);
-    if (e != cudaSuccess) { delete ctx; return nullptr; }
-    e = cudaMalloc(&ctx->peer_data[1][rank], buf_bytes);
-    if (e != cudaSuccess) { cudaFree(ctx->peer_data[0][rank]); delete ctx; return nullptr; }
-    e = cudaMalloc(&ctx->peer_flags[rank], MAX_BLOCKS * MAX_TP * sizeof(uint32_t));
-    if (e != cudaSuccess) {
-        cudaFree(ctx->peer_data[0][rank]);
-        cudaFree(ctx->peer_data[1][rank]);
-        delete ctx;
-        return nullptr;
-    }
-    e = cudaMalloc(&ctx->dev_block_epoch, MAX_BLOCKS * sizeof(uint32_t));
-    if (e != cudaSuccess) {
-        cudaFree(ctx->peer_data[0][rank]);
-        cudaFree(ctx->peer_data[1][rank]);
-        cudaFree(ctx->peer_flags[rank]);
-        delete ctx;
-        return nullptr;
-    }
-
-    cudaMemset(ctx->peer_flags[rank], 0, MAX_BLOCKS * MAX_TP * sizeof(uint32_t));
-    cudaMemset(ctx->dev_block_epoch, 0, MAX_BLOCKS * sizeof(uint32_t));
-    cudaDeviceSynchronize();
-
-    cudaIpcMemHandle_t h0, h1, hf;
-    if (cudaIpcGetMemHandle(&h0, ctx->peer_data[0][rank]) != cudaSuccess ||
-        cudaIpcGetMemHandle(&h1, ctx->peer_data[1][rank]) != cudaSuccess ||
-        cudaIpcGetMemHandle(&hf, ctx->peer_flags[rank]) != cudaSuccess) {
-        ctx->p2p_ok = 0;
-        return ctx;
-    }
-    memcpy(out_h_d0, &h0, sizeof(cudaIpcMemHandle_t));
-    memcpy(out_h_d1, &h1, sizeof(cudaIpcMemHandle_t));
-    memcpy(out_h_fl, &hf, sizeof(cudaIpcMemHandle_t));
-    return ctx;
-}
-
-int oneshot_open_peer(
-    void* handle, int peer_rank,
-    const unsigned char* h_d0,
-    const unsigned char* h_d1,
-    const unsigned char* h_fl
-) {
-    OneShotContext* ctx = reinterpret_cast<OneShotContext*>(handle);
-    if (!ctx || !ctx->p2p_ok) return -1;
-    if (peer_rank == ctx->rank) return 0;
-
-    int can_access = 0;
-    cudaDeviceCanAccessPeer(&can_access, ctx->rank, peer_rank);
-    if (!can_access) {
-        ctx->p2p_ok = 0;
-        return -2;
-    }
-    cudaError_t pe = cudaDeviceEnablePeerAccess(peer_rank, 0);
-    if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) {
-        cudaGetLastError();
-        ctx->p2p_ok = 0;
-        return -3;
-    }
-    cudaGetLastError();
-
-    cudaIpcMemHandle_t i0, i1, ifl;
-    memcpy(&i0, h_d0, sizeof(cudaIpcMemHandle_t));
-    memcpy(&i1, h_d1, sizeof(cudaIpcMemHandle_t));
-    memcpy(&ifl, h_fl, sizeof(cudaIpcMemHandle_t));
-
-    if (cudaIpcOpenMemHandle((void**)&ctx->peer_data[0][peer_rank], i0, cudaIpcMemLazyEnablePeerAccess) != cudaSuccess ||
-        cudaIpcOpenMemHandle((void**)&ctx->peer_data[1][peer_rank], i1, cudaIpcMemLazyEnablePeerAccess) != cudaSuccess ||
-        cudaIpcOpenMemHandle((void**)&ctx->peer_flags[peer_rank], ifl, cudaIpcMemLazyEnablePeerAccess) != cudaSuccess) {
-        cudaGetLastError();
-        ctx->p2p_ok = 0;
-        return -4;
-    }
-    return 0;
-}
-
-int oneshot_is_ready(void* handle) {
-    OneShotContext* ctx = reinterpret_cast<OneShotContext*>(handle);
-    return (ctx && ctx->p2p_ok) ? 1 : 0;
-}
-
-int oneshot_launch(
-    void* handle,
-    uint64_t src_ptr,
-    uint64_t dst_ptr,
-    size_t n_elems,
-    int out_bf16,
-    uint64_t stream_ptr
-) {
-    OneShotContext* ctx = reinterpret_cast<OneShotContext*>(handle);
-    if (!ctx || !ctx->p2p_ok) return -1;
-    if (n_elems * sizeof(float) > ctx->buf_bytes) return -2;
-
-    // Fixed grid = MAX_BLOCKS ensures lockstep epoch advancement across ALL
-    // blocks even for arbitrary mixed-size barrierless kernel streams.
-    constexpr int blocks = MAX_BLOCKS;
-
-    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
-    const float* src = reinterpret_cast<const float*>(src_ptr);
-    void* dst = reinterpret_cast<void*>(dst_ptr);
-
-    if (ctx->tp == 2) {
-        if (out_bf16) {
-            oneshot_bfly_kernel<2, 1><<<blocks, 256, 0, stream>>>(
-                src, dst, n_elems, ctx->rank,
-                ctx->peer_data[0][0], ctx->peer_data[0][1], nullptr, nullptr,
-                ctx->peer_data[1][0], ctx->peer_data[1][1], nullptr, nullptr,
-                ctx->peer_flags[0], ctx->peer_flags[1], nullptr, nullptr,
-                ctx->dev_block_epoch
-            );
-        } else {
-            oneshot_bfly_kernel<2, 0><<<blocks, 256, 0, stream>>>(
-                src, dst, n_elems, ctx->rank,
-                ctx->peer_data[0][0], ctx->peer_data[0][1], nullptr, nullptr,
-                ctx->peer_data[1][0], ctx->peer_data[1][1], nullptr, nullptr,
-                ctx->peer_flags[0], ctx->peer_flags[1], nullptr, nullptr,
-                ctx->dev_block_epoch
-            );
-        }
-    } else if (ctx->tp == 4) {
-        if (out_bf16) {
-            oneshot_bfly_kernel<4, 1><<<blocks, 256, 0, stream>>>(
-                src, dst, n_elems, ctx->rank,
-                ctx->peer_data[0][0], ctx->peer_data[0][1], ctx->peer_data[0][2], ctx->peer_data[0][3],
-                ctx->peer_data[1][0], ctx->peer_data[1][1], ctx->peer_data[1][2], ctx->peer_data[1][3],
-                ctx->peer_flags[0], ctx->peer_flags[1], ctx->peer_flags[2], ctx->peer_flags[3],
-                ctx->dev_block_epoch
-            );
-        } else {
-            oneshot_bfly_kernel<4, 0><<<blocks, 256, 0, stream>>>(
-                src, dst, n_elems, ctx->rank,
-                ctx->peer_data[0][0], ctx->peer_data[0][1], ctx->peer_data[0][2], ctx->peer_data[0][3],
-                ctx->peer_data[1][0], ctx->peer_data[1][1], ctx->peer_data[1][2], ctx->peer_data[1][3],
-                ctx->peer_flags[0], ctx->peer_flags[1], ctx->peer_flags[2], ctx->peer_flags[3],
-                ctx->dev_block_epoch
-            );
-        }
-    } else {
-        return -3;
-    }
-    return 0;
-}
-
-void oneshot_destroy(void* handle) {
-    OneShotContext* ctx = reinterpret_cast<OneShotContext*>(handle);
-    if (!ctx) return;
-    cudaDeviceSynchronize();
-    for (int p = 0; p < ctx->tp; ++p) {
-        if (p == ctx->rank) {
-            if (ctx->peer_data[0][p]) cudaFree(ctx->peer_data[0][p]);
-            if (ctx->peer_data[1][p]) cudaFree(ctx->peer_data[1][p]);
-            if (ctx->peer_flags[p]) cudaFree(ctx->peer_flags[p]);
-        } else {
-            if (ctx->peer_data[0][p]) cudaIpcCloseMemHandle(ctx->peer_data[0][p]);
-            if (ctx->peer_data[1][p]) cudaIpcCloseMemHandle(ctx->peer_data[1][p]);
-            if (ctx->peer_flags[p]) cudaIpcCloseMemHandle(ctx->peer_flags[p]);
-        }
-    }
-    if (ctx->dev_block_epoch) cudaFree(ctx->dev_block_epoch);
-    delete ctx;
-}
-
-} // extern "C"
-"""
 
 _LIB_PATH = Path(tempfile.gettempdir()) / "libnvlink_oneshot_bfly_v3.so"
 _CDLL_CACHE: Optional[ctypes.CDLL] = None
 
 
 def compile_oneshot_library(arch: str = "sm_90", out_path: Optional[Path] = None) -> Path:
-    """Compile the CUDA IPC P2P shared library once on rank 0 before opening."""
+    """Compile the CUDA IPC P2P shared library atomically via a per-PID temp file."""
     target = out_path if out_path is not None else _LIB_PATH
     if target.exists():
         return target
-    with tempfile.TemporaryDirectory() as td:
-        cu_path = Path(td) / "nvlink_oneshot_bfly.cu"
-        cu_path.write_text(CUDA_SRC, encoding="utf-8")
-        tmp_so = Path(td) / target.name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_so = target.with_name(f".{target.name}.{os.getpid()}.tmp.so")
+    try:
         proc = subprocess.run(
             [
                 "nvcc",
@@ -434,7 +71,7 @@ def compile_oneshot_library(arch: str = "sm_90", out_path: Optional[Path] = None
                 "--shared",
                 "-Xcompiler",
                 "-fPIC",
-                str(cu_path),
+                str(CUDA_SRC_PATH),
                 "-o",
                 str(tmp_so),
             ],
@@ -442,8 +79,14 @@ def compile_oneshot_library(arch: str = "sm_90", out_path: Optional[Path] = None
             text=True,
         )
         if proc.returncode != 0:
-            raise RuntimeError(f"nvcc failed compiling nvlink_oneshot_bfly.cu:\n{proc.stderr}")
+            raise RuntimeError(f"nvcc failed compiling {CUDA_SRC_PATH.name}:\n{proc.stderr}")
         os.replace(tmp_so, target)
+    finally:
+        if tmp_so.exists():
+            try:
+                tmp_so.unlink()
+            except OSError:
+                pass
     return target
 
 

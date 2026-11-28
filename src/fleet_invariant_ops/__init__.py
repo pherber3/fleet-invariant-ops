@@ -26,6 +26,7 @@ from .attention import (
 from .ops import (
     CANONICAL_BK,
     batch_invariant_addmm,
+    batch_invariant_bmm,
     batch_invariant_linear,
     batch_invariant_log_softmax,
     batch_invariant_mean,
@@ -73,6 +74,7 @@ __all__ = [
     "CANONICAL_BK",
     "CANONICAL_ATTENTION_BLOCK_SIZE",
     "batch_invariant_mm",
+    "batch_invariant_bmm",
     "batch_invariant_addmm",
     "batch_invariant_linear",
     "batch_invariant_log_softmax",
