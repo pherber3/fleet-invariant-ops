@@ -1,0 +1,61 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fleet-invariant-ops"
+version = "0.5.2"
+description = "Hardware-agnostic, bit-exact batch- and fleet-invariant GPU operators, F2 reduction-schedule verification, and canonical NVLink collectives."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [
+    { name = "fleet-invariant-ops contributors" },
+]
+keywords = [
+    "pytorch",
+    "triton",
+    "cuda",
+    "deterministic",
+    "batch-invariant",
+    "llm-inference",
+    "blackwell",
+    "hopper",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "numpy>=1.24",
+    "torch>=2.4",
+    "triton>=3.0; platform_system == 'Linux'",
+]
+
+[project.optional-dependencies]
+bench = [
+    "batch_invariant_ops @ git+https://github.com/thinking-machines-lab/batch_invariant_ops.git",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+fleet_invariant_ops = ["csrc/*.cu"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
