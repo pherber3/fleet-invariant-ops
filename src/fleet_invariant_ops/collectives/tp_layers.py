@@ -29,7 +29,8 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 
-from ..gemm import HAS_HOST_TMA, HAS_TRITON, _get_dev_meta, _is_stream_capturing
+from .._prim_rn import HAS_TRITON, _next_pow2
+from ..gemm import HAS_HOST_TMA, _get_dev_meta, _is_stream_capturing
 from .canonical_allreduce import (
     CANONICAL_BK,
     canonical_butterfly_fold_slabs,
@@ -40,9 +41,9 @@ from .nvlink_oneshot_ipc import NVLinkOneShotButterfly
 if HAS_TRITON:
     import triton
     import triton.language as tl
-    from triton.language.extra.cuda import libdevice
 
-    from ..gemm import TensorDescriptor, _fadd_rn
+    from .._prim_rn import _exp_f32, _fadd_rn, _fdiv_rn, _fmul_rn, _fsub_rn
+    from ..gemm import TensorDescriptor
 
     @triton.jit
     def _tp_slab_gemm_kernel(
@@ -83,19 +84,24 @@ if HAS_TRITON:
         pid_m = first_pid_m + (pid_mn % group_size_m)
         pid_n = (pid_mn % num_pid_in_group) // group_size_m
 
-        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-        offs_am = offs_m % M
-        offs_bn = offs_n % N
+        offs_m_i32 = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_n_i32 = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        offs_am_i32 = offs_m_i32 % M
+        offs_bn_i32 = offs_n_i32 % N
         offs_k = tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK_K), BLOCK_K), BLOCK_K)
         if not B_K_CONTIG:  # noqa: SIM102 — Triton AST requires separate constexpr guard
             if N % BLOCK_N == 0:
-                offs_bn = tl.max_contiguous(tl.multiple_of(offs_bn, BLOCK_N), BLOCK_N)
+                offs_bn_i32 = tl.max_contiguous(tl.multiple_of(offs_bn_i32, BLOCK_N), BLOCK_N)
 
-        k_base = pid_s * K_slab
+        offs_m = offs_m_i32.to(tl.int64)
+        offs_n = offs_n_i32.to(tl.int64)
+        offs_am = offs_am_i32.to(tl.int64)
+        offs_bn = offs_bn_i32.to(tl.int64)
+        k_base = (pid_s * K_slab).to(tl.int64)
+        offs_k64 = offs_k.to(tl.int64)
         full_kt = K_slab // BLOCK_K
-        a_ptrs = a_ptr + offs_am[:, None] * stride_am + (k_base + offs_k)[None, :] * stride_ak
-        b_ptrs = b_ptr + (k_base + offs_k)[:, None] * stride_bk + offs_bn[None, :] * stride_bn
+        a_ptrs = a_ptr + offs_am[:, None] * stride_am + (k_base + offs_k64)[None, :] * stride_ak
+        b_ptrs = b_ptr + (k_base + offs_k64)[:, None] * stride_bk + offs_bn[None, :] * stride_bn
 
         acc = tl.full((BLOCK_M, BLOCK_N), -0.0, dtype=tl.float32)
         for _ in range(full_kt):
@@ -125,7 +131,7 @@ if HAS_TRITON:
             bias = tl.load(bias_ptr + offs_n, mask=offs_n < N, other=0.0).to(tl.float32)
             acc = _fadd_rn(acc, bias[None, :])
 
-        out_ptrs = out_ptr + pid_s * stride_os + offs_m[:, None] * stride_om + offs_n[None, :] * stride_on
+        out_ptrs = out_ptr + pid_s.to(tl.int64) * stride_os + offs_m[:, None] * stride_om + offs_n[None, :] * stride_on
         mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
         if OUT_MODE == 1:
             tl.store(out_ptrs, acc.to(tl.bfloat16), mask=mask)
@@ -133,6 +139,26 @@ if HAS_TRITON:
             tl.store(out_ptrs, acc.to(tl.float16), mask=mask)
         else:
             tl.store(out_ptrs, acc, mask=mask)
+
+    @triton.jit
+    def _tma_slab_dot(
+        a_desc,
+        b_desc,
+        offs_am,
+        offs_bn,
+        s_idx,
+        SLAB_TILES: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        sa = tl.full((BLOCK_M, BLOCK_N), -0.0, dtype=tl.float32)
+        for ki in range(s_idx * SLAB_TILES, (s_idx + 1) * SLAB_TILES):
+            offs_k = ki * BLOCK_K
+            a = a_desc.load([offs_am, offs_k])
+            b = b_desc.load([offs_bn, offs_k])
+            sa = tl.dot(a, b.T, sa)
+        return sa
 
     @triton.jit
     def _tp_tma_bfly_gemm_kernel(
@@ -143,7 +169,7 @@ if HAS_TRITON:
         M,
         N,
         SLAB_TILES: tl.constexpr,
-        N_LOCAL_SLABS: tl.constexpr,  # 1, 2, 4, or 8
+        N_LOCAL_SLABS: tl.constexpr,  # 1, 2, 4, 8, or 16
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
         BLOCK_K: tl.constexpr,
@@ -155,8 +181,9 @@ if HAS_TRITON:
         OUT_MODE: tl.constexpr,  # 0: fp32, 1: bf16, 2: fp16
     ):
         """
-        Persistent Host-TMA slab GEMM with in-register IEEE `.rn` binary butterfly fold.
-        Eliminates all `(N_LOCAL_SLABS, M, N)` workspace HBM traffic at `M >= 64`.
+        Persistent Host-TMA slab GEMM with in-register IEEE `.rn` binary butterfly fold
+        for `N_LOCAL_SLABS in (1, 2, 4, 8, 16)`.
+        Eliminates all `(N_LOCAL_SLABS, M, N)` workspace HBM traffic at large `M`.
         """
         start_pid = tl.program_id(0)
         num_pid_m = tl.cdiv(M, BLOCK_M)
@@ -200,32 +227,56 @@ if HAS_TRITON:
                 for pair in range(2):
                     pr = tl.full((BLOCK_M, BLOCK_N), -0.0, dtype=tl.float32)
                     for sub in range(2):
-                        s = pair * 2 + sub
-                        sa = tl.full((BLOCK_M, BLOCK_N), -0.0, dtype=tl.float32)
-                        for ki in range(s * SLAB_TILES, (s + 1) * SLAB_TILES):
-                            offs_k = ki * BLOCK_K
-                            a = a_desc.load([offs_am, offs_k])
-                            b = b_desc.load([offs_bn, offs_k])
-                            sa = tl.dot(a, b.T, sa)
+                        sa = _tma_slab_dot(
+                            a_desc, b_desc, offs_am, offs_bn, pair * 2 + sub, SLAB_TILES, BLOCK_M, BLOCK_N, BLOCK_K
+                        )
                         pr = _fadd_rn(pr, sa)
                     res = _fadd_rn(res, pr)
-            else:
+            elif N_LOCAL_SLABS == 8:
                 res = tl.full((BLOCK_M, BLOCK_N), -0.0, dtype=tl.float32)
                 for half in range(2):
                     qh = tl.full((BLOCK_M, BLOCK_N), -0.0, dtype=tl.float32)
                     for pair in range(2):
                         pr = tl.full((BLOCK_M, BLOCK_N), -0.0, dtype=tl.float32)
                         for sub in range(2):
-                            s = half * 4 + pair * 2 + sub
-                            sa = tl.full((BLOCK_M, BLOCK_N), -0.0, dtype=tl.float32)
-                            for ki in range(s * SLAB_TILES, (s + 1) * SLAB_TILES):
-                                offs_k = ki * BLOCK_K
-                                a = a_desc.load([offs_am, offs_k])
-                                b = b_desc.load([offs_bn, offs_k])
-                                sa = tl.dot(a, b.T, sa)
+                            sa = _tma_slab_dot(
+                                a_desc,
+                                b_desc,
+                                offs_am,
+                                offs_bn,
+                                half * 4 + pair * 2 + sub,
+                                SLAB_TILES,
+                                BLOCK_M,
+                                BLOCK_N,
+                                BLOCK_K,
+                            )
                             pr = _fadd_rn(pr, sa)
                         qh = _fadd_rn(qh, pr)
                     res = _fadd_rn(res, qh)
+            else:
+                res = tl.full((BLOCK_M, BLOCK_N), -0.0, dtype=tl.float32)
+                for oct_i in range(2):
+                    oh = tl.full((BLOCK_M, BLOCK_N), -0.0, dtype=tl.float32)
+                    for half in range(2):
+                        qh = tl.full((BLOCK_M, BLOCK_N), -0.0, dtype=tl.float32)
+                        for pair in range(2):
+                            pr = tl.full((BLOCK_M, BLOCK_N), -0.0, dtype=tl.float32)
+                            for sub in range(2):
+                                sa = _tma_slab_dot(
+                                    a_desc,
+                                    b_desc,
+                                    offs_am,
+                                    offs_bn,
+                                    oct_i * 8 + half * 4 + pair * 2 + sub,
+                                    SLAB_TILES,
+                                    BLOCK_M,
+                                    BLOCK_N,
+                                    BLOCK_K,
+                                )
+                                pr = _fadd_rn(pr, sa)
+                            qh = _fadd_rn(qh, pr)
+                        oh = _fadd_rn(oh, qh)
+                    res = _fadd_rn(res, oh)
 
             if HAS_BIAS:
                 offs_n = offs_bn + tl.arange(0, BLOCK_N)
@@ -285,12 +336,10 @@ if HAS_TRITON:
         OUT_MODE: tl.constexpr,  # 0: fp32, 1: bf16, 2: fp16
     ):
         """Per-(batch, head, query_pos) exact FP32 online-softmax causal GQA kernel."""
-        pid_bh = tl.program_id(0)
-        t_q = tl.program_id(1)
-        H_q = tl.num_programs(2)
-        h_q = tl.program_id(2)
+        pid_bh = tl.program_id(0).to(tl.int64)
+        t_q = tl.program_id(1).to(tl.int64)
+        h_q = tl.program_id(2).to(tl.int64)
         b_idx = pid_bh
-        _ = H_q
         h_kv = h_q // gqa_ratio
 
         d_offs = tl.arange(0, BLOCK_D)
@@ -299,9 +348,9 @@ if HAS_TRITON:
         q_vec = tl.load(q_ptrs, mask=d_mask, other=0.0).to(tl.float32)
 
         max_pos = pos_start + t_q
-        m_i = -1.0e30
-        l_i = 0.0
-        acc = tl.zeros([BLOCK_D], dtype=tl.float32)
+        m_i = tl.full((), -1.0e30, dtype=tl.float32)
+        l_i = tl.full((), 0.0, dtype=tl.float32)
+        acc = tl.full([BLOCK_D], -0.0, dtype=tl.float32)
 
         kv_offs = tl.arange(0, BLOCK_KV)
         for k0 in range(0, T_kv, BLOCK_KV):
@@ -309,22 +358,28 @@ if HAS_TRITON:
                 k_idx = k0 + kv_offs
                 k_valid = k_idx <= tl.minimum(max_pos, T_kv - 1)
                 kv_mask = k_valid[:, None] & d_mask[None, :]
-                k_ptrs = k_ptr + b_idx * stride_kb + k_idx[:, None] * stride_kt + h_kv * stride_kh + d_offs[None, :] * stride_kd
-                v_ptrs = v_ptr + b_idx * stride_vb + k_idx[:, None] * stride_vt + h_kv * stride_vh + d_offs[None, :] * stride_vd
+                k_idx64 = k_idx.to(tl.int64)
+                k_ptrs = k_ptr + b_idx * stride_kb + k_idx64[:, None] * stride_kt + h_kv * stride_kh + d_offs[None, :] * stride_kd
+                v_ptrs = v_ptr + b_idx * stride_vb + k_idx64[:, None] * stride_vt + h_kv * stride_vh + d_offs[None, :] * stride_vd
                 k_tile = tl.load(k_ptrs, mask=kv_mask, other=0.0).to(tl.float32)
                 v_tile = tl.load(v_ptrs, mask=kv_mask, other=0.0).to(tl.float32)
 
-                scores = tl.sum(k_tile * q_vec[None, :], axis=1) * sm_scale
+                kq_prod = tl.where(kv_mask, _fmul_rn(k_tile, q_vec[None, :]), -0.0)
+                kq_dot = tl.reduce(kq_prod, axis=1, combine_fn=_fadd_rn)
+                scores = _fmul_rn(kq_dot, sm_scale)
                 scores = tl.where(k_valid, scores, -1.0e30)
                 m_blk = tl.max(scores, axis=0)
                 m_new = tl.maximum(m_i, m_blk)
-                alpha = libdevice.exp(m_i - m_new)
-                p = tl.where(k_valid, libdevice.exp(scores - m_new), 0.0)
-                l_i = l_i * alpha + tl.sum(p, axis=0)
-                acc = acc * alpha + tl.sum(p[:, None] * v_tile, axis=0)
+                alpha = _exp_f32(_fsub_rn(m_i, m_new))
+                p = tl.where(k_valid, _exp_f32(_fsub_rn(scores, m_new)), 0.0)
+                p_sum = tl.reduce(tl.where(k_valid, p, -0.0), axis=0, combine_fn=_fadd_rn)
+                l_i = _fadd_rn(_fmul_rn(l_i, alpha), p_sum)
+                pv_prod = tl.where(kv_mask, _fmul_rn(p[:, None], v_tile), -0.0)
+                pv_sum = tl.reduce(pv_prod, axis=0, combine_fn=_fadd_rn)
+                acc = _fadd_rn(_fmul_rn(acc, alpha), pv_sum)
                 m_i = m_new
 
-        out_vec = acc / tl.maximum(l_i, 1.0e-30)
+        out_vec = _fdiv_rn(acc, tl.maximum(l_i, 1.0e-30))
         o_ptrs = out_ptr + b_idx * stride_ob + t_q * stride_ot + h_q * stride_oh + d_offs * stride_od
         if OUT_MODE == 1:
             tl.store(o_ptrs, out_vec.to(tl.bfloat16), mask=d_mask)
@@ -430,17 +485,21 @@ def _tp_slab_bfly_gemm(
             and (N % 8 == 0)
             and M >= 64
             and N >= 128
-            and n_local_slabs in (1, 2, 4, 8)
+            and n_local_slabs in (1, 2, 4, 8, 16)
         )
         if tma_ok:
             out = torch.empty((M, N), device=a.device, dtype=out_dtype)
-            if out.data_ptr() % 16 == 0:
+            if ((a.data_ptr() | w_nk.data_ptr() | out.data_ptr()) & 15) == 0:
                 slab_tiles = k_slab // block_k
-                bm = 128
-                bn = 256 if (n_local_slabs == 1 and N >= 256) else (64 if (sm_num >= 100 and n_local_slabs >= 8) else 128)
-                epi = n_local_slabs == 1 and bn == 256 and (N % 256 == 0)
-                ws_flag = n_local_slabs <= 2
-                ns = 3 if bn == 256 else 4
+                if n_local_slabs == 16:
+                    bm, bn, nw, ns, epi, ws_flag = 64, 64, 4, 3, False, False
+                else:
+                    bm = 128
+                    bn = 256 if (n_local_slabs == 1 and N >= 256) else (64 if (sm_num >= 100 and n_local_slabs >= 8) else 128)
+                    nw = 8
+                    epi = n_local_slabs == 1 and bn == 256 and (N % 256 == 0)
+                    ws_flag = n_local_slabs <= 2
+                    ns = 3 if bn == 256 else 4
                 ad = TensorDescriptor.from_tensor(a, [bm, block_k])
                 bd = TensorDescriptor.from_tensor(w_nk, [bn, block_k])
                 cd = TensorDescriptor.from_tensor(out, [bm, bn // 2] if epi else [bm, bn])
@@ -463,7 +522,7 @@ def _tp_slab_bfly_gemm(
                     EPILOGUE_SUBTILE=epi,
                     HAS_BIAS=has_bias,
                     OUT_MODE=out_mode,
-                    num_warps=8,
+                    num_warps=nw,
                     num_stages=ns,
                 )
                 return out
@@ -532,17 +591,11 @@ def _tp_slab_bfly_gemm(
             num_warps=nw,
             num_stages=ns,
         )
-        folded = canonical_butterfly_fold_slabs(ws, out_dtype=torch.float32 if has_bias else out_dtype)
-        if bias is not None:
-            folded = (folded + bias.float()).to(out_dtype)
-        return folded
+        return canonical_butterfly_fold_slabs(ws, out_dtype=out_dtype, bias=bias)
 
     # Deterministic CPU / autograd fallback
     slabs = _exact_slab_matmul_fp32(a, w_nk, n_local_slabs=n_local_slabs, block_k=block_k)
-    folded_cpu = canonical_butterfly_fold_slabs(slabs, out_dtype=torch.float32)
-    if bias is not None:
-        folded_cpu = folded_cpu + bias.float()
-    return folded_cpu.to(out_dtype)
+    return canonical_butterfly_fold_slabs(slabs, out_dtype=out_dtype, bias=bias)
 
 
 def _exact_slab_matmul_fp32(
@@ -918,8 +971,7 @@ class CanonicalTPTransformerBlock(nn.Module):
 
         if HAS_TRITON and q.is_cuda and not (q.requires_grad or k.requires_grad or v.requires_grad):
             out = torch.empty_like(q)
-            block_d = 1 << (D_h - 1).bit_length() if D_h > 1 else 1
-            block_d = max(16, block_d)
+            block_d = _next_pow2(D_h, min_val=16)
             _tp_causal_attn_kernel[(B, T_q, H_q)](
                 q,
                 k,

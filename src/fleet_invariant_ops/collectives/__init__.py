@@ -27,6 +27,12 @@ from .canonical_allreduce import (
     canonical_nvlink_butterfly_allreduce_fp32,
     make_distributed_tp_schedule,
 )
+from .cudagraph_tp_decode import (
+    CUDAGraphTPQwen3Engine,
+    LoRAAdapterParam,
+    Qwen3EngineConfig,
+    build_canonical_rope_tables,
+)
 from .nvlink_oneshot_ipc import (
     CUDA_SRC,
     CUDA_SRC_PATH,
@@ -58,6 +64,7 @@ __all__ = [
     "MAX_BLOCKS",
     "MAX_ONESHOT_BYTES",
     "ONESHOT_CROSSOVER_BYTES",
+    "CUDAGraphTPQwen3Engine",
     "CanonicalRMSNorm",
     "CanonicalTPTransformerBlock",
     "ColumnParallelLinear",
@@ -65,8 +72,11 @@ __all__ = [
     "DistributedLinearLayout",
     "ExpertParallelCanonicalCombine",
     "HierarchicalNodeRDMAButterfly",
+    "LoRAAdapterParam",
     "NVLinkOneShotButterfly",
+    "Qwen3EngineConfig",
     "RowParallelLinear",
+    "build_canonical_rope_tables",
     "canonical_butterfly_fold_slabs",
     "canonical_fadd_rn_fp32",
     "canonical_nvlink_butterfly_allreduce_fp32",

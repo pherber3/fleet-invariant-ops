@@ -1,6 +1,33 @@
 {
   "model": "Qwen/Qwen3-8B",
+  "benchmark": "Horace He 1,000-sequence vLLM serving (100 interleaved greedy Feynman probes + 900 dynamic-length requests, CUDA Graphs enabled, prefix caching disabled)",
   "cross_chip_feynman_step0_sha256_identical": true,
+  "cross_chip_h100_vs_b200_parity": {
+    "stock": {
+      "h100_eq_b200_completion_tokens": false,
+      "h100_eq_b200_step0_logprob_sha256": false,
+      "h100_step0_sha256": "31935c8d5485a2783fe61344d72f377a0d46e4b666d1fe456be2eb383bafe16a",
+      "b200_step0_sha256": "05e95614165e14ce2250fc7c3d6e7f83013203c62faeee3eb560ab1b5fe5371a",
+      "h100_tokens_sha256": "8b14492b5eec8dcbb6e0eaa4546f7dce7443eff06b12e1fdfa01a1034e9ffe63",
+      "b200_tokens_sha256": "b51f1437491fd1296bcd2e6d419ca9e5246377c427884c2f1a20790359176242"
+    },
+    "tml": {
+      "h100_eq_b200_completion_tokens": false,
+      "h100_eq_b200_step0_logprob_sha256": false,
+      "h100_step0_sha256": "eba0279970298291a6f0df9242dc98c907302040af7de5e3ed108a074a35d903",
+      "b200_step0_sha256": "3dbb6e2336224da03fdcc3f815700a3cf3170f5c710b23a0f6c4967048a6ecb1",
+      "h100_tokens_sha256": "8b14492b5eec8dcbb6e0eaa4546f7dce7443eff06b12e1fdfa01a1034e9ffe63",
+      "b200_tokens_sha256": "b51f1437491fd1296bcd2e6d419ca9e5246377c427884c2f1a20790359176242"
+    },
+    "ours": {
+      "h100_eq_b200_completion_tokens": true,
+      "h100_eq_b200_step0_logprob_sha256": true,
+      "h100_step0_sha256": "8962d7a0ccf3af4f08e15de86d9f98e2cadc2c6e17f2caf70b0d9847a4c2f62d",
+      "b200_step0_sha256": "8962d7a0ccf3af4f08e15de86d9f98e2cadc2c6e17f2caf70b0d9847a4c2f62d",
+      "h100_tokens_sha256": "8b14492b5eec8dcbb6e0eaa4546f7dce7443eff06b12e1fdfa01a1034e9ffe63",
+      "b200_tokens_sha256": "8b14492b5eec8dcbb6e0eaa4546f7dce7443eff06b12e1fdfa01a1034e9ffe63"
+    }
+  },
   "serving_h100": {
     "tag": "h100",
     "device_name": "NVIDIA H100 80GB HBM3",
@@ -9,45 +36,136 @@
     "serving": {
       "stock": {
         "stack": "stock",
-        "num_requests": 128,
-        "total_generated_tokens": 12735,
-        "wall_seconds": 11.13,
-        "output_tok_per_s": 1144.2,
-        "num_feynman_probes": 16,
-        "unique_completions_including_solo": 3,
-        "step0_logit_bf16_bit_flips_vs_solo": 2358167,
-        "sample_feynman_text": "Richard Feynman (1918\u20131988) was an American theoretical physicist, Nobel laureate, and one of the most celebrated scientists of the 20th century. He is widely regarded as one of the greatest physicists of all time, known",
-        "solo_logits0_sha256": "3d9bc70b2224cb0b8d517febb4c45cc07efbfc76590eea867e96463aedf92907"
+        "mode": "full",
+        "device_name": "NVIDIA H100 80GB HBM3",
+        "compute_capability": "sm_90",
+        "init_seconds": 91.739,
+        "num_requests": 1000,
+        "num_feynman_probes": 100,
+        "total_input_tokens": 102493,
+        "total_output_tokens": 123462,
+        "wall_seconds": 11.9084,
+        "output_tok_per_s": 10367.67,
+        "unique_completions_including_solo": 2,
+        "unique_token_seqs_including_solo": 2,
+        "probe_token_seq_mismatches_vs_solo": 98,
+        "probe_step0_logprob_mismatches_vs_solo": 100,
+        "solo_step0_logprobs_sha256": "31935c8d5485a2783fe61344d72f377a0d46e4b666d1fe456be2eb383bafe16a",
+        "solo_step0_logprobs_top5": [
+          [
+            594,
+            -1.1148264408111572
+          ],
+          [
+            323,
+            -1.8648264408111572
+          ],
+          [
+            13,
+            -1.9898264408111572
+          ],
+          [
+            382,
+            -2.2398264408111572
+          ],
+          [
+            11,
+            -2.2398264408111572
+          ]
+        ],
+        "solo_token_ids_sha256": "8b14492b5eec8dcbb6e0eaa4546f7dce7443eff06b12e1fdfa01a1034e9ffe63",
+        "sample_feynman_text": "'s contributions to physics and his legacy.\n\nRichard Feynman (1918\u20131988) was an American theoretical physicist, Nobel laureate, and one of the most influential scientists of the 20th century. His contributions to physics are vast and span m"
       },
       "tml": {
         "stack": "tml",
-        "num_requests": 128,
-        "total_generated_tokens": 12735,
-        "wall_seconds": 21.544,
-        "output_tok_per_s": 591.12,
-        "num_feynman_probes": 16,
+        "mode": "full",
+        "device_name": "NVIDIA H100 80GB HBM3",
+        "compute_capability": "sm_90",
+        "init_seconds": 52.758,
+        "num_requests": 1000,
+        "num_feynman_probes": 100,
+        "total_input_tokens": 102493,
+        "total_output_tokens": 123462,
+        "wall_seconds": 16.1541,
+        "output_tok_per_s": 7642.78,
         "unique_completions_including_solo": 1,
-        "step0_logit_bf16_bit_flips_vs_solo": 0,
-        "sample_feynman_text": "Richard Feynman (1918\u20131988) was an American theoretical physicist, Nobel laureate, and one of the most influential and celebrated scientists of the 20th century. He is best known for his work in quantum mechanics, partic",
-        "solo_logits0_sha256": "a666f8b4b59b7635cce7141a04a57567b7f19ec141ad2fd7a4017b78d436e0ef"
+        "unique_token_seqs_including_solo": 1,
+        "probe_token_seq_mismatches_vs_solo": 0,
+        "probe_step0_logprob_mismatches_vs_solo": 0,
+        "solo_step0_logprobs_sha256": "eba0279970298291a6f0df9242dc98c907302040af7de5e3ed108a074a35d903",
+        "solo_step0_logprobs_top5": [
+          [
+            594,
+            -1.1147412061691284
+          ],
+          [
+            323,
+            -1.8647412061691284
+          ],
+          [
+            13,
+            -1.9897412061691284
+          ],
+          [
+            382,
+            -2.239741325378418
+          ],
+          [
+            11,
+            -2.239741325378418
+          ]
+        ],
+        "solo_token_ids_sha256": "8b14492b5eec8dcbb6e0eaa4546f7dce7443eff06b12e1fdfa01a1034e9ffe63",
+        "sample_feynman_text": "'s contributions to physics and his legacy.\n\nRichard Feynman (1918\u20131988) was an American theoretical physicist, Nobel laureate, and one of the most influential scientists of the 20th century. His contributions to physics are vast and span m"
       },
       "ours": {
         "stack": "ours",
-        "num_requests": 128,
-        "total_generated_tokens": 12735,
-        "wall_seconds": 16.307,
-        "output_tok_per_s": 780.96,
-        "num_feynman_probes": 16,
+        "mode": "full",
+        "device_name": "NVIDIA H100 80GB HBM3",
+        "compute_capability": "sm_90",
+        "init_seconds": 181.314,
+        "num_requests": 1000,
+        "num_feynman_probes": 100,
+        "total_input_tokens": 102493,
+        "total_output_tokens": 123462,
+        "wall_seconds": 17.85,
+        "output_tok_per_s": 6916.63,
         "unique_completions_including_solo": 1,
-        "step0_logit_bf16_bit_flips_vs_solo": 0,
-        "sample_feynman_text": "Richard Feynman (1918\u20131988) was an American theoretical physicist, Nobel laureate, and one of the most celebrated scientists of the 20th century. He is widely regarded as one of the greatest physicists of all time, known",
-        "solo_logits0_sha256": "2f3757c6a6e830dd1b9b24ce5355b061b51dbfe1c42ba915b2e99f5f949c544c"
+        "unique_token_seqs_including_solo": 1,
+        "probe_token_seq_mismatches_vs_solo": 0,
+        "probe_step0_logprob_mismatches_vs_solo": 0,
+        "solo_step0_logprobs_sha256": "8962d7a0ccf3af4f08e15de86d9f98e2cadc2c6e17f2caf70b0d9847a4c2f62d",
+        "solo_step0_logprobs_top5": [
+          [
+            594,
+            -1.1489050388336182
+          ],
+          [
+            323,
+            -1.8989050388336182
+          ],
+          [
+            13,
+            -2.023905038833618
+          ],
+          [
+            382,
+            -2.148905038833618
+          ],
+          [
+            11,
+            -2.148905038833618
+          ]
+        ],
+        "solo_token_ids_sha256": "8b14492b5eec8dcbb6e0eaa4546f7dce7443eff06b12e1fdfa01a1034e9ffe63",
+        "sample_feynman_text": "'s contributions to physics and his legacy.\n\nRichard Feynman (1918\u20131988) was an American theoretical physicist, Nobel laureate, and one of the most influential scientists of the 20th century. His contributions to physics are vast and span m"
       },
       "summary_ratios": {
-        "tml_slowdown_vs_stock": 1.936,
-        "ours_slowdown_vs_stock": 1.465,
-        "ours_pct_of_stock_throughput": 68.3,
-        "ours_speedup_vs_tml": 1.321
+        "tml_slowdown_vs_stock": 1.357,
+        "ours_slowdown_vs_stock": 1.499,
+        "tml_pct_of_stock_throughput": 73.72,
+        "ours_pct_of_stock_throughput": 66.71,
+        "ours_speedup_vs_tml": 0.905
       }
     }
   },
@@ -59,45 +177,136 @@
     "serving": {
       "stock": {
         "stack": "stock",
-        "num_requests": 128,
-        "total_generated_tokens": 12735,
-        "wall_seconds": 3.556,
-        "output_tok_per_s": 3580.86,
-        "num_feynman_probes": 16,
-        "unique_completions_including_solo": 5,
-        "step0_logit_bf16_bit_flips_vs_solo": 0,
-        "sample_feynman_text": "Richard Feynman (1918\u20131988) was an American theoretical physicist, Nobel laureate, and one of the most celebrated scientists of the 20th century. He is best known for his work in quantum mechanics, particularly for devel",
-        "solo_logits0_sha256": "e804a6671871cc238f142981132cda22050e26c62126b798812ce24d7243b700"
+        "mode": "full",
+        "device_name": "NVIDIA B200",
+        "compute_capability": "sm_100",
+        "init_seconds": 146.304,
+        "num_requests": 1000,
+        "num_feynman_probes": 100,
+        "total_input_tokens": 102493,
+        "total_output_tokens": 123462,
+        "wall_seconds": 7.7808,
+        "output_tok_per_s": 15867.45,
+        "unique_completions_including_solo": 2,
+        "unique_token_seqs_including_solo": 2,
+        "probe_token_seq_mismatches_vs_solo": 1,
+        "probe_step0_logprob_mismatches_vs_solo": 100,
+        "solo_step0_logprobs_sha256": "05e95614165e14ce2250fc7c3d6e7f83013203c62faeee3eb560ab1b5fe5371a",
+        "solo_step0_logprobs_top5": [
+          [
+            594,
+            -1.114859700202942
+          ],
+          [
+            323,
+            -1.864859700202942
+          ],
+          [
+            13,
+            -1.989859700202942
+          ],
+          [
+            382,
+            -2.2398595809936523
+          ],
+          [
+            11,
+            -2.2398595809936523
+          ]
+        ],
+        "solo_token_ids_sha256": "b51f1437491fd1296bcd2e6d419ca9e5246377c427884c2f1a20790359176242",
+        "sample_feynman_text": "'s contributions to physics and his legacy.\n\nRichard Feynman (1918\u20131988) was an American theoretical physicist, Nobel laureate, and one of the most influential scientists of the 20th century. His work spanned multiple areas of physics, and "
       },
       "tml": {
         "stack": "tml",
-        "num_requests": 128,
-        "total_generated_tokens": 12735,
-        "wall_seconds": 8.265,
-        "output_tok_per_s": 1540.91,
-        "num_feynman_probes": 16,
+        "mode": "full",
+        "device_name": "NVIDIA B200",
+        "compute_capability": "sm_100",
+        "init_seconds": 143.559,
+        "num_requests": 1000,
+        "num_feynman_probes": 100,
+        "total_input_tokens": 102493,
+        "total_output_tokens": 123462,
+        "wall_seconds": 14.4031,
+        "output_tok_per_s": 8571.89,
         "unique_completions_including_solo": 1,
-        "step0_logit_bf16_bit_flips_vs_solo": 0,
-        "sample_feynman_text": "Richard Feynman (1918\u20131988) was an American theoretical physicist, Nobel laureate, and one of the most influential and celebrated scientists of the 20th century. He is best known for his work in quantum mechanics, partic",
-        "solo_logits0_sha256": "a666f8b4b59b7635cce7141a04a57567b7f19ec141ad2fd7a4017b78d436e0ef"
+        "unique_token_seqs_including_solo": 1,
+        "probe_token_seq_mismatches_vs_solo": 0,
+        "probe_step0_logprob_mismatches_vs_solo": 0,
+        "solo_step0_logprobs_sha256": "3dbb6e2336224da03fdcc3f815700a3cf3170f5c710b23a0f6c4967048a6ecb1",
+        "solo_step0_logprobs_top5": [
+          [
+            594,
+            -1.0959244966506958
+          ],
+          [
+            323,
+            -1.8459244966506958
+          ],
+          [
+            13,
+            -2.0959243774414062
+          ],
+          [
+            382,
+            -2.2209243774414062
+          ],
+          [
+            11,
+            -2.2209243774414062
+          ]
+        ],
+        "solo_token_ids_sha256": "b51f1437491fd1296bcd2e6d419ca9e5246377c427884c2f1a20790359176242",
+        "sample_feynman_text": "'s contributions to physics and his legacy.\n\nRichard Feynman (1918\u20131988) was an American theoretical physicist, Nobel laureate, and one of the most influential scientists of the 20th century. His work spanned multiple areas of physics, and "
       },
       "ours": {
         "stack": "ours",
-        "num_requests": 128,
-        "total_generated_tokens": 12735,
-        "wall_seconds": 4.734,
-        "output_tok_per_s": 2690.14,
-        "num_feynman_probes": 16,
+        "mode": "full",
+        "device_name": "NVIDIA B200",
+        "compute_capability": "sm_100",
+        "init_seconds": 203.586,
+        "num_requests": 1000,
+        "num_feynman_probes": 100,
+        "total_input_tokens": 102493,
+        "total_output_tokens": 123462,
+        "wall_seconds": 9.0893,
+        "output_tok_per_s": 13583.26,
         "unique_completions_including_solo": 1,
-        "step0_logit_bf16_bit_flips_vs_solo": 0,
-        "sample_feynman_text": "Richard Feynman (1918\u20131988) was an American theoretical physicist, Nobel laureate, and one of the most celebrated scientists of the 20th century. He is widely regarded as one of the greatest physicists of all time, known",
-        "solo_logits0_sha256": "2f3757c6a6e830dd1b9b24ce5355b061b51dbfe1c42ba915b2e99f5f949c544c"
+        "unique_token_seqs_including_solo": 1,
+        "probe_token_seq_mismatches_vs_solo": 0,
+        "probe_step0_logprob_mismatches_vs_solo": 0,
+        "solo_step0_logprobs_sha256": "8962d7a0ccf3af4f08e15de86d9f98e2cadc2c6e17f2caf70b0d9847a4c2f62d",
+        "solo_step0_logprobs_top5": [
+          [
+            594,
+            -1.1489050388336182
+          ],
+          [
+            323,
+            -1.8989050388336182
+          ],
+          [
+            13,
+            -2.023905038833618
+          ],
+          [
+            382,
+            -2.148905038833618
+          ],
+          [
+            11,
+            -2.148905038833618
+          ]
+        ],
+        "solo_token_ids_sha256": "8b14492b5eec8dcbb6e0eaa4546f7dce7443eff06b12e1fdfa01a1034e9ffe63",
+        "sample_feynman_text": "'s contributions to physics and his legacy.\n\nRichard Feynman (1918\u20131988) was an American theoretical physicist, Nobel laureate, and one of the most influential scientists of the 20th century. His contributions to physics are vast and span m"
       },
       "summary_ratios": {
-        "tml_slowdown_vs_stock": 2.324,
-        "ours_slowdown_vs_stock": 1.331,
-        "ours_pct_of_stock_throughput": 75.1,
-        "ours_speedup_vs_tml": 1.746
+        "tml_slowdown_vs_stock": 1.851,
+        "ours_slowdown_vs_stock": 1.168,
+        "tml_pct_of_stock_throughput": 54.02,
+        "ours_pct_of_stock_throughput": 85.6,
+        "ours_speedup_vs_tml": 1.585
       }
     }
   },
@@ -147,15 +356,17 @@
       "max_abs_is_ratio_err": 0.10731780529022217
     },
     "ours": {
-      "rollout_sampler": "2x NVIDIA H100 (sm_90, TP=2, B=8 decode)",
+      "rollout_sampler": "2x NVIDIA H100 (sm_90, TP=2, B=8 CUDAGraph decode)",
       "prefill_trainer": "1x NVIDIA B200 (sm_100a, TP=1, batched prefill)",
       "total_trajectory_tokens": 512,
       "vocab_size": 151936,
       "total_logprobs_hashed": 77791232,
       "full_77M_fp32_sha256_identical": true,
       "full_77M_bf16_sha256_identical": true,
-      "h100_tp2_full_fp32_sha256": "d91f8a7a34818e19c08cffc092c5b9fc4f935375bb51cfcc4d050c21590a7e9a",
-      "b200_tp1_full_fp32_sha256": "d91f8a7a34818e19c08cffc092c5b9fc4f935375bb51cfcc4d050c21590a7e9a",
+      "h100_tp2_full_fp32_sha256": "d99848cb017a8bd015ce0cf45785cae627793012ee4eb8f2b4413b0adeffe127",
+      "b200_tp1_full_fp32_sha256": "d99848cb017a8bd015ce0cf45785cae627793012ee4eb8f2b4413b0adeffe127",
+      "h100_tp2_full_bf16_sha256": "eeed93a1ca70cf4367b7f12551092cab45cf4ee2041d4edeacb2abc27ef985ed",
+      "b200_tp1_full_bf16_sha256": "eeed93a1ca70cf4367b7f12551092cab45cf4ee2041d4edeacb2abc27ef985ed",
       "chosen_token_fp32_bit_flips": 0,
       "argmax_token_mismatches": 0,
       "slice_64x151936_fp32_bit_flips": 0,
@@ -166,7 +377,12 @@
       "max_abs_delta_chosen_logprob": 0.0,
       "min_is_ratio": 1.0,
       "max_is_ratio": 1.0,
-      "max_abs_is_ratio_err": 0.0
+      "max_abs_is_ratio_err": 0.0,
+      "cudagraph_tp2_capture_s": 3.935,
+      "h100_tp2_prefill_ms": 16.243,
+      "h100_tp2_decode_64_ms": 340.983,
+      "h100_tp2_decode_ms_per_tok": 5.328,
+      "b200_tp1_prefill_ms": 46.612
     }
   }
 }

@@ -35,9 +35,12 @@ BENCH_BATCHES = [1, 4, 8, 16, 32, 64, 128, 512, 2048, 4096]
 
 def load_upstream_tml() -> dict[str, Any]:
     try:
+        import batch_invariant_ops as tml_pkg
         import batch_invariant_ops.batch_invariant_ops as tml_mod
+
         return {
             "available": True,
+            "pkg": tml_pkg,
             "mm": getattr(tml_mod, "matmul_persistent", None) or getattr(tml_mod, "mm_batch_invariant", None),
             "log_softmax": getattr(tml_mod, "_log_softmax_batch_invariant", None)
             or getattr(tml_mod, "log_softmax_batch_invariant", None),
@@ -181,27 +184,101 @@ def main() -> None:
         report["mm"][label] = {"parity_cublas": p_cb["total_bit_mismatches"], "parity_fio": p_fio, "sweep": rows}
         del x, w
 
-    for V, seed in [(4096, 3001), (32000, 3004), (128256, 3006)]:
-        x = seeded_bf16((4096, V), seed, dev)
-        p_fio = check_parity_2d(fio.batch_invariant_log_softmax, x, PARITY_BATCHES)
+    def _tml_lsm(t: torch.Tensor) -> torch.Tensor:
+        fn = tml["log_softmax"]
+        try:
+            return fn(t, -1, False)
+        except TypeError:
+            return fn(t, -1)
+
+    red_specs = [
+        ("log_softmax_V4096", "log_softmax", 4096, 3001, True),
+        ("log_softmax_V32000", "log_softmax", 32000, 3004, True),
+        ("log_softmax_V128256", "log_softmax", 128256, 3006, True),
+        ("log_softmax_V201088", "log_softmax", 201088, 3009, True),
+        ("log_softmax_V248320", "log_softmax", 248320, 3008, True),
+        ("softmax_V4096", "softmax", 4096, 3301, False),
+        ("softmax_V32000", "softmax", 32000, 3302, False),
+        ("mean_V4096", "mean", 4096, 3002, True),
+        ("mean_V32000", "mean", 32000, 3005, True),
+        ("rmsnorm_D4096", "rmsnorm", 4096, 3003, False),
+        ("swiglu_D4096", "swiglu", 4096, 3401, False),
+    ]
+    for label, kind, V, seed, tml_overrides in red_specs:
+        x = seeded_bf16((4096, 2 * V if kind == "swiglu" else V), seed, dev)
+        w_rms = seeded_bf16((V,), seed + 77, dev) if kind == "rmsnorm" else None
+        if kind == "log_softmax":
+            def fn_pt(t):
+                return F.log_softmax(t, dim=-1)
+
+            fn_fio = fio.batch_invariant_log_softmax
+            fn_tml = _tml_lsm if (tml["available"] and tml["log_softmax"]) else None
+        elif kind == "softmax":
+            def fn_pt(t):
+                return F.softmax(t, dim=-1)
+
+            fn_fio = fio.batch_invariant_softmax
+            fn_tml = fn_pt if tml["available"] else None
+        elif kind == "mean":
+            def fn_pt(t):
+                return torch.mean(t, dim=-1)
+
+            def fn_fio(t):
+                return fio.batch_invariant_mean(t, dim=-1)
+
+            def _tml_mean_fn(t):
+                return tml["mean"](t, [-1], False)
+
+            fn_tml = _tml_mean_fn if (tml["available"] and tml["mean"]) else None
+        elif kind == "rmsnorm":
+            assert w_rms is not None
+
+            def fn_pt(t, w_rms=w_rms, V=V):
+                return F.rms_norm(t, (V,), w_rms, 1e-6)
+
+            def fn_fio(t, w_rms=w_rms):
+                return fio.batch_invariant_rmsnorm(t, w_rms, eps=1e-6)
+
+            fn_tml = fn_pt if tml["available"] else None
+        else:
+            def fn_pt(t, V=V):
+                return F.silu(t[..., :V]) * t[..., V:]
+
+            fn_fio = fio.batch_invariant_swiglu
+            fn_tml = fn_pt if tml["available"] else None
+
+        p_fio = check_parity_2d(fn_fio, x, PARITY_BATCHES)
         rows = []
-        for B in [1, 8, 32, 128, 512, 2048, 4096]:
+        for B in [1, 8, 32, 128, 256, 512, 2048, 4096]:
             xb = x[:B].contiguous()
-            t_pt = bench_cold(lambda xb=xb: F.log_softmax(xb, dim=-1))
-            t_fio = bench_cold(lambda xb=xb: fio.batch_invariant_log_softmax(xb))
-            row = {
+            t_pt = bench_cold(lambda xb=xb, f=fn_pt: f(xb))
+            t_fio = bench_cold(lambda xb=xb, f=fn_fio: f(xb))
+            t_tml = None
+            if fn_tml is not None:
+                if tml_overrides:
+                    t_tml = bench_cold(lambda xb=xb, f=fn_tml: f(xb))
+                else:
+                    with tml["pkg"].set_batch_invariant_mode(True):
+                        t_tml = bench_cold(lambda xb=xb, f=fn_tml: f(xb))
+            row: dict[str, Any] = {
                 "B": B,
+                "V": V,
+                "tml_overrides_op": tml_overrides,
                 "pytorch_ms": t_pt["median_ms"],
                 "fio_ms": t_fio["median_ms"],
                 "fio_vs_pytorch_pct": round(100.0 * t_pt["median_ms"] / t_fio["median_ms"], 1),
             }
+            if t_tml is not None:
+                row["tml_ms"] = t_tml["median_ms"]
+                row["fio_speedup_vs_tml"] = round(t_tml["median_ms"] / t_fio["median_ms"], 3)
             rows.append(row)
             print(
-                f"  log_softmax V={V:6d} B={B:4d} | PT={row['pytorch_ms']:.4f}ms | "
-                f"fio={row['fio_ms']:.4f}ms ({row['fio_vs_pytorch_pct']:5.1f}% PT)"
+                f"  {label:20s} B={B:4d} | PT={row['pytorch_ms']:.4f}ms | "
+                f"fio={row['fio_ms']:.4f}ms ({row['fio_vs_pytorch_pct']:5.1f}% PT, "
+                f"{row.get('fio_speedup_vs_tml', 0):.2f}x TML)"
             )
-        report["reductions"][f"log_softmax_V{V}"] = {"parity_fio": p_fio, "sweep": rows}
-        del x
+        report["reductions"][label] = {"tml_overrides_op": tml_overrides, "parity_fio": p_fio, "sweep": rows}
+        del x, w_rms
 
     if args.out:
         Path(args.out).write_text(json.dumps(report, indent=2), encoding="utf-8")

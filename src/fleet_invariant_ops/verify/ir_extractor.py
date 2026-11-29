@@ -23,6 +23,7 @@ from .f2_flag_algebra import (
     LinearLayout,
     ReductionStage,
     TypedReductionSchedule,
+    f2_rank,
 )
 
 # ---------------------------------------------------------------------------
@@ -76,6 +77,10 @@ class ParsedReduceOp:
     dtype: str
     encoding_alias: str
     axis: int
+    has_unsealed_addf: bool = False
+    has_inline_fadd_rn: bool = False
+    size_per_thread_on_axis: int = 1
+    elems_per_thread_on_axis: int = 1
 
 
 @dataclass
@@ -106,6 +111,74 @@ def _parse_nested_int_tuples(text: str) -> tuple[tuple[int, ...], ...]:
     return tuple(_parse_int_tuple(g) for g in groups)
 
 
+def _compute_reduce_elems_per_thread(
+    shape: tuple[int, ...],
+    axis: int,
+    enc: str,
+    blocked_attrs: dict[str, ParsedBlockedAttr],
+    mma_attrs: dict[str, ParsedMmaAttr],
+    linear_attrs: dict[str, ParsedLinearAttr],
+) -> tuple[int, int]:
+    """
+    Compute `(size_per_thread_on_axis, elems_per_thread_on_axis)` for a `tt.reduce` op
+    across `#ttg.blocked`, `#ttg.nvidia_mma`, and `#ttg.linear` encodings.
+    """
+    if not (0 <= axis < len(shape)):
+        return 1, 1
+    dim_sz = max(1, shape[axis])
+
+    if enc in blocked_attrs:
+        b_attr = blocked_attrs[enc]
+        if axis < len(b_attr.size_per_thread):
+            spt = max(1, b_attr.size_per_thread[axis])
+            tpw = max(1, b_attr.threads_per_warp[axis])
+            wpc = max(1, b_attr.warps_per_cta[axis])
+            cta_cov = spt * tpw * wpc
+            tile_reps = max(1, (dim_sz + cta_cov - 1) // cta_cov)
+            return spt, min(spt, dim_sz) * tile_reps
+        return 1, 1
+
+    if enc in mma_attrs:
+        m_attr = mma_attrs[enc]
+        rel_ax = axis - (len(shape) - 2)
+        if len(shape) >= 2 and rel_ax in (0, 1) and len(m_attr.warps_per_cta) >= 2:
+            wm = max(1, m_attr.warps_per_cta[-2])
+            wn = max(1, m_attr.warps_per_cta[-1])
+            if m_attr.version_major == 2:
+                spt = 2
+                cta_cov = (16 * wm) if rel_ax == 0 else (8 * wn)
+                tile_reps = max(1, (dim_sz + cta_cov - 1) // cta_cov)
+                return spt, min(spt, dim_sz) * tile_reps
+            if m_attr.version_major == 3:
+                if rel_ax == 0:
+                    spt = 2
+                    cta_cov = 16 * wm
+                else:
+                    spt = min(4, dim_sz)
+                    cta_cov = max(1, 4 * spt * wn)
+                tile_reps = max(1, (dim_sz + cta_cov - 1) // cta_cov)
+                return spt, min(spt, dim_sz) * tile_reps
+        return 1, 1
+
+    if enc in linear_attrs:
+        l_attr = linear_attrs[enc]
+        reg_axis_vals = [
+            v[axis]
+            for v in l_attr.register
+            if axis < len(v)
+            and v[axis] != 0
+            and all(v[a] == 0 for a in range(len(v)) if a != axis)
+        ]
+        d_reg = f2_rank(reg_axis_vals)
+        elems = 1 << d_reg
+        contig_bits = 0
+        while contig_bits < d_reg and f2_rank([*reg_axis_vals, 1 << contig_bits]) == d_reg:
+            contig_bits += 1
+        return 1 << contig_bits, elems
+
+    return 1, 1
+
+
 def parse_ttgir_text(text: str, source_name: str = "<memory>") -> ParsedTTGIRModule:
     """Parse all `#ttg.blocked`, `#ttg.nvidia_mma`, `#ttg.linear`, `#ttg.swizzled_shared`, and `tt.reduce` ops."""
     blocked_attrs: dict[str, ParsedBlockedAttr] = {}
@@ -120,6 +193,7 @@ def parse_ttgir_text(text: str, source_name: str = "<memory>") -> ParsedTTGIRMod
         r"threadsPerWarp\s*=\s*\[([^\]]+)\],\s*warpsPerCTA\s*=\s*\[([^\]]+)\],\s*"
         r"order\s*=\s*\[([^\]]+)\]\}>",
         text,
+        flags=re.DOTALL,
     ):
         alias = m.group(1)
         blocked_attrs[alias] = ParsedBlockedAttr(
@@ -135,6 +209,7 @@ def parse_ttgir_text(text: str, source_name: str = "<memory>") -> ParsedTTGIRMod
         r"versionMinor\s*=\s*(\d+),\s*warpsPerCTA\s*=\s*\[([^\]]+)\],\s*"
         r"instrShape\s*=\s*\[([^\]]+)\]\}>",
         text,
+        flags=re.DOTALL,
     ):
         alias = m.group(1)
         mma_attrs[alias] = ParsedMmaAttr(
@@ -149,6 +224,7 @@ def parse_ttgir_text(text: str, source_name: str = "<memory>") -> ParsedTTGIRMod
         r"(#\w+)\s*=\s*#ttg\.linear<\{register\s*=\s*\[(.*?)\],\s*"
         r"lane\s*=\s*\[(.*?)\],\s*warp\s*=\s*\[(.*?)\],\s*block\s*=\s*\[(.*?)\]\}>",
         text,
+        flags=re.DOTALL,
     ):
         alias = m.group(1)
         linear_attrs[alias] = ParsedLinearAttr(
@@ -163,6 +239,7 @@ def parse_ttgir_text(text: str, source_name: str = "<memory>") -> ParsedTTGIRMod
         r"(#\w+)\s*=\s*#ttg\.swizzled_shared<\{vec\s*=\s*(\d+),\s*perPhase\s*=\s*(\d+),\s*"
         r"maxPhase\s*=\s*(\d+),\s*order\s*=\s*\[([^\]]+)\]\}>",
         text,
+        flags=re.DOTALL,
     ):
         alias = m.group(1)
         shared_attrs[alias] = ParsedSwizzledSharedAttr(
@@ -173,18 +250,36 @@ def parse_ttgir_text(text: str, source_name: str = "<memory>") -> ParsedTTGIRMod
             order=_parse_int_tuple(m.group(5)),
         )
 
-    # Extract `"tt.reduce"(...) <{axis = A : i32}> ({ ... }) : (tensor<MxNxdtype, #enc>) -> ...`
+    # Extract `"tt.reduce"(...) <{axis = A : i32}> ({ ... }) : (tensor<...xdtype, #enc>) -> ...`
     for m in re.finditer(
-        r'"tt\.reduce"\([^)]+\)\s*<\{axis\s*=\s*(\d+)\s*:\s*i32\}>\s*\(\{.*?\}\)\s*:\s*'
-        r"\(tensor<([0-9x]+)x([a-z0-9]+),\s*(#\w+)>\)",
+        r'"tt\.reduce"\([^)]+\)\s*<?\{axis\s*=\s*(\d+)\s*:\s*i32\}>?\s*(\{(.*?)\}|(\(\{(.*?)\}\)))\s*:\s*'
+        r"\(tensor<(\d+(?:x\d+)*)x([a-z][a-z0-9]*),\s*(#\w+)>\)",
         text,
         flags=re.DOTALL,
     ):
         axis = int(m.group(1))
-        shape = tuple(int(d) for d in m.group(2).split("x"))
-        dtype = m.group(3)
-        enc = m.group(4)
-        reduces.append(ParsedReduceOp(shape=shape, dtype=dtype, encoding_alias=enc, axis=axis))
+        body = m.group(5) if m.group(5) is not None else (m.group(3) or "")
+        shape = tuple(int(d) for d in m.group(6).split("x"))
+        dtype = m.group(7)
+        enc = m.group(8)
+        clean_body = re.sub(r"//[^\n]*", "", body)
+        has_unsealed_addf = bool(re.search(r"\barith\.addf\b", clean_body))
+        has_inline_fadd_rn = bool(re.search(r"\badd\.rn(?:\.ftz)?\.f(?:16|32|64)\b", clean_body))
+        spt_ax, elems_ax = _compute_reduce_elems_per_thread(
+            shape, axis, enc, blocked_attrs, mma_attrs, linear_attrs
+        )
+        reduces.append(
+            ParsedReduceOp(
+                shape=shape,
+                dtype=dtype,
+                encoding_alias=enc,
+                axis=axis,
+                has_unsealed_addf=has_unsealed_addf,
+                has_inline_fadd_rn=has_inline_fadd_rn,
+                size_per_thread_on_axis=spt_ax,
+                elems_per_thread_on_axis=elems_ax,
+            )
+        )
 
     dot_dtypes = [m.group(1) for m in re.finditer(r"tt\.dot\b[^\n]+->\s*tensor<[0-9x]+x([a-z0-9]+),", text)]
 
@@ -515,7 +610,99 @@ def extract_reduce_schedules_from_ttgir(mod: ParsedTTGIRModule) -> list[tuple[Pa
 
 
 # ---------------------------------------------------------------------------
-# 2. PTX & SASS Lower-Compiler Compliance Auditors
+# 2. TTGIR Intra-Thread Layer-2 `.rn` Sealing Auditor
+# ---------------------------------------------------------------------------
+
+_FLOAT_TTGIR_DTYPES: frozenset[str] = frozenset({"f16", "bf16", "f32", "f64"})
+
+
+@dataclass(frozen=True)
+class TTGIRSealingViolation:
+    reduce_index: int
+    shape: tuple[int, ...]
+    dtype: str
+    encoding_alias: str
+    axis: int
+    size_per_thread_on_axis: int
+    elems_per_thread_on_axis: int
+    reason: str
+
+
+@dataclass(frozen=True)
+class TTGIRSealingAuditReport:
+    source_name: str
+    total_reduces: int
+    float_reduces: int
+    sealed_rn_reduces: int
+    single_elem_per_thread_reduces: int
+    violations: tuple[TTGIRSealingViolation, ...]
+    has_unsealed_intra_thread_reduce: bool
+    is_compliant: bool
+
+
+def audit_ttgir_sealing(
+    mod_or_text: ParsedTTGIRModule | str,
+    source_name: str = "<ttgir>",
+) -> TTGIRSealingAuditReport:
+    """
+    Audit a `ParsedTTGIRModule` or raw `.ttgir` string for unsealed Layer-2 intra-thread
+    floating-point reductions (`dtype in {"f16", "bf16", "f32", "f64"}` where
+    `has_unsealed_addf and elems_per_thread_on_axis > 1`), which LLVM / `ptxas` can
+    re-associate differently across GPU architectures (`sm_90` vs `sm_100`).
+    """
+    mod = (
+        parse_ttgir_text(mod_or_text, source_name=source_name)
+        if isinstance(mod_or_text, str)
+        else mod_or_text
+    )
+    violations: list[TTGIRSealingViolation] = []
+    float_reduces = 0
+    sealed_rn = 0
+    single_elem = 0
+
+    for idx, red in enumerate(mod.reduces):
+        if red.dtype not in _FLOAT_TTGIR_DTYPES:
+            continue
+        float_reduces += 1
+        if red.has_inline_fadd_rn and not red.has_unsealed_addf:
+            sealed_rn += 1
+        if red.elems_per_thread_on_axis <= 1:
+            single_elem += 1
+        if red.has_unsealed_addf and red.elems_per_thread_on_axis > 1:
+            shape_str = "x".join(str(d) for d in red.shape)
+            violations.append(
+                TTGIRSealingViolation(
+                    reduce_index=idx,
+                    shape=red.shape,
+                    dtype=red.dtype,
+                    encoding_alias=red.encoding_alias,
+                    axis=red.axis,
+                    size_per_thread_on_axis=red.size_per_thread_on_axis,
+                    elems_per_thread_on_axis=red.elems_per_thread_on_axis,
+                    reason=(
+                        f"Unsealed arith.addf in tt.reduce #{idx} on "
+                        f"tensor<{shape_str}x{red.dtype}, {red.encoding_alias}> axis={red.axis} "
+                        f"with elems_per_thread_on_axis={red.elems_per_thread_on_axis} "
+                        f"(sizePerThread={red.size_per_thread_on_axis})"
+                    ),
+                )
+            )
+
+    has_unsealed = len(violations) > 0
+    return TTGIRSealingAuditReport(
+        source_name=mod.source_name,
+        total_reduces=len(mod.reduces),
+        float_reduces=float_reduces,
+        sealed_rn_reduces=sealed_rn,
+        single_elem_per_thread_reduces=single_elem,
+        violations=tuple(violations),
+        has_unsealed_intra_thread_reduce=has_unsealed,
+        is_compliant=not has_unsealed,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 3. PTX & SASS Lower-Compiler Compliance Auditors
 # ---------------------------------------------------------------------------
 
 

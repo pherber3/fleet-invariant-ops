@@ -23,7 +23,7 @@ from .f2_flag_algebra import (
     TypedReductionSchedule,
     check_schedule_equivalence,
 )
-from .ir_extractor import audit_ptx, audit_sass_functions
+from .ir_extractor import audit_ptx, audit_sass_functions, audit_ttgir_sealing
 from .witness import synthesize_divergence_witness
 
 # ---------------------------------------------------------------------------
@@ -124,8 +124,10 @@ class KernelCandidateSpec:
     has_tf32_downgrade: bool = False
     masked_tail_pad_is_pos_zero: bool = False
     has_cross_request_warp_vote: bool = False
+    has_unsealed_ttgir_reduce: bool = False
     allows_coset_reassociation: bool = True
-    # Optional real PTX/SASS snippet to verify end-to-end parsing
+    # Optional real TTGIR/PTX/SASS snippet to verify end-to-end parsing
+    ttgir_snippet: str | None = None
     ptx_snippet: str | None = None
     sass_snippet: str | None = None
 
@@ -152,13 +154,18 @@ def evaluate_kernel_guardrail(cand: KernelCandidateSpec) -> GuardrailVerdict:
     t0 = time.perf_counter()
     reasons: list[str] = []
 
-    # 1. Optional live PTX / SASS snippet static audit (auto-populates telemetry flags)
+    # 1. Optional live TTGIR / PTX / SASS snippet static audit (auto-populates telemetry flags)
     has_unqual_ffma = cand.has_unqualified_ffma
     has_approx_trans = cand.has_approx_transcendental
     has_tf32_down = cand.has_tf32_downgrade
     has_pos_zero_tail = cand.masked_tail_pad_is_pos_zero
     has_warp_vote = cand.has_cross_request_warp_vote
+    has_unsealed_ttgir = cand.has_unsealed_ttgir_reduce
     has_ir_accum_down = False
+
+    if cand.ttgir_snippet:
+        ta = audit_ttgir_sealing(cand.ttgir_snippet, source_name=f"{cand.candidate_id}.ttgir")
+        has_unsealed_ttgir = has_unsealed_ttgir or ta.has_unsealed_intra_thread_reduce
 
     if cand.ptx_snippet:
         pa = audit_ptx(cand.ptx_snippet, source_name=f"{cand.candidate_id}.ptx")
@@ -195,6 +202,8 @@ def evaluate_kernel_guardrail(cand: KernelCandidateSpec) -> GuardrailVerdict:
         reasons.append("POS_ZERO_TAIL_SIGN_CORRUPTION")
     if has_warp_vote:
         reasons.append("WARP_VOTE_CROSS_REQUEST_LEAK")
+    if has_unsealed_ttgir:
+        reasons.append("UNSEALED_TTGIR_INTRA_THREAD_REDUCE")
 
     # 3. Quantization Scale-Scope subspace projection check (pi_batch == {0}, pi_seq == {0})
     if cand.scale_scope is not None and (

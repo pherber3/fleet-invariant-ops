@@ -9,9 +9,29 @@
       "tml": false,
       "ours": true
     },
+    "inkling_2_mini_solo_lp32_sha256_match": {
+      "stock": false,
+      "tml": false,
+      "ours": true
+    },
+    "inkling_2_mini_decode_24tok_sha256_match": {
+      "stock": false,
+      "tml": false,
+      "ours": true
+    },
     "qwen3_5_9b_solo_bf16_sha256_match": {
       "stock": false,
-      "tml": true,
+      "tml": false,
+      "ours": true
+    },
+    "qwen3_5_9b_solo_lp32_sha256_match": {
+      "stock": false,
+      "tml": false,
+      "ours": true
+    },
+    "qwen3_5_9b_decode_32tok_sha256_match": {
+      "stock": false,
+      "tml": false,
       "ours": true
     }
   },
@@ -19,90 +39,213 @@
     "tag": "h100",
     "device_name": "NVIDIA H100 80GB HBM3",
     "compute_capability": "sm_90",
+    "tcgen05_available": false,
+    "environment": {
+      "torch": "2.15.0",
+      "triton": "3.9.0",
+      "transformers": "5.24.1",
+      "batch_invariant_ops": "0.1.0",
+      "flash_linear_attention_version": "0.6.0",
+      "fla_importable": true,
+      "causal_conv1d_version": null,
+      "causal_conv1d_importable": false
+    },
     "inkling_2_mini": {
-      "prompt_seq_len": 25,
+      "prompt_seq_len": 14,
+      "patch_info": {
+        "moe": {
+          "patched_experts": 24,
+          "patched_routers": 24,
+          "patched_modulelist_blocks": 0
+        },
+        "hybrid": {
+          "patched_short_conv": 88,
+          "patched_dynamic_short_conv": 8,
+          "patched_gated_deltanet": 0,
+          "patched_rmsnorm": 179,
+          "patched_attn_res": 49,
+          "patched_attention_configs": 1
+        }
+      },
       "stacks": {
         "stock": {
-          "solo_logits_bf16_sha256": "d7c89b62c124d8065b9f59711a5e5c0c26cddcb774b6f407f2933ec531f042d2",
-          "solo_lp32_sha256": "501bcebf9372aec92029a58d7f74e712f114114c2fa7e6602867a6bb5d096518",
+          "solo_logits_bf16_sha256": "6f46bbfc58305b08f3014a68e5cb328d4f359b6d2f1aee0ba0a6838db6b54770",
+          "solo_lp32_sha256": "305d05d1e06caf70d4170f47d068c7479ff95207bbc306bac20e7157deaf6f0b",
+          "decode_24tok_last_logits_bf16_sha256": "0f1f9c8a0d06c5a98d31dadfdf61bb41a621cbc9b6a43899916ab3c2ee5b8394",
+          "generated_token_ids_B1": [
+            68014,
+            4989,
+            149887,
+            149876,
+            149977,
+            145923,
+            32,
+            155672,
+            220,
+            17,
+            159840,
+            174308,
+            13,
+            151860,
+            193136,
+            149880,
+            151389,
+            152223,
+            151030,
+            11,
+            150154,
+            149899,
+            167623,
+            82
+          ],
           "batch_flips_bf16_vs_B1": {
             "1": 0,
-            "4": 374654,
-            "8": 362552,
-            "16": 374577,
-            "32": 365882
+            "4": 382705,
+            "8": 381767,
+            "16": 372472,
+            "32": 383317
           },
           "batch_flips_fp32_vs_B1": {
             "1": 0,
-            "4": 200057,
-            "8": 183526,
-            "16": 200057,
-            "32": 200057
+            "4": 200058,
+            "8": 200058,
+            "16": 200058,
+            "32": 200058
           },
-          "total_batch_bf16_flips": 1477665,
+          "total_batch_bf16_flips": 1520261,
+          "decode_24tok_batch_flips_vs_B1": {
+            "1": 0,
+            "4": 397761,
+            "8": 382565,
+            "16": 399342
+          },
+          "total_decode_24tok_batch_flips": 1179668,
           "fixed_B8_moe_cotraffic_bf16_flips": 0,
           "fixed_B8_prefill_moe_cotraffic_bf16_flips": 0,
           "fixed_B8_decode_moe_cotraffic_bf16_flips": 0,
+          "fixed_B8_cotraffic_gen_match": true,
           "prefill_forward_ms_by_B": {
-            "1": 132.742,
-            "4": 133.846,
-            "8": 133.258,
-            "16": 143.396,
-            "32": 155.783
+            "1": 164.581,
+            "4": 167.82,
+            "8": 168.166,
+            "16": 168.547,
+            "32": 167.848
           },
           "decode_24tok_s_by_B": {
-            "B1_24tok_s": 3.479,
-            "B4_24tok_s": 3.537,
-            "B8_24tok_s": 3.366,
-            "B16_24tok_s": 3.412
+            "B1_24tok_s": 4.0331,
+            "B4_24tok_s": 4.0196,
+            "B8_24tok_s": 4.0075,
+            "B16_24tok_s": 4.2024
           },
-          "multi_batch_serve_wall_s": 13.794,
-          "multi_batch_output_tok_per_s": 50.46,
-          "unique_feynman_completions_across_4_regimes": 1,
-          "sample_feynman_completion": "The user asks about Richard Feynman and why path integrals matter in physics. Need answer informative. Need ensure"
+          "multi_batch_serve_wall_s": 16.2626,
+          "multi_batch_output_tok_per_s": 42.8,
+          "unique_feynman_completions_across_4_regimes": 2,
+          "sample_feynman_completion": "\n\nStudy for the NCEA Level 2 Physics Exam. Use flashcards and multiple choice questions, each with hints"
         },
         "tml": {
-          "solo_logits_bf16_sha256": "a7172fb3f715b367d8ff279ad35d94eaeb708e79edae48da53ea747860015783",
-          "solo_lp32_sha256": "80fae7f49a3f6cc5dfea2058b5868be6eac3b7ebffb21be0457e5716d178e69b",
+          "solo_logits_bf16_sha256": "546b19d364b872b6bf95ef1f4495e7371929e491171f173f3c358ce7242a4550",
+          "solo_lp32_sha256": "c6169e6f56d8e2fbe7f03f2681b0c0f20916e1b93611de2244f03a0ae9d2a586",
+          "decode_24tok_last_logits_bf16_sha256": "8b9950d9cfdc36266461afb3a4e211893607f2976b35417f17d83c33ad752a71",
+          "generated_token_ids_B1": [
+            68014,
+            4989,
+            149887,
+            149876,
+            149977,
+            145923,
+            32,
+            155672,
+            220,
+            17,
+            159840,
+            174308,
+            13,
+            151860,
+            193136,
+            149880,
+            151389,
+            152223,
+            151030,
+            11,
+            150154,
+            149899,
+            167623,
+            82
+          ],
           "batch_flips_bf16_vs_B1": {
             "1": 0,
-            "4": 343781,
-            "8": 384246,
-            "16": 384246,
-            "32": 384246
+            "4": 377383,
+            "8": 388207,
+            "16": 388205,
+            "32": 388205
           },
           "batch_flips_fp32_vs_B1": {
             "1": 0,
-            "4": 200057,
+            "4": 200058,
             "8": 200057,
-            "16": 200057,
-            "32": 200057
+            "16": 200058,
+            "32": 200058
           },
-          "total_batch_bf16_flips": 1496519,
+          "total_batch_bf16_flips": 1542000,
+          "decode_24tok_batch_flips_vs_B1": {
+            "1": 0,
+            "4": 399466,
+            "8": 395284,
+            "16": 382585
+          },
+          "total_decode_24tok_batch_flips": 1177335,
           "fixed_B8_moe_cotraffic_bf16_flips": 0,
           "fixed_B8_prefill_moe_cotraffic_bf16_flips": 0,
           "fixed_B8_decode_moe_cotraffic_bf16_flips": 0,
+          "fixed_B8_cotraffic_gen_match": true,
           "prefill_forward_ms_by_B": {
-            "1": 186.335,
-            "4": 188.282,
-            "8": 183.731,
-            "16": 182.815,
-            "32": 187.294
+            "1": 223.913,
+            "4": 223.05,
+            "8": 223.531,
+            "16": 222.149,
+            "32": 220.789
           },
           "decode_24tok_s_by_B": {
-            "B1_24tok_s": 4.48,
-            "B4_24tok_s": 4.497,
-            "B8_24tok_s": 4.527,
-            "B16_24tok_s": 4.585
+            "B1_24tok_s": 5.4537,
+            "B4_24tok_s": 5.4314,
+            "B8_24tok_s": 5.4346,
+            "B16_24tok_s": 5.4458
           },
-          "multi_batch_serve_wall_s": 18.091,
-          "multi_batch_output_tok_per_s": 38.47,
-          "unique_feynman_completions_across_4_regimes": 1,
-          "sample_feynman_completion": "The user asks about Richard Feynman and why path integrals matter in physics. Need answer informative. Need ensure"
+          "multi_batch_serve_wall_s": 21.7655,
+          "multi_batch_output_tok_per_s": 31.98,
+          "unique_feynman_completions_across_4_regimes": 2,
+          "sample_feynman_completion": "\n\nStudy for the NCEA Level 2 Physics Exam. Use flashcards and multiple choice questions, each with hints"
         },
         "ours": {
-          "solo_logits_bf16_sha256": "dd6eb75c3dd2427df61da54fe96210b4a36477389bcc9cd19740102448d6e464",
-          "solo_lp32_sha256": "91e824394678e68bae41e50fc4f1354bd9ba744241947d3f4fafde129cc8d8d6",
+          "solo_logits_bf16_sha256": "480488e34d922170ba25f61132e3fb7bd663e2144567d062a87af9694e248126",
+          "solo_lp32_sha256": "040b885b7fd1137a2097b9beee87a95a1e1fab79bf09304408877fa3c3994127",
+          "decode_24tok_last_logits_bf16_sha256": "88269eb1576c25fc154c8f582e1382ac9917fe0dd3875c95ec61fa7ba4a93485",
+          "generated_token_ids_B1": [
+            68014,
+            4989,
+            149887,
+            149876,
+            149977,
+            145923,
+            32,
+            155672,
+            220,
+            17,
+            159840,
+            174308,
+            13,
+            151860,
+            193136,
+            149880,
+            151389,
+            152223,
+            151030,
+            11,
+            150154,
+            149899,
+            167623,
+            82
+          ],
           "batch_flips_bf16_vs_B1": {
             "1": 0,
             "4": 0,
@@ -118,63 +261,172 @@
             "32": 0
           },
           "total_batch_bf16_flips": 0,
+          "decode_24tok_batch_flips_vs_B1": {
+            "1": 0,
+            "4": 0,
+            "8": 0,
+            "16": 0
+          },
+          "total_decode_24tok_batch_flips": 0,
           "fixed_B8_moe_cotraffic_bf16_flips": 0,
           "fixed_B8_prefill_moe_cotraffic_bf16_flips": 0,
           "fixed_B8_decode_moe_cotraffic_bf16_flips": 0,
+          "fixed_B8_cotraffic_gen_match": true,
           "prefill_forward_ms_by_B": {
-            "1": 1235.215,
-            "4": 1736.719,
-            "8": 1861.024,
-            "16": 1910.8,
-            "32": 1933.492
+            "1": 138.078,
+            "4": 136.16,
+            "8": 151.307,
+            "16": 137.079,
+            "32": 155.79
           },
           "decode_24tok_s_by_B": {
-            "B1_24tok_s": 10.307,
-            "B4_24tok_s": 15.064,
-            "B8_24tok_s": 19.404,
-            "B16_24tok_s": 18.683
+            "B1_24tok_s": 3.0722,
+            "B4_24tok_s": 2.9148,
+            "B8_24tok_s": 2.9761,
+            "B16_24tok_s": 2.8686
           },
-          "multi_batch_serve_wall_s": 63.458,
-          "multi_batch_output_tok_per_s": 10.97,
+          "multi_batch_serve_wall_s": 11.8316,
+          "multi_batch_output_tok_per_s": 58.83,
           "unique_feynman_completions_across_4_regimes": 1,
-          "sample_feynman_completion": "The user asks about Richard Feynman and why path integrals matter in physics. Need answer informative. Need ensure"
+          "sample_feynman_completion": "\n\nStudy for the NCEA Level 2 Physics Exam. Use flashcards and multiple choice questions, each with hints"
         }
       },
       "summary_ratios": {
-        "ours_speedup_vs_tml_serving": 0.285,
-        "ours_pct_of_stock_serving": 21.7,
-        "tml_slowdown_vs_stock_serving": 1.312
+        "ours_speedup_vs_tml_serving": 1.84,
+        "ours_speedup_vs_stock_serving": 1.375,
+        "ours_pct_of_stock_serving": 137.5,
+        "tml_slowdown_vs_stock_serving": 1.338
       }
     },
     "qwen3_5_9b": {
-      "prompt_seq_len": 22,
+      "prompt_seq_len": 17,
+      "patch_info": {
+        "hybrid": {
+          "patched_short_conv": 0,
+          "patched_dynamic_short_conv": 0,
+          "patched_gated_deltanet": 24,
+          "patched_rmsnorm": 0,
+          "patched_attn_res": 0,
+          "patched_attention_configs": 1
+        }
+      },
       "stacks": {
         "stock": {
-          "solo_logits_bf16_sha256": "8a0c856ba312f8516a804e0f511c102a02e81d07f305a9a85a7b65e257eaff1c",
-          "solo_lp32_sha256": "eed9408db247a5ecac2fafbe613ddaadddf011ca05c57633dad3c935f095b514",
+          "solo_logits_bf16_sha256": "9809b8acb0cf6cadca638b06463e51e9e554019ad18e196cafbdf3c6c59cea2a",
+          "solo_lp32_sha256": "cace5a0d451c8ad7ab70734b4895af1854d269a0a1ac487d4fe20c604402b707",
+          "decode_32tok_last_logits_bf16_sha256": "8ff952b35a276205c2830da203b4d77ac2c4ad01bd0c1c677d7b46f4cca2658e",
+          "generated_token_ids_B1": [
+            271,
+            248068,
+            271,
+            248069,
+            271,
+            13962,
+            10166,
+            14375,
+            11528,
+            85181,
+            77,
+            1461,
+            30,
+            271,
+            332,
+            39853,
+            35210,
+            85181,
+            77,
+            1461,
+            332,
+            318,
+            16,
+            24,
+            16,
+            23,
+            4006,
+            16,
+            24,
+            23,
+            23,
+            8
+          ],
           "batch_flips_bf16_vs_B1": {
             "1": 0,
-            "4": 213822,
-            "8": 213822,
-            "16": 216846,
-            "32": 216846
+            "4": 214107,
+            "8": 220820,
+            "16": 214934,
+            "32": 214934
           },
-          "total_batch_bf16_flips": 861336,
+          "batch_flips_fp32_vs_B1": {
+            "1": 0,
+            "4": 248320,
+            "8": 248320,
+            "16": 248320,
+            "32": 248320
+          },
+          "total_batch_bf16_flips": 864795,
+          "decode_32tok_batch_flips_vs_B1": {
+            "1": 0,
+            "4": 185943,
+            "8": 183463,
+            "16": 188558
+          },
+          "total_decode_32tok_batch_flips": 557964,
           "prefill_forward_ms_by_B": {
-            "1": 40.511,
-            "4": 38.372,
-            "8": 39.912,
-            "16": 49.538,
-            "32": 70.383
+            "1": 58.549,
+            "4": 108.403,
+            "8": 105.254,
+            "16": 105.301,
+            "32": 65.806
           },
-          "multi_batch_serve_wall_s": 45.204,
-          "multi_batch_output_tok_per_s": 20.53,
+          "decode_32tok_s_by_B": {
+            "B1_32tok_s": 3.0958,
+            "B4_32tok_s": 2.4671,
+            "B8_32tok_s": 2.3262,
+            "B16_32tok_s": 2.3339
+          },
+          "multi_batch_serve_wall_s": 10.223,
+          "multi_batch_output_tok_per_s": 90.78,
           "unique_feynman_completions_across_4_regimes": 1,
-          "sample_feynman_completion": "**Richard Feynman** (1918\u20131988) was an American theoretical physicist who played a pivotal role in the development of quantum"
+          "sample_feynman_completion": "\n\n<think>\n\n</think>\n\n### Who Was Richard Feynman?\n\n**Richard Phillips Feynman** (1918\u20131988)"
         },
         "tml": {
-          "solo_logits_bf16_sha256": "5294ac01b83dc8266c4f44123af741840f55d83e837ade5631776cbec9df41e1",
-          "solo_lp32_sha256": "d5b612e34bf44b004c215c93b4f6b1e9f03ccd7b67baa5c540a034f2a99008ed",
+          "solo_logits_bf16_sha256": "4b1255438b5c6f8e26e42b67e80696cab0af58441c91d2d0d649db56c37001f5",
+          "solo_lp32_sha256": "5730d8b6f0f3e703e39db5f2ffef35241256c4009813a1f69f4e82ce1b8d5626",
+          "decode_32tok_last_logits_bf16_sha256": "5de9cf24a4541bbb32ab986f0eef2276e8ee6e0bbd886f5899f5c33655ea42c4",
+          "generated_token_ids_B1": [
+            271,
+            248068,
+            271,
+            248069,
+            271,
+            13962,
+            10166,
+            14375,
+            11528,
+            85181,
+            77,
+            1461,
+            30,
+            271,
+            332,
+            39853,
+            35210,
+            85181,
+            77,
+            1461,
+            332,
+            318,
+            16,
+            24,
+            16,
+            23,
+            4006,
+            16,
+            24,
+            23,
+            23,
+            8
+          ],
           "batch_flips_bf16_vs_B1": {
             "1": 0,
             "4": 0,
@@ -182,22 +434,77 @@
             "16": 0,
             "32": 0
           },
-          "total_batch_bf16_flips": 0,
-          "prefill_forward_ms_by_B": {
-            "1": 54.078,
-            "4": 53.324,
-            "8": 53.871,
-            "16": 53.607,
-            "32": 88.927
+          "batch_flips_fp32_vs_B1": {
+            "1": 0,
+            "4": 0,
+            "8": 0,
+            "16": 0,
+            "32": 0
           },
-          "multi_batch_serve_wall_s": 5.994,
-          "multi_batch_output_tok_per_s": 154.82,
+          "total_batch_bf16_flips": 0,
+          "decode_32tok_batch_flips_vs_B1": {
+            "1": 0,
+            "4": 0,
+            "8": 0,
+            "16": 0
+          },
+          "total_decode_32tok_batch_flips": 0,
+          "prefill_forward_ms_by_B": {
+            "1": 81.879,
+            "4": 77.933,
+            "8": 78.095,
+            "16": 79.697,
+            "32": 89.461
+          },
+          "decode_32tok_s_by_B": {
+            "B1_32tok_s": 1.8777,
+            "B4_32tok_s": 1.9069,
+            "B8_32tok_s": 1.8787,
+            "B16_32tok_s": 1.885
+          },
+          "multi_batch_serve_wall_s": 7.5484,
+          "multi_batch_output_tok_per_s": 122.94,
           "unique_feynman_completions_across_4_regimes": 1,
-          "sample_feynman_completion": "**Richard Feynman** (1918\u20131988) was an American theoretical physicist who played a pivotal role in the development of quantum"
+          "sample_feynman_completion": "\n\n<think>\n\n</think>\n\n### Who Was Richard Feynman?\n\n**Richard Phillips Feynman** (1918\u20131988)"
         },
         "ours": {
-          "solo_logits_bf16_sha256": "fb044ec7079c5abeafeb62ebfffcb28f5fe295e29040f4a99ec97e2d49aee6f8",
-          "solo_lp32_sha256": "fbe05ab9fff5e544595a2f61d8d9f17be11fdb4aa181643fb15d46c76e81527c",
+          "solo_logits_bf16_sha256": "c1e0f1a0c1c889658e3a13c828d861aa41deacf93f36e41def25dd8891f520b5",
+          "solo_lp32_sha256": "6b8aad3a5828a92a766c5c5d828d0808f33faeb1a680da8042b7ceee61b0855f",
+          "decode_32tok_last_logits_bf16_sha256": "3dd443611b311ea6cb96fae0d55ab0f4bddae0f02253a53ca4fa89066f5eb9b1",
+          "generated_token_ids_B1": [
+            271,
+            248068,
+            271,
+            248069,
+            271,
+            13962,
+            10166,
+            14375,
+            11528,
+            85181,
+            77,
+            1461,
+            30,
+            271,
+            332,
+            39853,
+            35210,
+            85181,
+            77,
+            1461,
+            332,
+            318,
+            16,
+            24,
+            16,
+            23,
+            4006,
+            16,
+            24,
+            23,
+            23,
+            8
+          ],
           "batch_flips_bf16_vs_B1": {
             "1": 0,
             "4": 0,
@@ -205,24 +512,45 @@
             "16": 0,
             "32": 0
           },
-          "total_batch_bf16_flips": 0,
-          "prefill_forward_ms_by_B": {
-            "1": 42.187,
-            "4": 43.308,
-            "8": 43.054,
-            "16": 43.226,
-            "32": 47.138
+          "batch_flips_fp32_vs_B1": {
+            "1": 0,
+            "4": 0,
+            "8": 0,
+            "16": 0,
+            "32": 0
           },
-          "multi_batch_serve_wall_s": 6.601,
-          "multi_batch_output_tok_per_s": 140.58,
+          "total_batch_bf16_flips": 0,
+          "decode_32tok_batch_flips_vs_B1": {
+            "1": 0,
+            "4": 0,
+            "8": 0,
+            "16": 0
+          },
+          "total_decode_32tok_batch_flips": 0,
+          "prefill_forward_ms_by_B": {
+            "1": 33.114,
+            "4": 32.465,
+            "8": 33.488,
+            "16": 41.982,
+            "32": 43.066
+          },
+          "decode_32tok_s_by_B": {
+            "B1_32tok_s": 1.9198,
+            "B4_32tok_s": 1.2597,
+            "B8_32tok_s": 1.2665,
+            "B16_32tok_s": 1.2605
+          },
+          "multi_batch_serve_wall_s": 5.7065,
+          "multi_batch_output_tok_per_s": 162.62,
           "unique_feynman_completions_across_4_regimes": 1,
-          "sample_feynman_completion": "**Richard Feynman** (1918\u20131988) was an American theoretical physicist who played a pivotal role in the development of quantum"
+          "sample_feynman_completion": "\n\n<think>\n\n</think>\n\n### Who Was Richard Feynman?\n\n**Richard Phillips Feynman** (1918\u20131988)"
         }
       },
       "summary_ratios": {
-        "ours_speedup_vs_tml_serving": 0.908,
-        "ours_pct_of_stock_serving": 684.8,
-        "tml_slowdown_vs_stock_serving": 0.133
+        "ours_speedup_vs_tml_serving": 1.323,
+        "ours_speedup_vs_stock_serving": 1.791,
+        "ours_pct_of_stock_serving": 179.1,
+        "tml_slowdown_vs_stock_serving": 0.738
       }
     }
   },
@@ -230,90 +558,213 @@
     "tag": "b200",
     "device_name": "NVIDIA B200",
     "compute_capability": "sm_100",
+    "tcgen05_available": true,
+    "environment": {
+      "torch": "2.15.0",
+      "triton": "3.9.0",
+      "transformers": "5.24.1",
+      "batch_invariant_ops": "0.1.0",
+      "flash_linear_attention_version": "0.6.0",
+      "fla_importable": true,
+      "causal_conv1d_version": null,
+      "causal_conv1d_importable": false
+    },
     "inkling_2_mini": {
-      "prompt_seq_len": 25,
+      "prompt_seq_len": 14,
+      "patch_info": {
+        "moe": {
+          "patched_experts": 24,
+          "patched_routers": 24,
+          "patched_modulelist_blocks": 0
+        },
+        "hybrid": {
+          "patched_short_conv": 88,
+          "patched_dynamic_short_conv": 8,
+          "patched_gated_deltanet": 0,
+          "patched_rmsnorm": 179,
+          "patched_attn_res": 49,
+          "patched_attention_configs": 1
+        }
+      },
       "stacks": {
         "stock": {
-          "solo_logits_bf16_sha256": "9cffc43ea4433ebca9a559d38b7829b6e5c3d5797e5eac1d75fa09490137d72b",
-          "solo_lp32_sha256": "efa5e7c0b3137f55caec18e3342be26b67e522fedea96761c5375f50a37f8312",
+          "solo_logits_bf16_sha256": "e5e8e41f0c1f48a0c2e49062a762be5807ac4c762b87e734487da6ee926b1585",
+          "solo_lp32_sha256": "eff13a97eea838c1aece717874a962ab0229a4650e562f02b250a66c60245f4f",
+          "decode_24tok_last_logits_bf16_sha256": "7e73bd7f38efbb88b9e65ccd249bf8fd3bf01d52a0691adb010c9a6bc248d806",
+          "generated_token_ids_B1": [
+            68014,
+            4989,
+            149887,
+            149876,
+            149977,
+            145923,
+            32,
+            155672,
+            220,
+            17,
+            159736,
+            68549,
+            151041,
+            13,
+            151860,
+            193136,
+            149880,
+            151389,
+            152223,
+            151030,
+            11,
+            150154,
+            149899,
+            167623
+          ],
           "batch_flips_bf16_vs_B1": {
             "1": 0,
-            "4": 339699,
-            "8": 367027,
-            "16": 334308,
-            "32": 371165
+            "4": 380973,
+            "8": 380973,
+            "16": 383584,
+            "32": 389114
           },
           "batch_flips_fp32_vs_B1": {
             "1": 0,
-            "4": 173517,
-            "8": 185560,
-            "16": 170884,
-            "32": 187425
+            "4": 200058,
+            "8": 200058,
+            "16": 200058,
+            "32": 200058
           },
-          "total_batch_bf16_flips": 1412199,
+          "total_batch_bf16_flips": 1534644,
+          "decode_24tok_batch_flips_vs_B1": {
+            "1": 0,
+            "4": 399439,
+            "8": 399437,
+            "16": 399556
+          },
+          "total_decode_24tok_batch_flips": 1198432,
           "fixed_B8_moe_cotraffic_bf16_flips": 0,
           "fixed_B8_prefill_moe_cotraffic_bf16_flips": 0,
           "fixed_B8_decode_moe_cotraffic_bf16_flips": 0,
+          "fixed_B8_cotraffic_gen_match": true,
           "prefill_forward_ms_by_B": {
-            "1": 77.655,
-            "4": 78.106,
-            "8": 77.384,
-            "16": 80.431,
-            "32": 109.724
+            "1": 86.354,
+            "4": 89.808,
+            "8": 85.161,
+            "16": 87.067,
+            "32": 88.116
           },
           "decode_24tok_s_by_B": {
-            "B1_24tok_s": 1.894,
-            "B4_24tok_s": 1.912,
-            "B8_24tok_s": 1.942,
-            "B16_24tok_s": 2.002
+            "B1_24tok_s": 2.0174,
+            "B4_24tok_s": 2.0292,
+            "B8_24tok_s": 2.0905,
+            "B16_24tok_s": 2.2458
           },
-          "multi_batch_serve_wall_s": 7.75,
-          "multi_batch_output_tok_per_s": 89.8,
-          "unique_feynman_completions_across_4_regimes": 1,
-          "sample_feynman_completion": "The user asks about Richard Feynman and why path integrals matter in physics. Need answer informative. Need ensure"
+          "multi_batch_serve_wall_s": 8.3828,
+          "multi_batch_output_tok_per_s": 83.03,
+          "unique_feynman_completions_across_4_regimes": 2,
+          "sample_feynman_completion": "\n\nStudy for the NCEA Level 2 Mechanics Test. Use flashcards and multiple choice questions, each with hint"
         },
         "tml": {
-          "solo_logits_bf16_sha256": "34a199b8de3959e2f037fbdf0375329f3ccb75756c94d0f0f6b570c080fe429e",
-          "solo_lp32_sha256": "69a11352893d04b0a41f76e2dccb2440cd619b452848559e3716399c22d02fca",
+          "solo_logits_bf16_sha256": "3758fd3c38bf98a7c04baccfae94229b1f4279e8287de7a9ec3c3ffa66b02f29",
+          "solo_lp32_sha256": "9e5465e12b275e73c676b649db3ae3efc0931a491321a36341efbba421940843",
+          "decode_24tok_last_logits_bf16_sha256": "9c570aaeec8e112ac41076b8635c787f3f95b34b5ae863cbbf776283e118ce0d",
+          "generated_token_ids_B1": [
+            68014,
+            4989,
+            149887,
+            149876,
+            149977,
+            145923,
+            32,
+            155672,
+            220,
+            17,
+            159840,
+            174308,
+            13,
+            151860,
+            193136,
+            149880,
+            151389,
+            152223,
+            151030,
+            11,
+            150154,
+            149899,
+            167623,
+            82
+          ],
           "batch_flips_bf16_vs_B1": {
             "1": 0,
-            "4": 306296,
-            "8": 368362,
-            "16": 352691,
-            "32": 363030
+            "4": 0,
+            "8": 0,
+            "16": 392315,
+            "32": 392400
           },
           "batch_flips_fp32_vs_B1": {
             "1": 0,
-            "4": 200057,
-            "8": 200057,
-            "16": 200057,
-            "32": 200057
+            "4": 0,
+            "8": 0,
+            "16": 200058,
+            "32": 200058
           },
-          "total_batch_bf16_flips": 1390379,
+          "total_batch_bf16_flips": 784715,
+          "decode_24tok_batch_flips_vs_B1": {
+            "1": 0,
+            "4": 382621,
+            "8": 399631,
+            "16": 397575
+          },
+          "total_decode_24tok_batch_flips": 1179827,
           "fixed_B8_moe_cotraffic_bf16_flips": 0,
           "fixed_B8_prefill_moe_cotraffic_bf16_flips": 0,
           "fixed_B8_decode_moe_cotraffic_bf16_flips": 0,
+          "fixed_B8_cotraffic_gen_match": true,
           "prefill_forward_ms_by_B": {
-            "1": 105.687,
-            "4": 103.214,
-            "8": 104.109,
-            "16": 104.535,
-            "32": 114.175
+            "1": 107.491,
+            "4": 103.3,
+            "8": 103.576,
+            "16": 103.586,
+            "32": 103.419
           },
           "decode_24tok_s_by_B": {
-            "B1_24tok_s": 2.519,
-            "B4_24tok_s": 2.537,
-            "B8_24tok_s": 2.577,
-            "B16_24tok_s": 2.535
+            "B1_24tok_s": 2.7268,
+            "B4_24tok_s": 2.7478,
+            "B8_24tok_s": 2.7869,
+            "B16_24tok_s": 2.6612
           },
-          "multi_batch_serve_wall_s": 10.168,
-          "multi_batch_output_tok_per_s": 68.45,
-          "unique_feynman_completions_across_4_regimes": 1,
-          "sample_feynman_completion": "The user asks about Richard Feynman and why path integrals matter in physics. Need answer informative. Need ensure"
+          "multi_batch_serve_wall_s": 10.9228,
+          "multi_batch_output_tok_per_s": 63.72,
+          "unique_feynman_completions_across_4_regimes": 2,
+          "sample_feynman_completion": "\n\nStudy for the NCEA Level 2 Physics Exam. Use flashcards and multiple choice questions, each with hints"
         },
         "ours": {
-          "solo_logits_bf16_sha256": "dd6eb75c3dd2427df61da54fe96210b4a36477389bcc9cd19740102448d6e464",
-          "solo_lp32_sha256": "91e824394678e68bae41e50fc4f1354bd9ba744241947d3f4fafde129cc8d8d6",
+          "solo_logits_bf16_sha256": "480488e34d922170ba25f61132e3fb7bd663e2144567d062a87af9694e248126",
+          "solo_lp32_sha256": "040b885b7fd1137a2097b9beee87a95a1e1fab79bf09304408877fa3c3994127",
+          "decode_24tok_last_logits_bf16_sha256": "88269eb1576c25fc154c8f582e1382ac9917fe0dd3875c95ec61fa7ba4a93485",
+          "generated_token_ids_B1": [
+            68014,
+            4989,
+            149887,
+            149876,
+            149977,
+            145923,
+            32,
+            155672,
+            220,
+            17,
+            159840,
+            174308,
+            13,
+            151860,
+            193136,
+            149880,
+            151389,
+            152223,
+            151030,
+            11,
+            150154,
+            149899,
+            167623,
+            82
+          ],
           "batch_flips_bf16_vs_B1": {
             "1": 0,
             "4": 0,
@@ -329,63 +780,172 @@
             "32": 0
           },
           "total_batch_bf16_flips": 0,
+          "decode_24tok_batch_flips_vs_B1": {
+            "1": 0,
+            "4": 0,
+            "8": 0,
+            "16": 0
+          },
+          "total_decode_24tok_batch_flips": 0,
           "fixed_B8_moe_cotraffic_bf16_flips": 0,
           "fixed_B8_prefill_moe_cotraffic_bf16_flips": 0,
           "fixed_B8_decode_moe_cotraffic_bf16_flips": 0,
+          "fixed_B8_cotraffic_gen_match": true,
           "prefill_forward_ms_by_B": {
-            "1": 731.651,
-            "4": 1084.261,
-            "8": 1154.126,
-            "16": 1119.243,
-            "32": 1190.69
+            "1": 69.068,
+            "4": 66.722,
+            "8": 68.488,
+            "16": 66.04,
+            "32": 72.505
           },
           "decode_24tok_s_by_B": {
-            "B1_24tok_s": 6.184,
-            "B4_24tok_s": 8.949,
-            "B8_24tok_s": 11.464,
-            "B16_24tok_s": 10.994
+            "B1_24tok_s": 1.5261,
+            "B4_24tok_s": 1.3995,
+            "B8_24tok_s": 1.4282,
+            "B16_24tok_s": 1.412
           },
-          "multi_batch_serve_wall_s": 37.592,
-          "multi_batch_output_tok_per_s": 18.51,
+          "multi_batch_serve_wall_s": 5.7658,
+          "multi_batch_output_tok_per_s": 120.71,
           "unique_feynman_completions_across_4_regimes": 1,
-          "sample_feynman_completion": "The user asks about Richard Feynman and why path integrals matter in physics. Need answer informative. Need ensure"
+          "sample_feynman_completion": "\n\nStudy for the NCEA Level 2 Physics Exam. Use flashcards and multiple choice questions, each with hints"
         }
       },
       "summary_ratios": {
-        "ours_speedup_vs_tml_serving": 0.27,
-        "ours_pct_of_stock_serving": 20.6,
-        "tml_slowdown_vs_stock_serving": 1.312
+        "ours_speedup_vs_tml_serving": 1.894,
+        "ours_speedup_vs_stock_serving": 1.454,
+        "ours_pct_of_stock_serving": 145.4,
+        "tml_slowdown_vs_stock_serving": 1.303
       }
     },
     "qwen3_5_9b": {
-      "prompt_seq_len": 22,
+      "prompt_seq_len": 17,
+      "patch_info": {
+        "hybrid": {
+          "patched_short_conv": 0,
+          "patched_dynamic_short_conv": 0,
+          "patched_gated_deltanet": 24,
+          "patched_rmsnorm": 0,
+          "patched_attn_res": 0,
+          "patched_attention_configs": 1
+        }
+      },
       "stacks": {
         "stock": {
-          "solo_logits_bf16_sha256": "4367c17baadef61168e758bdbed3136d67892008edf33e9aaacab50061a692b4",
-          "solo_lp32_sha256": "e1fe1e6b43b4ca66cf305ef6c465a9942ee58df183a4bc7e558a1f5ae08b3cd8",
+          "solo_logits_bf16_sha256": "265873eea75b8d1391a93a0c98431cc9a8b74505edaa02245032b5f37b987b32",
+          "solo_lp32_sha256": "13acef51a48ec6b415a82b8ca3baf873be1dd244d6a68d3a0b46c561c843ceb3",
+          "decode_32tok_last_logits_bf16_sha256": "cec82f6651447d735b0e331c5abb991d6c878bdd9210d28cad4b4aa3b4ba7069",
+          "generated_token_ids_B1": [
+            271,
+            248068,
+            271,
+            248069,
+            271,
+            13962,
+            10166,
+            14375,
+            11528,
+            85181,
+            77,
+            1461,
+            30,
+            271,
+            332,
+            39853,
+            35210,
+            85181,
+            77,
+            1461,
+            332,
+            318,
+            16,
+            24,
+            16,
+            23,
+            4006,
+            16,
+            24,
+            23,
+            23,
+            8
+          ],
           "batch_flips_bf16_vs_B1": {
             "1": 0,
-            "4": 0,
-            "8": 0,
-            "16": 0,
-            "32": 0
+            "4": 214106,
+            "8": 206087,
+            "16": 231593,
+            "32": 231593
           },
-          "total_batch_bf16_flips": 0,
+          "batch_flips_fp32_vs_B1": {
+            "1": 0,
+            "4": 248320,
+            "8": 248320,
+            "16": 248320,
+            "32": 248320
+          },
+          "total_batch_bf16_flips": 883379,
+          "decode_32tok_batch_flips_vs_B1": {
+            "1": 0,
+            "4": 203509,
+            "8": 197974,
+            "16": 184051
+          },
+          "total_decode_32tok_batch_flips": 585534,
           "prefill_forward_ms_by_B": {
-            "1": 23.48,
-            "4": 23.055,
-            "8": 22.917,
-            "16": 32.202,
-            "32": 53.142
+            "1": 26.019,
+            "4": 46.523,
+            "8": 43.38,
+            "16": 47.502,
+            "32": 46.739
           },
-          "multi_batch_serve_wall_s": 2.154,
-          "multi_batch_output_tok_per_s": 430.87,
+          "decode_32tok_s_by_B": {
+            "B1_32tok_s": 1.3606,
+            "B4_32tok_s": 1.0463,
+            "B8_32tok_s": 1.0413,
+            "B16_32tok_s": 1.0579
+          },
+          "multi_batch_serve_wall_s": 4.5061,
+          "multi_batch_output_tok_per_s": 205.94,
           "unique_feynman_completions_across_4_regimes": 1,
-          "sample_feynman_completion": "**Richard Feynman** (1918\u20131988) was an American theoretical physicist who played a pivotal role in the development of quantum"
+          "sample_feynman_completion": "\n\n<think>\n\n</think>\n\n### Who Was Richard Feynman?\n\n**Richard Phillips Feynman** (1918\u20131988)"
         },
         "tml": {
-          "solo_logits_bf16_sha256": "5294ac01b83dc8266c4f44123af741840f55d83e837ade5631776cbec9df41e1",
-          "solo_lp32_sha256": "d5b612e34bf44b004c215c93b4f6b1e9f03ccd7b67baa5c540a034f2a99008ed",
+          "solo_logits_bf16_sha256": "11c169302d1610e8f6f68460ef1d4268d2a6e3189994539ad738d59db05dd0aa",
+          "solo_lp32_sha256": "53e0bce8872e9b06908b53342bf21835f7a9c1f58d444c1a7bef2101b02d32e1",
+          "decode_32tok_last_logits_bf16_sha256": "282b262e8a793917d18f20e80286822e2087ed97a331e270f62f1a8ead852cc4",
+          "generated_token_ids_B1": [
+            271,
+            248068,
+            271,
+            248069,
+            271,
+            13962,
+            10166,
+            14375,
+            11528,
+            85181,
+            77,
+            1461,
+            30,
+            271,
+            332,
+            39853,
+            35210,
+            85181,
+            77,
+            1461,
+            332,
+            318,
+            16,
+            24,
+            16,
+            23,
+            4006,
+            16,
+            24,
+            23,
+            23,
+            8
+          ],
           "batch_flips_bf16_vs_B1": {
             "1": 0,
             "4": 0,
@@ -393,22 +953,77 @@
             "16": 0,
             "32": 0
           },
-          "total_batch_bf16_flips": 0,
-          "prefill_forward_ms_by_B": {
-            "1": 32.076,
-            "4": 31.039,
-            "8": 35.059,
-            "16": 41.83,
-            "32": 70.921
+          "batch_flips_fp32_vs_B1": {
+            "1": 0,
+            "4": 0,
+            "8": 0,
+            "16": 0,
+            "32": 0
           },
-          "multi_batch_serve_wall_s": 3.306,
-          "multi_batch_output_tok_per_s": 280.69,
+          "total_batch_bf16_flips": 0,
+          "decode_32tok_batch_flips_vs_B1": {
+            "1": 0,
+            "4": 0,
+            "8": 0,
+            "16": 0
+          },
+          "total_decode_32tok_batch_flips": 0,
+          "prefill_forward_ms_by_B": {
+            "1": 31.936,
+            "4": 29.183,
+            "8": 35.0,
+            "16": 42.854,
+            "32": 67.007
+          },
+          "decode_32tok_s_by_B": {
+            "B1_32tok_s": 0.7344,
+            "B4_32tok_s": 0.7636,
+            "B8_32tok_s": 0.786,
+            "B16_32tok_s": 0.8306
+          },
+          "multi_batch_serve_wall_s": 3.1146,
+          "multi_batch_output_tok_per_s": 297.95,
           "unique_feynman_completions_across_4_regimes": 1,
-          "sample_feynman_completion": "**Richard Feynman** (1918\u20131988) was an American theoretical physicist who played a pivotal role in the development of quantum"
+          "sample_feynman_completion": "\n\n<think>\n\n</think>\n\n### Who Was Richard Feynman?\n\n**Richard Phillips Feynman** (1918\u20131988)"
         },
         "ours": {
-          "solo_logits_bf16_sha256": "fb044ec7079c5abeafeb62ebfffcb28f5fe295e29040f4a99ec97e2d49aee6f8",
-          "solo_lp32_sha256": "fbe05ab9fff5e544595a2f61d8d9f17be11fdb4aa181643fb15d46c76e81527c",
+          "solo_logits_bf16_sha256": "c1e0f1a0c1c889658e3a13c828d861aa41deacf93f36e41def25dd8891f520b5",
+          "solo_lp32_sha256": "6b8aad3a5828a92a766c5c5d828d0808f33faeb1a680da8042b7ceee61b0855f",
+          "decode_32tok_last_logits_bf16_sha256": "3dd443611b311ea6cb96fae0d55ab0f4bddae0f02253a53ca4fa89066f5eb9b1",
+          "generated_token_ids_B1": [
+            271,
+            248068,
+            271,
+            248069,
+            271,
+            13962,
+            10166,
+            14375,
+            11528,
+            85181,
+            77,
+            1461,
+            30,
+            271,
+            332,
+            39853,
+            35210,
+            85181,
+            77,
+            1461,
+            332,
+            318,
+            16,
+            24,
+            16,
+            23,
+            4006,
+            16,
+            24,
+            23,
+            23,
+            8
+          ],
           "batch_flips_bf16_vs_B1": {
             "1": 0,
             "4": 0,
@@ -416,19 +1031,45 @@
             "16": 0,
             "32": 0
           },
-          "total_batch_bf16_flips": 0,
-          "prefill_forward_ms_by_B": {
-            "1": 22.852,
-            "4": 23.452,
-            "8": 22.916,
-            "16": 24.21,
-            "32": 35.448
+          "batch_flips_fp32_vs_B1": {
+            "1": 0,
+            "4": 0,
+            "8": 0,
+            "16": 0,
+            "32": 0
           },
-          "multi_batch_serve_wall_s": 3.358,
-          "multi_batch_output_tok_per_s": 276.34,
+          "total_batch_bf16_flips": 0,
+          "decode_32tok_batch_flips_vs_B1": {
+            "1": 0,
+            "4": 0,
+            "8": 0,
+            "16": 0
+          },
+          "total_decode_32tok_batch_flips": 0,
+          "prefill_forward_ms_by_B": {
+            "1": 16.185,
+            "4": 14.819,
+            "8": 14.449,
+            "16": 16.843,
+            "32": 25.676
+          },
+          "decode_32tok_s_by_B": {
+            "B1_32tok_s": 0.8927,
+            "B4_32tok_s": 0.4711,
+            "B8_32tok_s": 0.475,
+            "B16_32tok_s": 0.4682
+          },
+          "multi_batch_serve_wall_s": 2.3071,
+          "multi_batch_output_tok_per_s": 402.23,
           "unique_feynman_completions_across_4_regimes": 1,
-          "sample_feynman_completion": "**Richard Feynman** (1918\u20131988) was an American theoretical physicist who played a pivotal role in the development of quantum"
+          "sample_feynman_completion": "\n\n<think>\n\n</think>\n\n### Who Was Richard Feynman?\n\n**Richard Phillips Feynman** (1918\u20131988)"
         }
+      },
+      "summary_ratios": {
+        "ours_speedup_vs_tml_serving": 1.35,
+        "ours_speedup_vs_stock_serving": 1.953,
+        "ours_pct_of_stock_serving": 195.3,
+        "tml_slowdown_vs_stock_serving": 0.691
       },
       "hybrid_rl_h100_decode_to_b200_prefill": {
         "stock": {
@@ -436,38 +1077,38 @@
           "trainer": "NVIDIA B200 (sm_100a, T=L_p+N_gen single-pass prefill)",
           "total_logprobs_hashed": 63569920,
           "full_63M_fp32_sha256_identical": false,
-          "h100_decode_sha256": "bf8039f5423f09719e08184b97d843a369b3de16cd10963757a2ff0917587e68",
-          "b200_prefill_sha256": "141fb278d0c3c1544ce073fadf07e61b8963052fa95fb64dc7cad5067efbfe36",
-          "chosen_token_fp32_bit_flips": 234,
-          "argmax_token_mismatches": 0,
-          "slice_32x248320_fp32_bit_flips": 7625381,
+          "h100_decode_sha256": "e3f25001c76067c9dbd1befc68f71edfd9860cae0a90e01bd12a0221d204e0e0",
+          "b200_prefill_sha256": "e7ca244b036f0ce3f6e0c87c7163f76945458c6c0c52cf0e002ba5a377984aee",
+          "chosen_token_fp32_bit_flips": 232,
+          "argmax_token_mismatches": 3,
+          "slice_32x248320_fp32_bit_flips": 7512820,
           "slice_total_elements": 7946240,
-          "mean_kl_sampler_trainer": 0.00029279873706400394,
-          "max_kl_sampler_trainer": 0.0018476895056664944,
-          "max_abs_is_ratio_err": 0.0884469747543335
+          "mean_kl_sampler_trainer": 1.1633433132374194e-05,
+          "max_kl_sampler_trainer": 0.0001389190147165209,
+          "max_abs_is_ratio_err": 0.12592816352844238
         },
         "tml": {
           "sampler": "NVIDIA H100 (sm_90, T=1 autoregressive recurrent decode)",
           "trainer": "NVIDIA B200 (sm_100a, T=L_p+N_gen single-pass prefill)",
           "total_logprobs_hashed": 63569920,
           "full_63M_fp32_sha256_identical": false,
-          "h100_decode_sha256": "f2f053cbc75d82ae0dbbda9718b774992f3a25a2566991f0eb194cd9e1b8f405",
-          "b200_prefill_sha256": "5eebfbc4096ac30bbb79e476476b163656cb4c2fc28749ad6814afbf40925366",
-          "chosen_token_fp32_bit_flips": 237,
-          "argmax_token_mismatches": 0,
-          "slice_32x248320_fp32_bit_flips": 7497916,
+          "h100_decode_sha256": "80b5549deed8514027b0c6c976e4fd6bedfe1f34708ebc560d68a4c47d924e5e",
+          "b200_prefill_sha256": "54a395692bf7c730b1b5b5cc5456d6567393e7df5377fcf6156581019d09344b",
+          "chosen_token_fp32_bit_flips": 233,
+          "argmax_token_mismatches": 1,
+          "slice_32x248320_fp32_bit_flips": 7386992,
           "slice_total_elements": 7946240,
-          "mean_kl_sampler_trainer": 0.00023888525902293622,
-          "max_kl_sampler_trainer": 0.0014164382591843605,
-          "max_abs_is_ratio_err": 0.09445130825042725
+          "mean_kl_sampler_trainer": 0.00012270825391169637,
+          "max_kl_sampler_trainer": 0.001989517128095031,
+          "max_abs_is_ratio_err": 0.10523730516433716
         },
         "ours": {
           "sampler": "NVIDIA H100 (sm_90, T=1 autoregressive recurrent decode)",
           "trainer": "NVIDIA B200 (sm_100a, T=L_p+N_gen single-pass prefill)",
           "total_logprobs_hashed": 63569920,
           "full_63M_fp32_sha256_identical": true,
-          "h100_decode_sha256": "8c811eaff403e97ec5e5eac19d3bc0287ee23a6b5f88d18bb27f275c38e9a529",
-          "b200_prefill_sha256": "8c811eaff403e97ec5e5eac19d3bc0287ee23a6b5f88d18bb27f275c38e9a529",
+          "h100_decode_sha256": "857d3dc7c3ca06c9e42e7066d63ffa84330793892a8914cada87d528bf4360f1",
+          "b200_prefill_sha256": "857d3dc7c3ca06c9e42e7066d63ffa84330793892a8914cada87d528bf4360f1",
           "chosen_token_fp32_bit_flips": 0,
           "argmax_token_mismatches": 0,
           "slice_32x248320_fp32_bit_flips": 0,
@@ -476,11 +1117,6 @@
           "max_kl_sampler_trainer": 0.0,
           "max_abs_is_ratio_err": 0.0
         }
-      },
-      "summary_ratios": {
-        "ours_speedup_vs_tml_serving": 0.985,
-        "ours_pct_of_stock_serving": 64.1,
-        "tml_slowdown_vs_stock_serving": 1.535
       }
     }
   }

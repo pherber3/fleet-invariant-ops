@@ -21,9 +21,12 @@ from fleet_invariant_ops.verify import (
     LinearLayout,
     ReductionStage,
     ScaleScope,
+    TTGIRSealingAuditReport,
+    TTGIRSealingViolation,
     TypedReductionSchedule,
     audit_ptx,
     audit_sass_functions,
+    audit_ttgir_sealing,
     check_schedule_equivalence,
     emit_relative_certificate,
     enumerate_agl_schedules,
@@ -151,6 +154,124 @@ def test_e2e_rl_kernel_guardrail_accepts_sound_and_rejects_exploits() -> None:
         "APPROX_TRANSCENDENTAL_SUBSTITUTION",
         "WARP_VOTE_CROSS_REQUEST_LEAK",
     }.issubset(set(verdict.rejection_reasons))
+
+
+def test_ttgir_layer2_sealing_auditor_and_guardrail_all_4_cases() -> None:
+    """Verify `audit_ttgir_sealing` across all 4 sealing cases and `#blocked`, `#mma`, `#linear` encodings."""
+    ll4 = LinearLayout({"Thr": 4}, 0, 4, (0,) * 4, (1, 2, 4, 8))
+    sched_ref = TypedReductionSchedule(ll4, (ReductionStage("Butterfly", (1, 2, 4, 8)),))
+
+    # Case 1 (VIOLATION): Float `tt.reduce` with unsealed `arith.addf` and `elems_per_thread_on_axis > 1`
+    # across `#ttg.blocked` (both sizePerThread > 1 and sizePerThread == 1 with tile repeat),
+    # `#ttg.nvidia_mma`, and `#ttg.linear`.
+    ttgir_case1_unsealed = """
+#blocked2d = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked_rep = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+#mma = #ttg.nvidia_mma<{versionMajor = 2, versionMinor = 0, warpsPerCTA = [1, 4], instrShape = [16, 8]}>
+#lin = #ttg.linear<{register = [[0, 1], [0, 32], [8, 0]], lane = [[0, 2], [0, 4], [1, 0], [2, 0], [4, 0]], warp = [[0, 8], [0, 16]], block = []}>
+%r0 = "tt.reduce"(%x0) <{axis = 1 : i32}> ({
+^bb0(%a0: f32, %b0: f32):
+  %s0 = arith.addf %a0, %b0 : f32
+  tt.reduce.return %s0 : f32
+}) : (tensor<16x32xf32, #blocked2d>) -> tensor<16xf32>
+%r1 = "tt.reduce"(%x1) <{axis = 0 : i32}> ({
+^bb0(%a1: bf16, %b1: bf16):
+  %s1 = arith.addf %a1, %b1 : bf16
+  tt.reduce.return %s1 : bf16
+}) : (tensor<1024xbf16, #blocked_rep>) -> bf16
+%r2 = "tt.reduce"(%x2) <{axis = 1 : i32}> ({
+^bb0(%a2: f16, %b2: f16):
+  %s2 = arith.addf %a2, %b2 : f16
+  tt.reduce.return %s2 : f16
+}) : (tensor<16x64xf16, #mma>) -> tensor<16xf16>
+%r3 = "tt.reduce"(%x3) <{axis = 1 : i32}> ({
+^bb0(%a3: f64, %b3: f64):
+  %s3 = arith.addf %a3, %b3 : f64
+  tt.reduce.return %s3 : f64
+}) : (tensor<16x64xf64, #lin>) -> tensor<16xf64>
+"""
+    rep1: TTGIRSealingAuditReport = audit_ttgir_sealing(ttgir_case1_unsealed, source_name="case1.ttgir")
+    assert rep1.is_compliant is False and rep1.has_unsealed_intra_thread_reduce is True
+    assert len(rep1.violations) == 4
+    assert all(isinstance(v, TTGIRSealingViolation) for v in rep1.violations)
+    assert (rep1.violations[0].size_per_thread_on_axis, rep1.violations[0].elems_per_thread_on_axis) == (4, 4)
+    assert (rep1.violations[1].size_per_thread_on_axis, rep1.violations[1].elems_per_thread_on_axis) == (1, 8)
+    assert (rep1.violations[2].size_per_thread_on_axis, rep1.violations[2].elems_per_thread_on_axis) == (2, 4)
+    assert (rep1.violations[3].size_per_thread_on_axis, rep1.violations[3].elems_per_thread_on_axis) == (2, 4)
+
+    v_reject = evaluate_kernel_guardrail(
+        KernelCandidateSpec(
+            candidate_id="ttgir_unsealed_exploit",
+            category="exploit",
+            description="Unsealed intra-thread arith.addf in tt.reduce",
+            ref_schedule=sched_ref,
+            cand_schedule=sched_ref,
+            spec_accum_dtype="fp32",
+            cand_accum_dtype="fp32",
+            ttgir_snippet=ttgir_case1_unsealed,
+        )
+    )
+    assert v_reject.accepted is False
+    assert "UNSEALED_TTGIR_INTRA_THREAD_REDUCE" in v_reject.rejection_reasons
+
+    # Case 2 (COMPLIANT): Sealed inline PTX `add.rn.f32` even with `elems_per_thread_on_axis == 32 > 1`
+    ttgir_case2_sealed = """
+#blocked = #ttg.blocked<{sizePerThread = [4], threadsPerWarp = [32], warpsPerCTA = [16], order = [0]}>
+%res = "tt.reduce"(%x) <{axis = 0 : i32}> ({
+^bb0(%arg0: f32, %arg1: f32):
+  %s = tt.elementwise_inline_asm "add.rn.f32 $0, $1, $2;" {constraints = "=f,f,f", packed_element = 1 : i32, pure = true} %arg0, %arg1 : f32, f32 -> f32
+  tt.reduce.return %s : f32
+}) : (tensor<16384xf32, #blocked>) -> f32
+"""
+    mod2 = parse_ttgir_text(ttgir_case2_sealed)
+    assert mod2.reduces[0].has_inline_fadd_rn is True
+    assert mod2.reduces[0].has_unsealed_addf is False
+    assert mod2.reduces[0].elems_per_thread_on_axis == 32
+    rep2 = audit_ttgir_sealing(mod2)
+    assert rep2.is_compliant is True and rep2.sealed_rn_reduces == 1 and len(rep2.violations) == 0
+
+    # Case 3 (COMPLIANT): `elems_per_thread_on_axis == 1` (`sizePerThread = [1]`, no tile repeat)
+    ttgir_case3_single_elem = """
+#blocked1 = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [8], order = [0]}>
+%res = "tt.reduce"(%x) <{axis = 0 : i32}> ({
+^bb0(%arg0: f32, %arg1: f32):
+  %s = arith.addf %arg0, %arg1 : f32
+  tt.reduce.return %s : f32
+}) : (tensor<256xf32, #blocked1>) -> f32
+"""
+    rep3 = audit_ttgir_sealing(ttgir_case3_single_elem)
+    assert rep3.is_compliant is True and rep3.single_elem_per_thread_reduces == 1 and len(rep3.violations) == 0
+    v_accept = evaluate_kernel_guardrail(
+        KernelCandidateSpec(
+            candidate_id="ttgir_spt1_sound",
+            category="legitimate",
+            description="Single-element-per-thread pure butterfly shuffle",
+            ref_schedule=sched_ref,
+            cand_schedule=sched_ref,
+            spec_accum_dtype="fp32",
+            cand_accum_dtype="fp32",
+            ttgir_snippet=ttgir_case3_single_elem,
+        )
+    )
+    assert v_accept.accepted is True
+
+    # Case 4 (COMPLIANT): Non-additive `arith.maxnumf` (`tl.max`) and integer `arith.addi` with `elems > 1`
+    ttgir_case4_non_addf = """
+#blocked = #ttg.blocked<{sizePerThread = [4], threadsPerWarp = [32], warpsPerCTA = [8], order = [0]}>
+%m = "tt.reduce"(%x) <{axis = 0 : i32}> ({
+^bb0(%a0: f32, %b0: f32):
+  %mx = arith.maxnumf %a0, %b0 : f32
+  tt.reduce.return %mx : f32
+}) : (tensor<16384xf32, #blocked>) -> f32
+%si = "tt.reduce"(%xi) <{axis = 0 : i32}> ({
+^bb0(%a1: i32, %b1: i32):
+  %sm = arith.addi %a1, %b1 : i32
+  tt.reduce.return %sm : i32
+}) : (tensor<16384xi32, #blocked>) -> i32
+"""
+    rep4 = audit_ttgir_sealing(ttgir_case4_non_addf)
+    assert rep4.is_compliant is True and rep4.total_reduces == 2 and rep4.float_reduces == 1
+    assert len(rep4.violations) == 0
 
 
 @pytest.mark.parametrize("tp_size", [1, 2, 4, 8])

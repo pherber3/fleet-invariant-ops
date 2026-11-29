@@ -93,19 +93,22 @@ def _cpu_canonical_gemm(
 
     for m in range(M):
         row_a = a_np[m]
-        total = np.full((N,), -0.0, dtype=np.float32)
-        for s in range(n_slabs):
-            ki0 = s * slab_tiles
-            ki1 = min(ki0 + slab_tiles, k_tiles)
-            if ki0 >= k_tiles:
-                break
-            slab = np.full((N,), -0.0, dtype=np.float32)
-            for ki in range(ki0, ki1):
-                k0 = ki * CANONICAL_BK
-                k1 = min(k0 + CANONICAL_BK, K)
-                tile_dot = np.sum(row_a[k0:k1, None] * b_np[k0:k1, :], axis=0, dtype=np.float32)
-                slab = np.add(slab, tile_dot, dtype=np.float32)
-            total = np.add(total, slab, dtype=np.float32)
+        if K == 0:
+            total = np.zeros((N,), dtype=np.float32)
+        else:
+            total = np.full((N,), -0.0, dtype=np.float32)
+            for s in range(n_slabs):
+                ki0 = s * slab_tiles
+                ki1 = min(ki0 + slab_tiles, k_tiles)
+                if ki0 >= k_tiles:
+                    break
+                slab = np.full((N,), -0.0, dtype=np.float32)
+                for ki in range(ki0, ki1):
+                    k0 = ki * CANONICAL_BK
+                    k1 = min(k0 + CANONICAL_BK, K)
+                    tile_dot = np.sum(row_a[k0:k1, None] * b_np[k0:k1, :], axis=0, dtype=np.float32)
+                    slab = np.add(slab, tile_dot, dtype=np.float32)
+                total = np.add(total, slab, dtype=np.float32)
         if alpha != 1.0:
             total = np.multiply(total, np.float32(alpha), dtype=np.float32)
         if bias_np is not None:
@@ -129,20 +132,8 @@ def _cpu_canonical_gemm(
 # ==============================================================================
 
 if HAS_TRITON:
-
-    @triton.jit
-    def _fadd_rn(a, b):
-        return tl.inline_asm_elementwise(
-            "add.rn.f32 $0, $1, $2;", "=f,f,f", args=[a, b],
-            dtype=tl.float32, is_pure=True, pack=1,
-        )
-
-    @triton.jit
-    def _fmul_rn(a, b):
-        return tl.inline_asm_elementwise(
-            "mul.rn.f32 $0, $1, $2;", "=f,f,f", args=[a, b],
-            dtype=tl.float32, is_pure=True, pack=1,
-        )
+    from ._prim_rn import _fadd_rn as _fadd_rn
+    from ._prim_rn import _fmul_rn as _fmul_rn
 
     @triton.jit
     def _gpu_fence_dep(x):
@@ -433,18 +424,22 @@ if HAS_TRITON:
         BLOCK_E: tl.constexpr,
         HAS_BIAS: tl.constexpr,
     ):
-        pid = tl.program_id(0)
-        offs = pid * BLOCK_E + tl.arange(0, BLOCK_E)
-        total_mn = M * N
+        z64 = tl.zeros((), dtype=tl.int64)
+        pid = tl.program_id(0).to(tl.int64)
+        offs = pid * BLOCK_E + tl.arange(0, BLOCK_E).to(tl.int64)
+        m_i64 = M + z64
+        n_i64 = N + z64
+        m_pad_i64 = M_pad + z64
+        total_mn = m_i64 * n_i64
         mask = offs < total_mn
-        row = offs // N
-        col = offs - row * N
-        ws_off = row * N + col
-        slab_stride = M_pad * N
+        row = offs // n_i64
+        col = offs - row * n_i64
+        ws_off = row * n_i64 + col
+        slab_stride = m_pad_i64 * n_i64
 
         acc = tl.load(ws_ptr + ws_off, mask=mask, other=-0.0)
         for s in range(1, N_SLABS):
-            acc = _fadd_rn(acc, tl.load(ws_ptr + s * slab_stride + ws_off, mask=mask, other=-0.0))
+            acc = _fadd_rn(acc, tl.load(ws_ptr + (s + z64) * slab_stride + ws_off, mask=mask, other=-0.0))
         if HAS_BIAS:
             b = tl.load(bias_ptr + col, mask=mask, other=0.0).to(tl.float32)
             acc = _fadd_rn(acc, b)
@@ -460,10 +455,20 @@ if HAS_TRITON:
         EVICT_B: tl.constexpr,
         USE_IEEE_FP32: tl.constexpr,
     ):
+        z64 = tl.zeros((), dtype=tl.int64)
         full_k_tiles = K // BLOCK_K
         ki_full_end = tl.minimum(ki_end, full_k_tiles)
-        a_ptrs = a_ptr + offs_m[:, None].to(tl.int64) * stride_am + (ki_start * BLOCK_K + offs_k[None, :]) * stride_ak
-        b_ptrs = b_ptr + (ki_start * BLOCK_K + offs_k[:, None]).to(tl.int64) * stride_bk + offs_bn[None, :] * stride_bn
+        offs_am = offs_m[:, None].to(tl.int64)
+        offs_bn_64 = offs_bn[None, :].to(tl.int64)
+        k_start_64 = (ki_start + z64) * BLOCK_K
+        s_am = stride_am + z64
+        s_ak = stride_ak + z64
+        s_bk = stride_bk + z64
+        s_bn = stride_bn + z64
+        a_ptrs = a_ptr + offs_am * s_am + (k_start_64 + offs_k[None, :].to(tl.int64)) * s_ak
+        b_ptrs = b_ptr + (k_start_64 + offs_k[:, None].to(tl.int64)) * s_bk + offs_bn_64 * s_bn
+        step_a = BLOCK_K * s_ak
+        step_b = BLOCK_K * s_bk
 
         acc = tl.full((BLOCK_M, BLOCK_N), -0.0, dtype=tl.float32)
         for _ in range(ki_start, ki_full_end):
@@ -476,8 +481,8 @@ if HAS_TRITON:
                 acc = tl.dot(a, b, acc, input_precision="ieee")
             else:
                 acc = tl.dot(a, b, acc)
-            a_ptrs += BLOCK_K * stride_ak
-            b_ptrs += BLOCK_K * stride_bk
+            a_ptrs += step_a
+            b_ptrs += step_b
 
         if ki_end > full_k_tiles:  # noqa: SIM102 — Triton AST disallows Python `and` on runtime scalars
             if ki_start <= full_k_tiles:
@@ -514,6 +519,7 @@ if HAS_TRITON:
     ):
         pid_mn = tl.program_id(0)
         pid_k = tl.program_id(1)
+        z64 = tl.zeros((), dtype=tl.int64)
 
         num_pid_m = tl.cdiv(M, BLOCK_M)
         num_pid_n = tl.cdiv(N, BLOCK_N)
@@ -535,6 +541,10 @@ if HAS_TRITON:
         mask_n = offs_n < N
         mask_out = mask_m[:, None] & mask_n[None, :]
         k_tiles = tl.cdiv(K, BLOCK_K)
+        offs_am = offs_m[:, None].to(tl.int64)
+        offs_cn = offs_n[None, :].to(tl.int64)
+        s_cm = stride_cm + z64
+        s_cn = stride_cn + z64
 
         if SPLIT_K == 1:
             ki_end0 = tl.minimum(SLAB_TILES, k_tiles)
@@ -554,13 +564,17 @@ if HAS_TRITON:
                     )
                     total_acc = _fadd_rn(total_acc, slab_acc)
             if HAS_BIAS:
-                bias = tl.load(bias_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
+                bias = tl.load(bias_ptr + offs_n.to(tl.int64), mask=mask_n, other=0.0).to(tl.float32)
                 total_acc = _fadd_rn(total_acc, bias[None, :])
             tl.store(
-                c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn,
+                c_ptr + offs_am * s_cm + offs_cn * s_cn,
                 total_acc.to(c_ptr.dtype.element_ty), mask=mask_out,
             )
         else:
+            s_ws_s = stride_ws_s + z64
+            s_ws_m = stride_ws_m + z64
+            s_ws_n = stride_ws_n + z64
+            ws_mn_off = offs_am * s_ws_m + offs_cn * s_ws_n
             slabs_per_cta = tl.cdiv(N_SLABS, SPLIT_K)
             s_start = pid_k * slabs_per_cta
             s_end = tl.minimum(s_start + slabs_per_cta, N_SLABS)
@@ -573,30 +587,30 @@ if HAS_TRITON:
                         K, stride_am, stride_ak, stride_bk, stride_bn,
                         ki_start, ki_end, BLOCK_M, BLOCK_N, BLOCK_K, EVICT_B, USE_IEEE_FP32,
                     )
-                    ws_ptrs = ws_ptr + s * stride_ws_s + offs_m[:, None] * stride_ws_m + offs_n[None, :] * stride_ws_n
+                    ws_ptrs = ws_ptr + (s + z64) * s_ws_s + ws_mn_off
                     tl.store(ws_ptrs, slab_acc, mask=mask_out, cache_modifier=".cg")
 
             tl.debug_barrier()
-            tile_id = _gpu_fence_dep(pid_m * num_pid_n + pid_n)
+            tile_id = _gpu_fence_dep(pid_m * num_pid_n + pid_n).to(tl.int64)
             old_count = tl.atomic_add(sem_ptr + tile_id, 1, sem="acq_rel", scope="gpu")
             tl.debug_barrier()
 
             if old_count == SPLIT_K - 1:
-                s0 = _gpu_fence_dep(0)
-                ws0 = ws_ptr + s0 * stride_ws_s + offs_m[:, None] * stride_ws_m + offs_n[None, :] * stride_ws_n
+                s0 = _gpu_fence_dep(0).to(tl.int64)
+                ws0 = ws_ptr + s0 * s_ws_s + ws_mn_off
                 total_acc = tl.load(ws0, mask=mask_out, other=-0.0, cache_modifier=".cg")
                 for s in range(1, N_SLABS):
-                    ws_ptrs = ws_ptr + (s + s0) * stride_ws_s + offs_m[:, None] * stride_ws_m + offs_n[None, :] * stride_ws_n
+                    ws_ptrs = ws_ptr + ((s + z64) + s0) * s_ws_s + ws_mn_off
                     ps = tl.load(ws_ptrs, mask=mask_out, other=-0.0, cache_modifier=".cg")
                     total_acc = _fadd_rn(total_acc, ps)
                 # Reset semaphore strictly AFTER all workspace slab reads complete
                 tl.debug_barrier()
                 tl.atomic_xchg(sem_ptr + tile_id, 0, sem="release", scope="gpu")
                 if HAS_BIAS:
-                    bias = tl.load(bias_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
+                    bias = tl.load(bias_ptr + offs_n.to(tl.int64), mask=mask_n, other=0.0).to(tl.float32)
                     total_acc = _fadd_rn(total_acc, bias[None, :])
                 tl.store(
-                    c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn,
+                    c_ptr + offs_am * s_cm + offs_cn * s_cn,
                     total_acc.to(c_ptr.dtype.element_ty), mask=mask_out,
                 )
 
@@ -616,6 +630,7 @@ if HAS_TRITON:
         """Single-launch 3D batched canonical slab-folded `bmm` (`[Batch, M, K] @ [Batch, K, N]`)."""
         pid_mn = tl.program_id(0)
         pid_b = tl.program_id(1).to(tl.int64)
+        z64 = tl.zeros((), dtype=tl.int64)
         num_pid_n = tl.cdiv(N, BLOCK_N)
         pid_m = pid_mn // num_pid_n
         pid_n = pid_mn % num_pid_n
@@ -629,9 +644,9 @@ if HAS_TRITON:
         mask_out = mask_m[:, None] & mask_n[None, :]
         k_tiles = tl.cdiv(K, BLOCK_K)
 
-        a_batch = a_ptr + pid_b * stride_ab
-        b_batch = b_ptr + pid_b * stride_bb
-        c_batch = c_ptr + pid_b * stride_cb
+        a_batch = a_ptr + pid_b * (stride_ab + z64)
+        b_batch = b_ptr + pid_b * (stride_bb + z64)
+        c_batch = c_ptr + pid_b * (stride_cb + z64)
 
         ki_end0 = tl.minimum(SLAB_TILES, k_tiles)
         total_acc = _compute_slab_ldg(
@@ -651,9 +666,25 @@ if HAS_TRITON:
                 total_acc = _fadd_rn(total_acc, slab_acc)
 
         tl.store(
-            c_batch + offs_m[:, None].to(tl.int64) * stride_cm + offs_n[None, :].to(tl.int64) * stride_cn,
+            c_batch + offs_m[:, None].to(tl.int64) * (stride_cm + z64) + offs_n[None, :].to(tl.int64) * (stride_cn + z64),
             total_acc.to(c_ptr.dtype.element_ty), mask=mask_out,
         )
+
+
+_BMM_CK_CACHE: dict[tuple[Any, ...], tuple[Any, ...]] = {}
+
+
+def _int_spec(v: int) -> int:
+    return 1 if v == 1 else (16 if (v & 15) == 0 else 0)
+
+
+def _get_slab_plan(K: int, N: int) -> tuple[int, int]:
+    """Return cached `(n_slabs, slab_tiles)` for `(K, N, CANONICAL_BK)`."""
+    plan = _SLAB_PLAN_CACHE.get((K, N))
+    if plan is None:
+        plan = canonical_slab_plan(K, N, CANONICAL_BK)
+        _SLAB_PLAN_CACHE[(K, N)] = plan
+    return plan
 
 
 def _gpu_canonical_bmm(b1: torch.Tensor, b2: torch.Tensor) -> torch.Tensor:
@@ -665,18 +696,56 @@ def _gpu_canonical_bmm(b1: torch.Tensor, b2: torch.Tensor) -> torch.Tensor:
         return out
     if K == 0:
         return out.zero_()
-    n_slabs, slab_tiles = canonical_slab_plan(K, N, CANONICAL_BK)
-    use_ieee = b1.dtype == torch.float32
+    n_slabs, slab_tiles = _get_slab_plan(K, N)
+    use_ieee = b1.dtype is torch.float32
     bm = 16
     bn = 64
     ns = 2 if use_ieee else 3
-    grid = (((M + bm - 1) // bm) * ((N + bn - 1) // bn), B)
-    _bmm_slabfold_kernel[grid](
+    g0 = ((M + bm - 1) // bm) * ((N + bn - 1) // bn)
+
+    s10, s11, s12 = b1.stride()
+    s20, s21, s22 = b2.stride()
+    so0, so1, so2 = out.stride()
+
+    all_aligned = ((b1.data_ptr() | b2.data_ptr() | out.data_ptr()) & 15) == 0
+    if all_aligned and _can_use_fast_launch():
+        dev_idx = b1.device.index
+        if dev_idx is None:
+            dev_idx = torch.cuda.current_device()
+        stream_id = _get_raw_stream(dev_idx)
+        ck_key = (
+            dev_idx, b1.dtype,
+            _int_spec(M), _int_spec(N), _int_spec(K),
+            _int_spec(n_slabs), _int_spec(slab_tiles),
+            _int_spec(s10), _int_spec(s11), _int_spec(s12),
+            _int_spec(s20), _int_spec(s21), _int_spec(s22),
+            _int_spec(so0), _int_spec(so1), _int_spec(so2),
+            use_ieee,
+        )
+        args_tuple = (
+            b1, b2, out,
+            M, N, K, n_slabs, slab_tiles,
+            s10, s11, s12, s20, s21, s22, so0, so1, so2,
+            bm, bn, CANONICAL_BK, use_ieee,
+        )
+        if _try_fast_launch(_BMM_CK_CACHE, ck_key, g0, B, 1, stream_id, True, args_tuple):
+            return out
+
+        ck = _bmm_slabfold_kernel[(g0, B)](
+            b1, b2, out,
+            M, N, K, n_slabs, slab_tiles,
+            s10, s11, s12, s20, s21, s22, so0, so1, so2,
+            BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=CANONICAL_BK,
+            USE_IEEE_FP32=use_ieee,
+            num_warps=4, num_stages=ns,
+        )
+        _cache_fast_launcher(_BMM_CK_CACHE, ck_key, ck, _is_stream_capturing())
+        return out
+
+    _bmm_slabfold_kernel[(g0, B)](
         b1, b2, out,
         M, N, K, n_slabs, slab_tiles,
-        b1.stride(0), b1.stride(1), b1.stride(2),
-        b2.stride(0), b2.stride(1), b2.stride(2),
-        out.stride(0), out.stride(1), out.stride(2),
+        s10, s11, s12, s20, s21, s22, so0, so1, so2,
         BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=CANONICAL_BK,
         USE_IEEE_FP32=use_ieee,
         num_warps=4, num_stages=ns,
@@ -689,40 +758,57 @@ def _gpu_canonical_bmm(b1: torch.Tensor, b2: torch.Tensor) -> torch.Tensor:
 # ==============================================================================
 
 _ATOM_CACHE: dict[str, dict[str, Any]] = {}
-_DEV_INFO_CACHE: dict[torch.device, tuple[int, int, str]] = {}
-_SEM_BUF: dict[tuple[torch.device, int], torch.Tensor] = {}
-_L2_SLAB_SCRATCH: dict[tuple[torch.device, int], torch.Tensor] = {}
-_DUMMY_SK1_BUF: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
+_DEV_INFO_BY_IDX: dict[int, tuple[int, int, str]] = {}
+_SLAB_PLAN_CACHE: dict[tuple[int, int], tuple[int, int]] = {}
+_SEM_BUF: dict[tuple[int, int], torch.Tensor] = {}
+_L2_SLAB_SCRATCH: dict[tuple[int, int], torch.Tensor] = {}
+_DUMMY_SK1_BUF: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 _TUNED_SPLITK: dict[int, Any] = {}
 _TUNED_LDG_SK1 = None
 _TUNED_SPLITK_FP32: dict[int, Any] = {}
 _TUNED_LDG_SK1_FP32 = None
-_TMA_BEST_CACHE: dict[tuple[int, int, int, int, bool, bool, int], tuple[int, int, int, int, bool, bool]] = {}
-_TMA_2STG_BEST: dict[tuple[int, int, int, int, bool, bool, int], tuple[int, int, int, int, bool]] = {}
-_LARGE_NARROW_BEST: dict[tuple[int, int, int, int, bool, bool, int], tuple[str, Any]] = {}
+_TMA_BEST_CACHE: dict[tuple[int, int, int, int, bool, bool, int, int], tuple[int, int, int, int, bool, bool]] = {}
+_LARGE_NARROW_BEST: dict[tuple[int, int, int, int, bool, bool, int, int], tuple[str, Any]] = {}
 _INIT_META: dict[str, Any] = {}
 _TCGEN05_LIB: ctypes.CDLL | None = None
 _TCGEN05_META: dict[str, Any] = {"available": False}
 
+_IS_CAPTURING_FN = getattr(torch.cuda, "is_current_stream_capturing", None)
+_GET_RAW_STREAM_FN = getattr(getattr(torch, "_C", None), "_cuda_getCurrentRawStream", None)
+_TRITON_RUNTIME_KNOBS = getattr(getattr(triton, "knobs", None), "runtime", None) if HAS_TRITON else None
+_TRITON_ENTER_CALLS = getattr(getattr(_TRITON_RUNTIME_KNOBS, "launch_enter_hook", None), "calls", None)
+_TRITON_EXIT_CALLS = getattr(getattr(_TRITON_RUNTIME_KNOBS, "launch_exit_hook", None), "calls", None)
+
 
 def _is_stream_capturing() -> bool:
-    if not torch.cuda.is_available():
+    if _IS_CAPTURING_FN is None or not torch.cuda.is_available():
         return False
-    fn = getattr(torch.cuda, "is_current_stream_capturing", None)
-    return bool(fn()) if fn is not None else False
+    return bool(_IS_CAPTURING_FN())
 
 
-def _get_dev_info(device: torch.device | str) -> tuple[int, int, str]:
-    dev = torch.device(device)
-    if dev.type == "cuda" and dev.index is None:
-        dev = torch.device("cuda", torch.cuda.current_device())
-    info = _DEV_INFO_CACHE.get(dev)
+def _get_raw_stream(dev_idx: int) -> int:
+    if _GET_RAW_STREAM_FN is not None:
+        return int(_GET_RAW_STREAM_FN(dev_idx))
+    return int(torch.cuda.current_stream(dev_idx).cuda_stream)
+
+
+def _get_dev_info_by_idx(dev_idx: int) -> tuple[int, int, str]:
+    info = _DEV_INFO_BY_IDX.get(dev_idx)
     if info is None:
+        dev = torch.device("cuda", dev_idx)
         props = torch.cuda.get_device_properties(dev)
         cc_key = f"{props.name}_sm{props.major}{props.minor}"
         info = (props.major * 10 + props.minor, int(props.multi_processor_count), cc_key)
-        _DEV_INFO_CACHE[dev] = info
+        _DEV_INFO_BY_IDX[dev_idx] = info
     return info
+
+
+def _get_dev_info(device: torch.device | str) -> tuple[int, int, str]:
+    if isinstance(device, torch.device) and device.type == "cuda" and device.index is not None:
+        return _get_dev_info_by_idx(device.index)
+    dev = torch.device(device)
+    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    return _get_dev_info_by_idx(idx)
 
 
 def _get_dev_meta(device: torch.device) -> tuple[int, int]:
@@ -739,9 +825,26 @@ def _get_atom_filter(device: torch.device) -> tuple[str | None, dict[tuple[int, 
 
 
 def _m_bucket(M: int) -> int:
-    for b in (1, 4, 16, 32, 64, 128, 256, 512, 1024, 2048):
-        if M <= b:
-            return b
+    if M <= 1:
+        return 1
+    if M <= 4:
+        return 4
+    if M <= 16:
+        return 16
+    if M <= 32:
+        return 32
+    if M <= 64:
+        return 64
+    if M <= 128:
+        return 128
+    if M <= 256:
+        return 256
+    if M <= 512:
+        return 512
+    if M <= 1024:
+        return 1024
+    if M <= 2048:
+        return 2048
     return 4096
 
 
@@ -1148,38 +1251,164 @@ def init_fleet_invariant_ops(device: torch.device | str = "cuda") -> dict[str, A
     return _INIT_META
 
 
-_WS_SCRATCH: dict[tuple[torch.device, int], torch.Tensor] = {}
-_FAST_TUNER_BEST: dict[tuple[Any, ...], Any] = {}
+_WS_SCRATCH: dict[tuple[int, int], torch.Tensor] = {}
+_FAST_TUNER_BEST: dict[tuple[Any, ...], tuple[int, int, int, int, int, int, int, int]] = {}
+_SPLITK_CK_CACHE: dict[tuple[Any, ...], tuple[Any, ...]] = {}
+# Ultra-fast single-dict dispatch cache for warmed LDG/SplitK shapes
+_GEMM_FAST_CACHE: dict[tuple[Any, ...], tuple[Any, ...]] = {}
 
 
-def _get_splitk_ws(
-    device: torch.device, n_slabs: int, M: int, N: int, capturing: bool
+def _extract_cfg_tuple(cfg: Any) -> tuple[int, int, int, int, int, int, int, int]:
+    """Extract immutable `(BM, BN, BK, SPLIT_K, GROUP_M, EVICT_B, num_warps, num_stages)` once."""
+    kw = cfg.kwargs
+    return (
+        int(kw["BLOCK_M"]),
+        int(kw["BLOCK_N"]),
+        int(kw["BLOCK_K"]),
+        int(kw["SPLIT_K"]),
+        int(kw["GROUP_M"]),
+        int(kw["EVICT_B"]),
+        int(getattr(cfg, "num_warps", 4)),
+        int(getattr(cfg, "num_stages", 3)),
+    )
+
+
+def _make_fast_launcher(ck: Any) -> tuple[Any, ...] | None:
+    """Build a zero-overhead direct C launcher tuple from a compiled Triton `CompiledKernel`."""
+    if ck is None:
+        return None
+    fn = getattr(ck, "function", None)
+    packed_meta = getattr(ck, "packed_metadata", None)
+    if fn is None or packed_meta is None:
+        return None
+    runner = getattr(ck, "_run", None)
+    if (
+        runner is not None
+        and hasattr(runner, "launch")
+        and hasattr(runner, "arg_annotations")
+        and hasattr(runner, "kernel_signature")
+        and getattr(runner, "global_scratch_size", 1) == 0
+        and getattr(runner, "profile_scratch_size", 1) == 0
+        and not getattr(runner, "gsan_enabled", False)
+        and not getattr(getattr(ck, "metadata", None), "tensordesc_meta", None)
+    ):
+        return (
+            "c_direct",
+            runner.launch,
+            fn,
+            bool(getattr(runner, "launch_cooperative_grid", False)),
+            bool(getattr(runner, "launch_pdl", False)),
+            packed_meta,
+            runner.arg_annotations,
+            runner.kernel_signature,
+        )
+    run_fn = getattr(ck, "run", None)
+    if run_fn is not None:
+        return ("ck_run", run_fn, fn, packed_meta)
+    return None
+
+
+def _can_use_fast_launch() -> bool:
+    rt = _TRITON_RUNTIME_KNOBS
+    if rt is None:
+        return True
+    if _TRITON_ENTER_CALLS is not None and _TRITON_EXIT_CALLS is not None:
+        return (not _TRITON_ENTER_CALLS) and (not _TRITON_EXIT_CALLS) and (not rt.debug)
+    enter_h = getattr(rt, "launch_enter_hook", None)
+    exit_h = getattr(rt, "launch_exit_hook", None)
+    return (
+        not bool(getattr(enter_h, "calls", enter_h))
+        and not bool(getattr(exit_h, "calls", exit_h))
+        and not bool(getattr(rt, "debug", False))
+    )
+
+
+def _launch_fast_entry(
+    launcher: tuple[Any, ...],
+    g0: int,
+    g1: int,
+    g2: int,
+    stream_id: int,
+    args_tuple: tuple[Any, ...],
+) -> None:
+    """Invoke a pre-built `c_direct` or `ck_run` launcher tuple on `(g0, g1, g2)`."""
+    if launcher[0] == "c_direct":
+        launcher[1](
+            g0, g1, g2, stream_id, launcher[2], launcher[3], launcher[4],
+            launcher[5], None, None, None, None, None, launcher[6], launcher[7],
+            args_tuple,
+        )
+    else:
+        launcher[1](
+            g0, g1, g2, stream_id, launcher[2], launcher[3], None, None, None,
+            *args_tuple,
+        )
+
+
+def _try_fast_launch(
+    cache: dict[tuple[Any, ...], tuple[Any, ...]],
+    ck_key: tuple[Any, ...],
+    g0: int,
+    g1: int,
+    g2: int,
+    stream_id: int,
+    aligned: bool,
+    args_tuple: tuple[Any, ...],
+) -> bool:
+    """Closure-free O(1) `c_direct` fast launch check; returns `True` if launched from `cache`."""
+    if not aligned or not _can_use_fast_launch():
+        return False
+    launcher = cache.get(ck_key)
+    if launcher is None:
+        return False
+    _launch_fast_entry(launcher, g0, g1, g2, stream_id, args_tuple)
+    return True
+
+
+def _cache_fast_launcher(
+    cache: dict[tuple[Any, ...], tuple[Any, ...]],
+    ck_key: tuple[Any, ...],
+    ck: Any,
+    capturing: bool,
+    *,
+    aligned: bool = True,
+) -> tuple[Any, ...] | None:
+    """Populate `cache[ck_key]` from compiled Triton `ck` when 16B-aligned and not capturing."""
+    if not aligned or capturing or not _can_use_fast_launch():
+        return None
+    fast_l = _make_fast_launcher(ck)
+    if fast_l is not None:
+        cache[ck_key] = fast_l
+    return fast_l
+
+
+def _get_splitk_ws_flat(
+    dev_idx: int, device: torch.device, stream_id: int, need: int, capturing: bool
 ) -> torch.Tensor:
-    """Return a `(n_slabs, M, N)` FP32 split-K workspace view from per-(device, stream) scratch."""
-    need = max(n_slabs * M * N, 1)
+    """Return a flat FP32 split-K workspace buffer (`>= need` elems) without view allocations."""
+    need_safe = need if need > 1 else 1
     if capturing:
-        return torch.empty((n_slabs, M, N), device=device, dtype=torch.float32)
-    stream_id = int(torch.cuda.current_stream(device).cuda_stream)
-    key = (device, stream_id)
+        return torch.empty((need_safe,), device=device, dtype=torch.float32)
+    key = (dev_idx, stream_id)
     buf = _WS_SCRATCH.get(key)
-    if buf is None or buf.numel() < need:
-        buf = torch.empty((max(need, 6 * 1024 * 1024),), device=device, dtype=torch.float32)
+    if buf is None or buf.numel() < need_safe:
+        buf = torch.empty((max(need_safe, 6 * 1024 * 1024),), device=device, dtype=torch.float32)
         _WS_SCRATCH[key] = buf
-    return buf.narrow(0, 0, n_slabs * M * N).view(n_slabs, M, N)
+    return buf
 
 
-def _get_stream_sem(device: torch.device, max_tiles: int, capturing: bool | None = None) -> torch.Tensor:
+def _get_stream_sem_fast(
+    dev_idx: int, device: torch.device, stream_id: int, max_tiles: int, capturing: bool
+) -> torch.Tensor:
     """
     Return a zero-initialized per-(device, stream) semaphore buffer.
     During CUDAGraph capture, allocates directly on the capture stream without caching
     into the global dict so graph-private memory is never leaked outside the graph.
     """
-    need = max(max_tiles, 1)
-    is_cap = _is_stream_capturing() if capturing is None else capturing
-    if is_cap:
+    need = max_tiles if max_tiles > 1 else 1
+    if capturing:
         return torch.zeros((need,), device=device, dtype=torch.int32)
-    stream_id = int(torch.cuda.current_stream(device).cuda_stream)
-    key = (device, stream_id)
+    key = (dev_idx, stream_id)
     sem = _SEM_BUF.get(key)
     if sem is None or sem.numel() < need:
         sem = torch.zeros((max(need, 65536),), device=device, dtype=torch.int32)
@@ -1199,25 +1428,29 @@ def _call_tcgen05(
     b_transposed: bool,
 ) -> None:
     assert _TCGEN05_LIB is not None
-    stream = torch.cuda.current_stream(a.device).cuda_stream
-    rc = _TCGEN05_LIB.tcgen05_slabfold_bf16(
-        a.data_ptr(), b_raw.data_ptr(), c.data_ptr(),
-        bias.data_ptr() if bias is not None else 0,
-        a.shape[0], c.shape[1], a.shape[1],
-        n_slabs, slab_tiles, num_sms,
-        mode, int(b_transposed), int(bias is not None), stream,
-    )
+    dev_idx = a.device.index if a.device.index is not None else torch.cuda.current_device()
+    stream = _get_raw_stream(dev_idx)
+    ctx = torch.cuda.device(dev_idx) if torch.cuda.current_device() != dev_idx else contextlib.nullcontext()
+    with ctx:
+        rc = _TCGEN05_LIB.tcgen05_slabfold_bf16(
+            a.data_ptr(), b_raw.data_ptr(), c.data_ptr(),
+            bias.data_ptr() if bias is not None else 0,
+            a.shape[0], c.shape[1], a.shape[1],
+            n_slabs, slab_tiles, num_sms,
+            mode, int(b_transposed), int(bias is not None), stream,
+        )
     if rc != 0:
         raise RuntimeError(f"tcgen05_slabfold_bf16 failed rc={rc}")
 
 
 def _get_l2_slab_scratch(device: torch.device, n_elems: int) -> torch.Tensor:
     """Return a per-(device, stream) FP32 L2 scratch buffer (`NUM_SMS * 128 * 256` floats)."""
-    need = max(n_elems, 1)
+    need = n_elems if n_elems > 1 else 1
     if _is_stream_capturing():
         return torch.empty((need,), device=device, dtype=torch.float32)
-    stream_id = int(torch.cuda.current_stream(device).cuda_stream)
-    key = (device, stream_id)
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    stream_id = _get_raw_stream(dev_idx)
+    key = (dev_idx, stream_id)
     buf = _L2_SLAB_SCRATCH.get(key)
     if buf is None or buf.numel() < need:
         buf = torch.empty((need,), device=device, dtype=torch.float32)
@@ -1225,27 +1458,29 @@ def _get_l2_slab_scratch(device: torch.device, n_elems: int) -> torch.Tensor:
     return buf
 
 
-def _get_dummy_sk1_bufs(device: torch.device, capturing: bool) -> tuple[torch.Tensor, torch.Tensor]:
+def _get_dummy_sk1_bufs(dev_idx: int, device: torch.device, capturing: bool) -> tuple[torch.Tensor, torch.Tensor]:
     """Return cached dummy `(ws_fp32, sem_i32)` pointers for `SPLIT_K == 1` (never read or written)."""
-    pair = _DUMMY_SK1_BUF.get(device)
+    pair = _DUMMY_SK1_BUF.get(dev_idx)
     if pair is not None:
         return pair
     ws = torch.empty((1,), device=device, dtype=torch.float32)
     sem = torch.empty((1,), device=device, dtype=torch.int32)
     if not capturing:
-        _DUMMY_SK1_BUF[device] = (ws, sem)
+        _DUMMY_SK1_BUF[dev_idx] = (ws, sem)
     return ws, sem
 
 
 def _run_tma_n1(
     a: torch.Tensor, b_raw: torch.Tensor, c: torch.Tensor, bias: torch.Tensor | None,
-    slab_tiles: int, b_transposed: bool, num_sms: int, sm_num: int,
+    slab_tiles: int, b_transposed: bool, num_sms: int, sm_num: int, dev_idx: int | None = None,
 ) -> None:
     M, K = a.shape
     N = b_raw.shape[0] if b_transposed else b_raw.shape[1]
     has_bias = bias is not None
     out_is_fp16 = (a.dtype == torch.float16)
-    key = (_m_bucket(M), N, K, 1, b_transposed, has_bias, int(out_is_fp16))
+    if dev_idx is None:
+        dev_idx = a.device.index if a.device.index is not None else torch.cuda.current_device()
+    key = (_m_bucket(M), N, K, 1, b_transposed, has_bias, int(out_is_fp16), dev_idx)
 
     def _exec(cfg: tuple[int, int, int, int, bool, bool]) -> None:
         bm, bn, nw, ns, ws_f, epi = cfg
@@ -1296,13 +1531,15 @@ def _run_tma_n1(
 
 def _run_large_narrow_tma(
     a: torch.Tensor, b_raw: torch.Tensor, c: torch.Tensor, bias: torch.Tensor | None,
-    n_slabs: int, slab_tiles: int, b_transposed: bool, num_sms: int, sm_num: int,
+    n_slabs: int, slab_tiles: int, b_transposed: bool, num_sms: int, sm_num: int, dev_idx: int | None = None,
 ) -> None:
     M, K = a.shape
     N = b_raw.shape[0] if b_transposed else b_raw.shape[1]
     has_bias = bias is not None
     out_is_fp16 = (a.dtype == torch.float16)
-    key = (_m_bucket(M), N, K, n_slabs, b_transposed, has_bias, int(out_is_fp16))
+    if dev_idx is None:
+        dev_idx = a.device.index if a.device.index is not None else torch.cuda.current_device()
+    key = (_m_bucket(M), N, K, n_slabs, b_transposed, has_bias, int(out_is_fp16), dev_idx)
 
     def _run_choice(choice: tuple[str, Any]) -> None:
         kind, cfg = choice
@@ -1432,27 +1669,91 @@ def _run_large_narrow_tma(
 
     fallback: tuple[str, Any] = ("outer", (128, 64, 4, 4, False))
     best = _autotune_cached(_LARGE_NARROW_BEST, key, pool, _run_choice, a.device, fallback)
-    if best[0] == "tma_2stg":
-        _TMA_2STG_BEST[key] = best[1]
     _run_choice(best)
 
 
-def _launch_splitk_direct(
+def _launch_splitk_cfg(
     a: torch.Tensor,
-    b_view: torch.Tensor,
+    b_ptr: torch.Tensor,
     c: torch.Tensor,
-    bias: torch.Tensor | None,
+    fused_bias: torch.Tensor | None,
     ws: torch.Tensor,
     sem: torch.Tensor,
+    M: int,
+    N: int,
+    K: int,
     n_slabs: int,
     slab_tiles: int,
-    b_transposed: bool,
+    m_b: int,
+    n_b: int,
+    k_b: int,
+    stride_am: int,
+    stride_ak: int,
+    stride_bk: int,
+    stride_bn: int,
+    stride_cm: int,
+    stride_cn: int,
+    b_k_contig: bool,
     use_ieee_fp32: bool,
-    split_k: int,
+    cfg: tuple[int, int, int, int, int, int, int, int],
+    dev_idx: int,
+    stream_id: int,
+    capturing: bool,
 ) -> None:
-    """Capture-safe direct `_splitk_serial_kernel` launch using a guaranteed zero-spill canonical tile."""
-    M, K = a.shape
-    N = c.shape[1]
+    """Launch `_splitk_serial_kernel` using a pre-extracted config tuple + direct compiled-kernel cache."""
+    bm, bn, bk, sk, gm, evict_b, nw, ns = cfg
+    g0 = ((M + bm - 1) // bm) * ((N + bn - 1) // bn)
+    has_b = fused_bias is not None
+    bias_arg = fused_bias if has_b else c
+    if sk > 1:
+        ws_s = M * N
+        ws_m = N
+        ws_n = 1
+        mn_sp = _int_spec(ws_s)
+    else:
+        ws_s = 0
+        ws_m = 0
+        ws_n = 0
+        mn_sp = 0
+
+    all_aligned = (
+        (a.data_ptr() | b_ptr.data_ptr() | c.data_ptr() | bias_arg.data_ptr() | ws.data_ptr() | sem.data_ptr()) & 15
+    ) == 0
+    ck_key = (
+        dev_idx, a.dtype, cfg, N, K, n_slabs, slab_tiles, m_b, _int_spec(M), mn_sp, b_k_contig, has_b, use_ieee_fp32
+    )
+    args_tuple = (
+        a, b_ptr, c, bias_arg, ws, sem,
+        M, N, K, n_slabs, slab_tiles,
+        m_b, n_b, k_b, n_slabs,
+        stride_am, stride_ak, stride_bk, stride_bn, stride_cm, stride_cn,
+        ws_s, ws_m, ws_n,
+        bm, bn, bk, sk, gm, evict_b, b_k_contig, has_b, use_ieee_fp32,
+    )
+    if _try_fast_launch(_SPLITK_CK_CACHE, ck_key, g0, sk, 1, stream_id, all_aligned, args_tuple):
+        return
+
+    ck = _splitk_serial_kernel[(g0, sk)](
+        a, b_ptr, c, bias_arg, ws, sem,
+        M, N, K, n_slabs, slab_tiles,
+        m_b, n_b, k_b, n_slabs,
+        stride_am, stride_ak, stride_bk, stride_bn, stride_cm, stride_cn,
+        ws_s, ws_m, ws_n,
+        BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk,
+        SPLIT_K=sk, GROUP_M=gm, EVICT_B=evict_b,
+        B_K_CONTIG=b_k_contig, HAS_BIAS=has_b, USE_IEEE_FP32=use_ieee_fp32,
+        num_warps=nw, num_stages=ns,
+    )
+    fast_l = _cache_fast_launcher(_SPLITK_CK_CACHE, ck_key, ck, capturing, aligned=all_aligned)
+    if fast_l is not None:
+        max_tiles = ((M + 15) >> 4) * ((N + 15) >> 4)
+        _GEMM_FAST_CACHE[(M, N, K, a.dtype, b_k_contig, has_b, dev_idx)] = (
+            fast_l, cfg, n_slabs, slab_tiles, m_b, n_b, k_b, g0, sk, max_tiles, ws_s, ws_m, ws_n, use_ieee_fp32,
+        )
+
+
+def _default_splitk_cfg(M: int, N: int, split_k: int, use_ieee_fp32: bool) -> tuple[int, int, int, int, int, int, int, int]:
+    """Return a guaranteed zero-spill canonical tile tuple for cold / capture-safe direct launches."""
     bm = 16 if M <= 32 else 64
     if split_k > 1 or use_ieee_fp32:
         bn = 64 if N >= 64 else 32
@@ -1465,24 +1766,40 @@ def _launch_splitk_direct(
     else:
         bn = 128
     ns = 2 if use_ieee_fp32 else 3
-    grid = (
-        ((M + bm - 1) // bm) * ((N + bn - 1) // bn),
-        split_k,
-    )
-    _splitk_serial_kernel[grid](
-        a, b_view, c, bias if bias is not None else c, ws, sem,
-        M, N, K, n_slabs, slab_tiles,
-        _m_bucket(M), (N + 63) >> 6, (K + 63) >> 6, n_slabs,
-        a.stride(0), a.stride(1), b_view.stride(0), b_view.stride(1), c.stride(0), c.stride(1),
-        ws.stride(0) if ws.ndim == 3 else 0,
-        ws.stride(1) if ws.ndim == 3 else 0,
-        ws.stride(2) if ws.ndim == 3 else 0,
-        BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=CANONICAL_BK,
-        SPLIT_K=split_k, GROUP_M=4 if split_k == 1 else 1, EVICT_B=1,
-        B_K_CONTIG=b_transposed, HAS_BIAS=(bias is not None),
-        USE_IEEE_FP32=use_ieee_fp32,
-        num_warps=4, num_stages=ns,
-    )
+    return (bm, bn, CANONICAL_BK, split_k, 4 if split_k == 1 else 1, 1, 4, ns)
+
+
+def _alloc_gemm_out(
+    a: torch.Tensor,
+    M: int,
+    N: int,
+    post_bias: torch.Tensor | None,
+    out: torch.Tensor | None,
+) -> torch.Tensor:
+    if (
+        post_bias is None
+        and out is not None
+        and out.is_contiguous()
+        and out.shape == (M, N)
+        and out.dtype == a.dtype
+        and out.device == a.device
+    ):
+        return out
+    return torch.empty((M, N), device=a.device, dtype=a.dtype)
+
+
+def _finalize_gemm_out(
+    res_c: torch.Tensor,
+    post_bias: torch.Tensor | None,
+    out: torch.Tensor | None,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    if post_bias is not None:
+        res_c = (res_c.to(torch.float32) + post_bias.to(torch.float32)).to(out_dtype)
+    if out is not None and res_c is not out:
+        out.copy_(res_c)
+        return out
+    return res_c
 
 
 def _unified_gemm_dispatch(
@@ -1492,115 +1809,192 @@ def _unified_gemm_dispatch(
     bias: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    # Zero-copy recognition of transposed 2D views (e.g., `torch.mm(x, weight.t())`, `torch.addmm(b, x, weight.t())`)
-    if not b_raw.is_contiguous() and b_raw.ndim == 2 and b_raw.t().is_contiguous():
-        b_raw = b_raw.t()
-        b_transposed = not b_transposed
-
     if not a.is_cuda or not HAS_TRITON or a.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        if not b_raw.is_contiguous() and b_raw.ndim == 2:
+            bs0, bs1 = b_raw.stride()
+            if bs0 == 1 and (bs1 == b_raw.shape[0] or b_raw.shape[1] <= 1):
+                b_raw = b_raw.t()
+                b_transposed = not b_transposed
         return _cpu_canonical_gemm(a, b_raw, b_transposed=b_transposed, bias=bias, out=out)
 
     M, K = a.shape
-    N = b_raw.shape[0] if b_transposed else b_raw.shape[1]
-    assert (b_raw.shape[1] if b_transposed else b_raw.shape[0]) == K
+    # Zero-copy stride inspection: avoid temporary `.t()` tensor views on the decode hot path.
+    # For LDG/SplitK kernels we pass `b_ptr` with explicit `(stride_bk, stride_bn)` directly.
+    b_is_contig = b_raw.is_contiguous()
+    if b_transposed:
+        N = b_raw.shape[0]
+        if b_raw.shape[1] != K:
+            raise AssertionError(f"incompatible GEMM shapes {tuple(a.shape)} and transposed {tuple(b_raw.shape)}")
+        if not b_is_contig:
+            bs0, bs1 = b_raw.stride()
+            if bs0 == 1 and (bs1 == N or K <= 1):
+                # `[N, K]` column-major == contiguous `[K, N]`
+                b_raw = b_raw.t()
+                b_transposed = False
+                b_k_contig = False
+                stride_bk, stride_bn = N, 1
+            else:
+                b_raw = b_raw.contiguous()
+                b_k_contig = True
+                stride_bk, stride_bn = 1, K
+        else:
+            b_k_contig = True
+            stride_bk, stride_bn = 1, K
+        b_needs_t_for_tma = False
+    else:
+        N = b_raw.shape[1]
+        if b_raw.shape[0] != K:
+            raise AssertionError(f"incompatible GEMM shapes {tuple(a.shape)} and {tuple(b_raw.shape)}")
+        if b_is_contig:
+            b_k_contig = False
+            stride_bk, stride_bn = N, 1
+            b_needs_t_for_tma = False
+        else:
+            bs0, bs1 = b_raw.stride()
+            if bs0 == 1 and (bs1 == K or N <= 1):
+                # Transposed 2D view (`weight.t()`, shape `[K, N]`, strides `(1, K)`):
+                # LDG/SplitK reads `b_raw` directly with `(1, K)` (0 `.t()` allocs);
+                # TMA/tcgen05 lazily calls `b_raw.t()` only when `M >= 64`.
+                b_k_contig = True
+                stride_bk, stride_bn = 1, K if N <= 1 else bs1
+                b_needs_t_for_tma = True
+            else:
+                b_raw = b_raw.contiguous()
+                b_k_contig = False
+                stride_bk, stride_bn = N, 1
+                b_needs_t_for_tma = False
 
-    # Only 1D [N] bias fuses inside the GPU GEMM epilogue; general broadcastable 2D/scalar biases add after GEMM
+    if not a.is_contiguous():
+        a = a.contiguous()
+
+    # Only same-dtype 1D [N] bias fuses inside the GPU GEMM epilogue; mixed-dtype or 2D/scalar biases add after GEMM
     fused_bias: torch.Tensor | None = None
     post_bias: torch.Tensor | None = None
     if bias is not None:
-        if bias.ndim == 1 and bias.shape[0] == N:
+        if bias.ndim == 1 and bias.numel() == N and bias.dtype == a.dtype:
             fused_bias = bias if bias.is_contiguous() else bias.contiguous()
         else:
             post_bias = bias
 
-    if not a.is_contiguous():
-        a = a.contiguous()
-    if not b_raw.is_contiguous():
-        b_raw = b_raw.contiguous()
+    capturing = bool(_IS_CAPTURING_FN()) if _IS_CAPTURING_FN is not None else False
+    dev_idx = a.device.index
+    if dev_idx is None:
+        dev_idx = torch.cuda.current_device()
 
-    capturing = _is_stream_capturing()
+    # Single-dict zero-overhead fast path for warmed LDG/SplitK shapes (also CUDAGraph-safe!)
+    has_b = fused_bias is not None
+    fast_entry = _GEMM_FAST_CACHE.get((M, N, K, a.dtype, b_k_contig, has_b, dev_idx))
+    if fast_entry is not None and M > 0 and N > 0 and K > 0 and _can_use_fast_launch():
+        c = _alloc_gemm_out(a, M, N, post_bias, out)
+        bias_arg = fused_bias if has_b else c
+        fast_l, cfg, n_slabs, slab_tiles, m_b, n_b, k_b, g0, sk, max_tiles, ws_s, ws_m, ws_n, use_ieee_fp32 = fast_entry
+        stream_id = _get_raw_stream(dev_idx)
+        if sk > 1:
+            ws = _get_splitk_ws_flat(dev_idx, a.device, stream_id, n_slabs * M * N, capturing)
+            sem = _get_stream_sem_fast(dev_idx, a.device, stream_id, max_tiles, capturing)
+        else:
+            ws, sem = _get_dummy_sk1_bufs(dev_idx, a.device, capturing)
+        if ((a.data_ptr() | b_raw.data_ptr() | c.data_ptr() | bias_arg.data_ptr() | ws.data_ptr() | sem.data_ptr()) & 15) == 0:
+            bm, bn, bk, _, gm, evict_b, _, _ = cfg
+            _launch_fast_entry(
+                fast_l, g0, sk, 1, stream_id,
+                (
+                    a, b_raw, c, bias_arg, ws, sem,
+                    M, N, K, n_slabs, slab_tiles,
+                    m_b, n_b, k_b, n_slabs,
+                    K, 1, stride_bk, stride_bn, N, 1,
+                    ws_s, ws_m, ws_n,
+                    bm, bn, bk, sk, gm, evict_b, b_k_contig, has_b, use_ieee_fp32,
+                ),
+            )
+            return _finalize_gemm_out(c, post_bias, out, a.dtype)
+
     if _TUNED_LDG_SK1 is None and not capturing:
         init_fleet_invariant_ops(a.device)
 
-    use_caller_out = (
-        post_bias is None
-        and out is not None
-        and out.is_contiguous()
-        and out.shape == (M, N)
-        and out.dtype == a.dtype
-        and out.device == a.device
-    )
-    c = out if use_caller_out else torch.empty((M, N), device=a.device, dtype=a.dtype)
-    assert c is not None
+    c = _alloc_gemm_out(a, M, N, post_bias, out)
     if M == 0 or N == 0:
-        if out is not None and c is not out:
-            out.copy_(c)
-            return out
-        return c
+        return _finalize_gemm_out(c, post_bias, out, a.dtype)
+    if K == 0:
+        c.zero_()
+        eff_bias = post_bias if post_bias is not None else fused_bias
+        return _finalize_gemm_out(c, eff_bias, out, a.dtype)
 
-    n_slabs, slab_tiles = canonical_slab_plan(K, N, CANONICAL_BK)
-    sm_num, num_sms = _get_dev_meta(a.device)
-    use_ieee_fp32 = (a.dtype == torch.float32)
+    n_slabs, slab_tiles = _get_slab_plan(K, N)
+    sm_num, num_sms, _ = _get_dev_info_by_idx(dev_idx)
+    use_ieee_fp32 = a.dtype is torch.float32
+    # Skip multi-candidate autotuning when weight footprint < 2M elements (< 4 MiB in BF16/FP16;
+    # already launch-floor bound in L2, saving minutes of cold compilation while preserving 0-bit coset parity).
+    small_matrix = (N * K) < 2_097_152
 
     tma_aligned = (
-        (not use_ieee_fp32)
-        and (sm_num >= 90) and HAS_HOST_TMA
-        and a.is_contiguous() and b_raw.is_contiguous() and c.is_contiguous()
-        and (c.data_ptr() % 16 == 0)
-        and (K % 8 == 0) and (N % 8 == 0) and (M >= 64) and (N >= 64)
+        (not small_matrix)
+        and (M >= 64)
+        and (N >= 64)
+        and (not use_ieee_fp32)
+        and (sm_num >= 90)
+        and HAS_HOST_TMA
+        and ((K & 7) == 0)
+        and ((N & 7) == 0)
+        and (((a.data_ptr() | b_raw.data_ptr() | c.data_ptr()) & 15) == 0)
     )
-
-    def _finish(res_c: torch.Tensor) -> torch.Tensor:
-        if post_bias is not None:
-            res_c = (res_c.to(torch.float32) + post_bias.to(torch.float32)).to(a.dtype)
-        if out is not None and res_c is not out:
-            out.copy_(res_c)
-            return out
-        return res_c
 
     if n_slabs == 1:
         if tma_aligned:
-            _run_tma_n1(a, b_raw, c, fused_bias, slab_tiles, b_transposed, num_sms, sm_num)
-            return _finish(c)
+            b_tma = b_raw.t() if b_needs_t_for_tma else b_raw
+            _run_tma_n1(a, b_tma, c, fused_bias, slab_tiles, b_k_contig, num_sms, sm_num, dev_idx)
+            return _finalize_gemm_out(c, post_bias, out, a.dtype)
     else:
         if tma_aligned and M >= 256:
-            _run_large_narrow_tma(a, b_raw, c, fused_bias, n_slabs, slab_tiles, b_transposed, num_sms, sm_num)
-            return _finish(c)
+            b_tma = b_raw.t() if b_needs_t_for_tma else b_raw
+            _run_large_narrow_tma(a, b_tma, c, fused_bias, n_slabs, slab_tiles, b_k_contig, num_sms, sm_num, dev_idx)
+            return _finalize_gemm_out(c, post_bias, out, a.dtype)
 
-        est_tiles_128 = ((M + 127) // 128) * ((N + 127) // 128)
+        est_tiles_128 = ((M + 127) >> 7) * ((N + 127) >> 7)
         ws_bytes = n_slabs * M * N * 4
         if est_tiles_128 < 2 * num_sms and ws_bytes <= 24 * 1024 * 1024:
             cap = 2 if n_slabs <= 2 else (4 if n_slabs <= 4 else (8 if n_slabs <= 8 else 16))
-            b_view = b_raw.t() if b_transposed else b_raw
-            max_tiles = ((M + 15) // 16) * ((N + 15) // 16)
-            ws = _get_splitk_ws(a.device, n_slabs, M, N, capturing)
-            sem = _get_stream_sem(a.device, max_tiles, capturing)
-            tuner = _TUNED_SPLITK_FP32.get(cap) if use_ieee_fp32 else _TUNED_SPLITK.get(cap)
-            if capturing or tuner is None:
-                _launch_splitk_direct(
-                    a, b_view, c, fused_bias, ws, sem, n_slabs, slab_tiles, b_transposed, use_ieee_fp32,
-                    split_k=min(4, n_slabs),
-                )
-                return _finish(c)
-
-            m_b, n_b, k_b = _m_bucket(M), (N + 63) >> 6, (K + 63) >> 6
+            m_b = _m_bucket(M)
+            n_b = (N + 63) >> 6
+            k_b = (K + 63) >> 6
             has_b = fused_bias is not None
-            fast_k = ("sk", cap, m_b, n_b, k_b, n_slabs, b_transposed, has_b, use_ieee_fp32, a.dtype, a.device.index)
+            fast_k = ("sk", cap, m_b, n_b, k_b, n_slabs, b_k_contig, has_b, use_ieee_fp32, a.dtype, dev_idx)
+            stream_id = _get_raw_stream(dev_idx)
+
+            # Check already-autotuned config BEFORE falling back to `_default_splitk_cfg` during CUDAGraph capture!
             best_cfg = _FAST_TUNER_BEST.get(fast_k)
             if best_cfg is not None:
-                bm_c = best_cfg.kwargs["BLOCK_M"]
-                bn_c = best_cfg.kwargs["BLOCK_N"]
-                sk_c = best_cfg.kwargs["SPLIT_K"]
-                _splitk_serial_kernel[(((M + bm_c - 1) // bm_c) * ((N + bn_c - 1) // bn_c), sk_c)](
-                    a, b_view, c, fused_bias if has_b else c, ws, sem,
+                if best_cfg[3] > 1:
+                    max_tiles = ((M + 15) >> 4) * ((N + 15) >> 4)
+                    ws = _get_splitk_ws_flat(dev_idx, a.device, stream_id, n_slabs * M * N, capturing)
+                    sem = _get_stream_sem_fast(dev_idx, a.device, stream_id, max_tiles, capturing)
+                else:
+                    ws, sem = _get_dummy_sk1_bufs(dev_idx, a.device, capturing)
+                _launch_splitk_cfg(
+                    a, b_raw, c, fused_bias, ws, sem,
                     M, N, K, n_slabs, slab_tiles,
-                    m_b, n_b, k_b, n_slabs,
-                    a.stride(0), a.stride(1), b_view.stride(0), b_view.stride(1), c.stride(0), c.stride(1),
-                    ws.stride(0), ws.stride(1), ws.stride(2),
-                    B_K_CONTIG=b_transposed, HAS_BIAS=has_b, USE_IEEE_FP32=use_ieee_fp32,
-                    **best_cfg.all_kwargs(),
+                    m_b, n_b, k_b,
+                    K, 1, stride_bk, stride_bn, N, 1,
+                    b_k_contig, use_ieee_fp32, best_cfg, dev_idx, stream_id, capturing,
                 )
-                return _finish(c)
+                return _finalize_gemm_out(c, post_bias, out, a.dtype)
+
+            tuner = _TUNED_SPLITK_FP32.get(cap) if use_ieee_fp32 else _TUNED_SPLITK.get(cap)
+            max_tiles = ((M + 15) >> 4) * ((N + 15) >> 4)
+            ws = _get_splitk_ws_flat(dev_idx, a.device, stream_id, n_slabs * M * N, capturing)
+            sem = _get_stream_sem_fast(dev_idx, a.device, stream_id, max_tiles, capturing)
+            if capturing or tuner is None or small_matrix:
+                direct_cfg = _default_splitk_cfg(M, N, min(4, n_slabs), use_ieee_fp32)
+                if not capturing:
+                    _FAST_TUNER_BEST[fast_k] = direct_cfg
+                _launch_splitk_cfg(
+                    a, b_raw, c, fused_bias, ws, sem,
+                    M, N, K, n_slabs, slab_tiles,
+                    m_b, n_b, k_b,
+                    K, 1, stride_bk, stride_bn, N, 1,
+                    b_k_contig, use_ieee_fp32, direct_cfg, dev_idx, stream_id, capturing,
+                )
+                return _finalize_gemm_out(c, post_bias, out, a.dtype)
 
             def _grid_sk(meta: dict[str, Any]) -> tuple[int, int]:
                 return (
@@ -1609,45 +2003,51 @@ def _unified_gemm_dispatch(
                 )
 
             tuner[_grid_sk](
-                a, b_view, c, fused_bias if has_b else c, ws, sem,
+                a, b_raw, c, fused_bias if has_b else c, ws, sem,
                 M, N, K, n_slabs, slab_tiles,
                 m_b, n_b, k_b, n_slabs,
-                a.stride(0), a.stride(1), b_view.stride(0), b_view.stride(1), c.stride(0), c.stride(1),
-                ws.stride(0), ws.stride(1), ws.stride(2),
-                B_K_CONTIG=b_transposed, HAS_BIAS=has_b, USE_IEEE_FP32=use_ieee_fp32,
+                K, 1, stride_bk, stride_bn, N, 1,
+                M * N, N, 1,
+                B_K_CONTIG=b_k_contig, HAS_BIAS=has_b, USE_IEEE_FP32=use_ieee_fp32,
             )
             if getattr(tuner, "best_config", None) is not None:
-                _FAST_TUNER_BEST[fast_k] = tuner.best_config
-            return _finish(c)
+                _FAST_TUNER_BEST[fast_k] = _extract_cfg_tuple(tuner.best_config)
+            return _finalize_gemm_out(c, post_bias, out, a.dtype)
 
     # Universal LDG SlabFold-SK1 fallback (sm < 90, FP32, or small-M N_SLABS=1)
-    b_view = b_raw.t() if b_transposed else b_raw
-    dummy_ws, dummy_sem = _get_dummy_sk1_bufs(a.device, capturing)
-    tuner = _TUNED_LDG_SK1_FP32 if use_ieee_fp32 else _TUNED_LDG_SK1
-    if capturing or tuner is None:
-        _launch_splitk_direct(
-            a, b_view, c, fused_bias, dummy_ws, dummy_sem, n_slabs, slab_tiles, b_transposed, use_ieee_fp32,
-            split_k=1,
-        )
-        return _finish(c)
-
-    m_b, n_b, k_b = _m_bucket(M), (N + 63) >> 6, (K + 63) >> 6
+    dummy_ws, dummy_sem = _get_dummy_sk1_bufs(dev_idx, a.device, capturing)
+    m_b = _m_bucket(M)
+    n_b = (N + 63) >> 6
+    k_b = (K + 63) >> 6
     has_b = fused_bias is not None
-    fast_k = ("ldg", m_b, n_b, k_b, n_slabs, b_transposed, has_b, use_ieee_fp32, a.dtype, a.device.index)
+    fast_k = ("ldg", m_b, n_b, k_b, n_slabs, b_k_contig, has_b, use_ieee_fp32, a.dtype, dev_idx)
+    stream_id = _get_raw_stream(dev_idx)
+
+    # Check already-autotuned config BEFORE falling back to `_default_splitk_cfg` during CUDAGraph capture!
     best_cfg = _FAST_TUNER_BEST.get(fast_k)
     if best_cfg is not None:
-        bm_c = best_cfg.kwargs["BLOCK_M"]
-        bn_c = best_cfg.kwargs["BLOCK_N"]
-        _splitk_serial_kernel[(((M + bm_c - 1) // bm_c) * ((N + bn_c - 1) // bn_c), 1)](
-            a, b_view, c, fused_bias if has_b else c, dummy_ws, dummy_sem,
+        _launch_splitk_cfg(
+            a, b_raw, c, fused_bias, dummy_ws, dummy_sem,
             M, N, K, n_slabs, slab_tiles,
-            m_b, n_b, k_b, n_slabs,
-            a.stride(0), a.stride(1), b_view.stride(0), b_view.stride(1), c.stride(0), c.stride(1),
-            0, 0, 0,
-            B_K_CONTIG=b_transposed, HAS_BIAS=has_b, USE_IEEE_FP32=use_ieee_fp32,
-            **best_cfg.all_kwargs(),
+            m_b, n_b, k_b,
+            K, 1, stride_bk, stride_bn, N, 1,
+            b_k_contig, use_ieee_fp32, best_cfg, dev_idx, stream_id, capturing,
         )
-        return _finish(c)
+        return _finalize_gemm_out(c, post_bias, out, a.dtype)
+
+    tuner = _TUNED_LDG_SK1_FP32 if use_ieee_fp32 else _TUNED_LDG_SK1
+    if capturing or tuner is None or small_matrix:
+        direct_cfg = _default_splitk_cfg(M, N, 1, use_ieee_fp32)
+        if not capturing:
+            _FAST_TUNER_BEST[fast_k] = direct_cfg
+        _launch_splitk_cfg(
+            a, b_raw, c, fused_bias, dummy_ws, dummy_sem,
+            M, N, K, n_slabs, slab_tiles,
+            m_b, n_b, k_b,
+            K, 1, stride_bk, stride_bn, N, 1,
+            b_k_contig, use_ieee_fp32, direct_cfg, dev_idx, stream_id, capturing,
+        )
+        return _finalize_gemm_out(c, post_bias, out, a.dtype)
 
     def _grid_ldg(meta: dict[str, Any]) -> tuple[int, int]:
         return (
@@ -1656,16 +2056,16 @@ def _unified_gemm_dispatch(
         )
 
     tuner[_grid_ldg](
-        a, b_view, c, fused_bias if has_b else c, dummy_ws, dummy_sem,
+        a, b_raw, c, fused_bias if has_b else c, dummy_ws, dummy_sem,
         M, N, K, n_slabs, slab_tiles,
         m_b, n_b, k_b, n_slabs,
-        a.stride(0), a.stride(1), b_view.stride(0), b_view.stride(1), c.stride(0), c.stride(1),
+        K, 1, stride_bk, stride_bn, N, 1,
         0, 0, 0,
-        B_K_CONTIG=b_transposed, HAS_BIAS=has_b, USE_IEEE_FP32=use_ieee_fp32,
+        B_K_CONTIG=b_k_contig, HAS_BIAS=has_b, USE_IEEE_FP32=use_ieee_fp32,
     )
     if getattr(tuner, "best_config", None) is not None:
-        _FAST_TUNER_BEST[fast_k] = tuner.best_config
-    return _finish(c)
+        _FAST_TUNER_BEST[fast_k] = _extract_cfg_tuple(tuner.best_config)
+    return _finalize_gemm_out(c, post_bias, out, a.dtype)
 
 
 __all__ = [
@@ -1673,8 +2073,12 @@ __all__ = [
     "HAS_TRITON",
     "_ATOM_CACHE",
     "_autotune_cached",
+    "_cache_fast_launcher",
     "_cpu_canonical_gemm",
     "_get_dev_meta",
+    "_get_slab_plan",
+    "_int_spec",
+    "_try_fast_launch",
     "_unified_gemm_dispatch",
     "discover_silicon_atom_cosets",
     "init_fleet_invariant_ops",

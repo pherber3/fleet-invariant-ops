@@ -25,14 +25,16 @@ across all five LLM parallelism axes:
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from typing import Literal
 
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
-from ..gemm import HAS_TRITON
+from .._prim_rn import HAS_TRITON, _next_pow2
 from ..ops import batch_invariant_linear
+from ..reductions import batch_invariant_swiglu
 from ..verify.f2_flag_algebra import (
     LinearLayout,
     ReductionStage,
@@ -44,85 +46,81 @@ from .canonical_allreduce import (
 )
 from .nvlink_oneshot_ipc import MAX_ONESHOT_BYTES, NVLinkOneShotButterfly
 
+
+def _resolve_group_ranks(group: dist.ProcessGroup | None, expected_world: int) -> list[int]:
+    """Translate subgroup-local indices `0 .. expected_world - 1` to global `WORLD` ranks."""
+    if dist.is_initialized() and group is not None and group != dist.GroupMember.NON_GROUP_MEMBER:
+        return list(dist.get_process_group_ranks(group))
+    return list(range(expected_world))
+
+
 if HAS_TRITON:
     import triton
     import triton.language as tl
-    from triton.language.extra import libdevice
 
-    @triton.jit
-    def _fadd_rn(a, b):
-        return tl.inline_asm_elementwise(
-            "add.rn.f32 $0, $1, $2;", "=f,f,f", [a, b], dtype=tl.float32, is_pure=True, pack=1
-        )
-
-    @triton.jit
-    def _fsub_rn(a, b):
-        return tl.inline_asm_elementwise(
-            "sub.rn.f32 $0, $1, $2;", "=f,f,f", [a, b], dtype=tl.float32, is_pure=True, pack=1
-        )
-
-    @triton.jit
-    def _fmul_rn(a, b):
-        return tl.inline_asm_elementwise(
-            "mul.rn.f32 $0, $1, $2;", "=f,f,f", [a, b], dtype=tl.float32, is_pure=True, pack=1
-        )
-
-    @triton.jit
-    def _fdiv_rn(a, b):
-        return tl.inline_asm_elementwise(
-            "div.rn.f32 $0, $1, $2;", "=f,f,f", [a, b], dtype=tl.float32, is_pure=True, pack=1
-        )
+    from .._prim_rn import _exp_f32, _fadd_rn, _fdiv_rn, _fmul_rn, _fsub_rn
 
     @triton.jit
     def _cp_page_stats_rn_kernel(
         q_ptr, k_ptr, v_ptr, m_out_ptr, l_out_ptr, acc_out_ptr,
-        page_ids_ptr, seq_len, sm_scale,
+        page_valid_lens_ptr, sm_scale,
         stride_qb, stride_qh,
         stride_kb, stride_kt, stride_kh,
         stride_vb, stride_vt, stride_vh,
         stride_mb, stride_mh, stride_mp,
         stride_ab, stride_ah, stride_ap,
-        GQA_RATIO: tl.constexpr, HEAD_DIM: tl.constexpr, PAGE_KV: tl.constexpr, BLOCK_KV: tl.constexpr,
+        GQA_RATIO: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        PAGE_KV: tl.constexpr,
+        BLOCK_KV: tl.constexpr,
     ):
-        b_idx = tl.program_id(0)
-        h_q = tl.program_id(1)
-        p_loc = tl.program_id(2)
-        p_glob = tl.load(page_ids_ptr + p_loc)
+        b_idx = tl.program_id(0).to(tl.int64)
+        h_q = tl.program_id(1).to(tl.int64)
+        p_loc = tl.program_id(2).to(tl.int64)
+        valid_len = tl.load(page_valid_lens_ptr + p_loc)
         h_kv = h_q // GQA_RATIO
 
-        offs_d = tl.arange(0, HEAD_DIM)
+        offs_d = tl.arange(0, BLOCK_D)
+        mask_d = offs_d < HEAD_DIM
         offs_kv = tl.arange(0, BLOCK_KV)
-        q_vec = tl.load(q_ptr + b_idx * stride_qb + h_q * stride_qh + offs_d).to(tl.float32)
+        q_vec = tl.load(q_ptr + b_idx * stride_qb + h_q * stride_qh + offs_d, mask=mask_d, other=0.0).to(tl.float32)
 
-        page_start = p_glob * PAGE_KV
-        page_end = tl.minimum(page_start + PAGE_KV, seq_len)
+        page_start = p_loc * PAGE_KV
 
         m_i = tl.full((), -float("inf"), dtype=tl.float32)
         l_i = tl.full((), 0.0, dtype=tl.float32)
-        acc = tl.full((HEAD_DIM,), -0.0, dtype=tl.float32)
+        acc = tl.full((BLOCK_D,), -0.0, dtype=tl.float32)
 
         n_sub = PAGE_KV // BLOCK_KV
         k_base = k_ptr + b_idx * stride_kb + h_kv * stride_kh
         v_base = v_ptr + b_idx * stride_vb + h_kv * stride_vh
 
         for si in range(n_sub):
-            t_idx = page_start + si * BLOCK_KV + offs_kv
-            mask_t = t_idx < page_end
-            kt = tl.load(k_base + t_idx[:, None] * stride_kt + offs_d[None, :], mask=mask_t[:, None], other=0.0).to(tl.float32)
-            vt = tl.load(v_base + t_idx[:, None] * stride_vt + offs_d[None, :], mask=mask_t[:, None], other=0.0).to(tl.float32)
-            scores = tl.where(mask_t, _fmul_rn(tl.sum(_fmul_rn(kt, q_vec[None, :]), axis=1), sm_scale), -float("inf"))
+            rel_kv = si * BLOCK_KV + offs_kv
+            mask_t = rel_kv < valid_len
+            mask_td = mask_t[:, None] & mask_d[None, :]
+            t_idx = (page_start + rel_kv).to(tl.int64)
+            kt = tl.load(k_base + t_idx[:, None] * stride_kt + offs_d[None, :], mask=mask_td, other=0.0).to(tl.float32)
+            vt = tl.load(v_base + t_idx[:, None] * stride_vt + offs_d[None, :], mask=mask_td, other=0.0).to(tl.float32)
+            kq_prod = tl.where(mask_td, _fmul_rn(kt, q_vec[None, :]), -0.0)
+            kq_dot = tl.reduce(kq_prod, axis=1, combine_fn=_fadd_rn)
+            scores = tl.where(mask_t, _fmul_rn(kq_dot, sm_scale), -float("inf"))
             m_blk = tl.max(scores, axis=0)
             has_valid = m_blk > -float("inf")
             m_new = tl.where(has_valid, tl.maximum(m_i, m_blk), m_i)
-            alpha = tl.where(has_valid, tl.where(m_i == -float("inf"), 0.0, libdevice.exp(_fsub_rn(m_i, m_new))), 1.0)
-            p = tl.where(mask_t, libdevice.exp(_fsub_rn(scores, m_new)), 0.0)
-            l_i = _fadd_rn(_fmul_rn(l_i, alpha), tl.sum(p, axis=0))
-            acc = _fadd_rn(_fmul_rn(acc, alpha), tl.sum(_fmul_rn(p[:, None], vt), axis=0))
+            alpha = tl.where(has_valid, tl.where(m_i == -float("inf"), 0.0, _exp_f32(_fsub_rn(m_i, m_new))), 1.0)
+            p = tl.where(mask_t, _exp_f32(_fsub_rn(scores, m_new)), 0.0)
+            p_sum = tl.reduce(tl.where(mask_t, p, -0.0), axis=0, combine_fn=_fadd_rn)
+            l_i = _fadd_rn(_fmul_rn(l_i, alpha), p_sum)
+            pv_prod = tl.where(mask_td, _fmul_rn(p[:, None], vt), -0.0)
+            pv_sum = tl.reduce(pv_prod, axis=0, combine_fn=_fadd_rn)
+            acc = _fadd_rn(_fmul_rn(acc, alpha), pv_sum)
             m_i = m_new
 
         tl.store(m_out_ptr + b_idx * stride_mb + h_q * stride_mh + p_loc * stride_mp, m_i)
         tl.store(l_out_ptr + b_idx * stride_mb + h_q * stride_mh + p_loc * stride_mp, l_i)
-        tl.store(acc_out_ptr + b_idx * stride_ab + h_q * stride_ah + p_loc * stride_ap + offs_d, acc)
+        tl.store(acc_out_ptr + b_idx * stride_ab + h_q * stride_ah + p_loc * stride_ap + offs_d, acc, mask=mask_d)
 
     @triton.jit
     def _cp_page_merge_rn_kernel(
@@ -132,68 +130,100 @@ if HAS_TRITON:
         stride_ab, stride_ah, stride_ap,
         stride_ob, stride_oh,
         HEAD_DIM: tl.constexpr,
+        BLOCK_D: tl.constexpr,
     ):
-        b_idx = tl.program_id(0)
-        h_q = tl.program_id(1)
-        offs_d = tl.arange(0, HEAD_DIM)
+        b_idx = tl.program_id(0).to(tl.int64)
+        h_q = tl.program_id(1).to(tl.int64)
+        offs_d = tl.arange(0, BLOCK_D)
+        mask_d = offs_d < HEAD_DIM
 
         m_run = tl.full((), -float("inf"), dtype=tl.float32)
         l_run = tl.full((), 0.0, dtype=tl.float32)
-        acc_run = tl.full((HEAD_DIM,), -0.0, dtype=tl.float32)
+        acc_run = tl.full((BLOCK_D,), -0.0, dtype=tl.float32)
 
         for p in range(n_pages):
             mp = tl.load(m_ptr + b_idx * stride_mb + h_q * stride_mh + p * stride_mp)
             lp = tl.load(l_ptr + b_idx * stride_mb + h_q * stride_mh + p * stride_mp)
-            ap = tl.load(acc_ptr + b_idx * stride_ab + h_q * stride_ah + p * stride_ap + offs_d)
+            ap = tl.load(acc_ptr + b_idx * stride_ab + h_q * stride_ah + p * stride_ap + offs_d, mask=mask_d, other=0.0)
             valid = lp > 0.0
             m_new = tl.where(valid, tl.maximum(m_run, mp), m_run)
-            a_old = tl.where(valid, tl.where(m_run == -float("inf"), 0.0, libdevice.exp(_fsub_rn(m_run, m_new))), 1.0)
-            a_new = tl.where(valid, libdevice.exp(_fsub_rn(mp, m_new)), 0.0)
+            a_old = tl.where(valid, tl.where(m_run == -float("inf"), 0.0, _exp_f32(_fsub_rn(m_run, m_new))), 1.0)
+            a_new = tl.where(valid, _exp_f32(_fsub_rn(mp, m_new)), 0.0)
             l_run = _fadd_rn(_fmul_rn(l_run, a_old), _fmul_rn(lp, a_new))
             acc_run = _fadd_rn(_fmul_rn(acc_run, a_old), _fmul_rn(ap, a_new))
             m_run = m_new
 
-        out_v = _fdiv_rn(acc_run, l_run).to(out_ptr.dtype.element_ty)
-        tl.store(out_ptr + b_idx * stride_ob + h_q * stride_oh + offs_d, out_v)
+        out_v = _fdiv_rn(acc_run, tl.maximum(l_run, 1.0e-38)).to(out_ptr.dtype.element_ty)
+        tl.store(out_ptr + b_idx * stride_ob + h_q * stride_oh + offs_d, out_v, mask=mask_d)
+
+    @triton.jit
+    def _load_slot_or_neg0(
+        base,
+        stride_sk,
+        slot_idx: tl.constexpr,
+        TOP_K: tl.constexpr,
+        mask_d,
+        BLOCK_D: tl.constexpr,
+    ):
+        if slot_idx < TOP_K:
+            return tl.load(base + slot_idx * stride_sk, mask=mask_d, other=-0.0).to(tl.float32)
+        return tl.full((BLOCK_D,), -0.0, dtype=tl.float32)
+
+    @triton.jit
+    def _slot_pair_rn(
+        base, stride_sk, base_slot: tl.constexpr, TOP_K: tl.constexpr, mask_d, BLOCK_D: tl.constexpr
+    ):
+        v0 = _load_slot_or_neg0(base, stride_sk, base_slot + 0, TOP_K, mask_d, BLOCK_D)
+        v1 = _load_slot_or_neg0(base, stride_sk, base_slot + 1, TOP_K, mask_d, BLOCK_D)
+        return _fadd_rn(v0, v1)
+
+    @triton.jit
+    def _slot_quad_rn(
+        base, stride_sk, base_slot: tl.constexpr, TOP_K: tl.constexpr, mask_d, BLOCK_D: tl.constexpr
+    ):
+        p0 = _slot_pair_rn(base, stride_sk, base_slot + 0, TOP_K, mask_d, BLOCK_D)
+        p1 = _slot_pair_rn(base, stride_sk, base_slot + 2, TOP_K, mask_d, BLOCK_D)
+        return _fadd_rn(p0, p1)
+
+    @triton.jit
+    def _slot_oct_rn(
+        base, stride_sk, base_slot: tl.constexpr, TOP_K: tl.constexpr, mask_d, BLOCK_D: tl.constexpr
+    ):
+        q0 = _slot_quad_rn(base, stride_sk, base_slot + 0, TOP_K, mask_d, BLOCK_D)
+        q1 = _slot_quad_rn(base, stride_sk, base_slot + 4, TOP_K, mask_d, BLOCK_D)
+        return _fadd_rn(q0, q1)
 
     @triton.jit
     def _moe_slot_tree_combine_rn_kernel(
         slot_buf_ptr, out_ptr, M, D,
         stride_sm, stride_sk, stride_om,
-        TOP_K: tl.constexpr, BLOCK_D: tl.constexpr,
+        TOP_K: tl.constexpr, K_PAD: tl.constexpr, BLOCK_D: tl.constexpr,
     ):
-        m_idx = tl.program_id(0)
-        d_blk = tl.program_id(1)
-        offs_d = d_blk * BLOCK_D + tl.arange(0, BLOCK_D)
+        m_idx = tl.program_id(0).to(tl.int64)
+        d_blk = tl.program_id(1).to(tl.int64)
+        offs_d = d_blk * BLOCK_D + tl.arange(0, BLOCK_D).to(tl.int64)
         mask_d = offs_d < D
         base = slot_buf_ptr + m_idx * stride_sm + offs_d
 
-        if TOP_K == 8:
-            v0 = tl.load(base + 0 * stride_sk, mask=mask_d, other=0.0).to(tl.float32)
-            v1 = tl.load(base + 1 * stride_sk, mask=mask_d, other=0.0).to(tl.float32)
-            v2 = tl.load(base + 2 * stride_sk, mask=mask_d, other=0.0).to(tl.float32)
-            v3 = tl.load(base + 3 * stride_sk, mask=mask_d, other=0.0).to(tl.float32)
-            v4 = tl.load(base + 4 * stride_sk, mask=mask_d, other=0.0).to(tl.float32)
-            v5 = tl.load(base + 5 * stride_sk, mask=mask_d, other=0.0).to(tl.float32)
-            v6 = tl.load(base + 6 * stride_sk, mask=mask_d, other=0.0).to(tl.float32)
-            v7 = tl.load(base + 7 * stride_sk, mask=mask_d, other=0.0).to(tl.float32)
-            res = _fadd_rn(
-                _fadd_rn(_fadd_rn(v0, v1), _fadd_rn(v2, v3)),
-                _fadd_rn(_fadd_rn(v4, v5), _fadd_rn(v6, v7)),
-            )
-        elif TOP_K == 4:
-            v0 = tl.load(base + 0 * stride_sk, mask=mask_d, other=0.0).to(tl.float32)
-            v1 = tl.load(base + 1 * stride_sk, mask=mask_d, other=0.0).to(tl.float32)
-            v2 = tl.load(base + 2 * stride_sk, mask=mask_d, other=0.0).to(tl.float32)
-            v3 = tl.load(base + 3 * stride_sk, mask=mask_d, other=0.0).to(tl.float32)
-            res = _fadd_rn(_fadd_rn(v0, v1), _fadd_rn(v2, v3))
+        if K_PAD == 1:
+            res = _load_slot_or_neg0(base, stride_sk, 0, TOP_K, mask_d, BLOCK_D)
+        elif K_PAD == 2:
+            res = _slot_pair_rn(base, stride_sk, 0, TOP_K, mask_d, BLOCK_D)
+        elif K_PAD == 4:
+            res = _slot_quad_rn(base, stride_sk, 0, TOP_K, mask_d, BLOCK_D)
+        elif K_PAD == 8:
+            res = _slot_oct_rn(base, stride_sk, 0, TOP_K, mask_d, BLOCK_D)
         else:
-            res = tl.full((BLOCK_D,), -0.0, dtype=tl.float32)
-            for k_i in range(TOP_K):
-                vk = tl.load(base + k_i * stride_sk, mask=mask_d, other=0.0).to(tl.float32)
-                res = _fadd_rn(res, vk)
+            oct0 = _slot_oct_rn(base, stride_sk, 0, TOP_K, mask_d, BLOCK_D)
+            oct1 = _slot_oct_rn(base, stride_sk, 8, TOP_K, mask_d, BLOCK_D)
+            res = _fadd_rn(oct0, oct1)
 
         tl.store(out_ptr + m_idx * stride_om + offs_d, res.to(out_ptr.dtype.element_ty), mask=mask_d)
+
+
+def _exact_swiglu_rn(gu: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
+    """Layer-2 `.rn` sealed SwiGLU (`(g * (1 / (1 + exp(-g)))) * u`) across GPU and CPU."""
+    return batch_invariant_swiglu(gu, out_dtype=out_dtype)
 
 
 # ==============================================================================
@@ -299,6 +329,7 @@ class HierarchicalNodeRDMAButterfly:
         self.node_id = rank // gpus_per_node
         self.local_rank = rank % gpus_per_node
         self.world_group = world_group if world_group is not None else dist.group.WORLD
+        self._group_ranks = _resolve_group_ranks(self.world_group, world_size)
 
         # Build intra-node subgroups (when n_nodes == 1, world_group is already the intra-node group!)
         self.intra_node_group: dist.ProcessGroup | None = None
@@ -307,7 +338,9 @@ class HierarchicalNodeRDMAButterfly:
                 self.intra_node_group = self.world_group
             else:
                 for nid in range(n_nodes):
-                    ranks_n = list(range(nid * gpus_per_node, (nid + 1) * gpus_per_node))
+                    ranks_n = [
+                        self._group_ranks[r] for r in range(nid * gpus_per_node, (nid + 1) * gpus_per_node)
+                    ]
                     grp = dist.new_group(ranks=ranks_n)
                     if nid == self.node_id:
                         self.intra_node_group = grp
@@ -366,7 +399,8 @@ class HierarchicalNodeRDMAButterfly:
             # Exact ascending-bit intra-node butterfly fallback when CUDA-IPC is disabled (e.g. CPU tests)
             cur = work.clone()
             for d in range(self.gpus_per_node.bit_length() - 1):
-                peer_global = self.node_id * self.gpus_per_node + (self.local_rank ^ (1 << d))
+                peer_sub = self.node_id * self.gpus_per_node + (self.local_rank ^ (1 << d))
+                peer_global = self._group_ranks[peer_sub]
                 recv_b = torch.empty_like(cur)
                 ops = [
                     dist.P2POp(dist.isend, cur.contiguous(), peer_global, group=self.world_group),
@@ -384,7 +418,8 @@ class HierarchicalNodeRDMAButterfly:
         d_nodes = self.n_nodes.bit_length() - 1
         for d in range(d_nodes):
             peer_node = self.node_id ^ (1 << d)
-            peer_global = peer_node * self.gpus_per_node + self.local_rank
+            peer_sub = peer_node * self.gpus_per_node + self.local_rank
+            peer_global = self._group_ranks[peer_sub]
             recv_slice = torch.empty_like(rail_slice)
             ops = [
                 dist.P2POp(dist.isend, rail_slice.contiguous(), peer_global, group=self.world_group),
@@ -418,6 +453,64 @@ class HierarchicalNodeRDMAButterfly:
 # ==============================================================================
 # 3. Context Parallelism (`CP`): Fixed-Page Distributed Online-Softmax Merge
 # ==============================================================================
+
+def _cp_pagelse_tree_merge(
+    page_os: Sequence[torch.Tensor] | torch.Tensor,
+    page_ms: Sequence[torch.Tensor] | torch.Tensor,
+    page_ls: Sequence[torch.Tensor] | torch.Tensor,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """Merge per-page `(acc, m, l)` summaries in canonical ascending page order `0 .. N_pages - 1`."""
+    if isinstance(page_os, torch.Tensor) and page_os.ndim == 4:
+        assert isinstance(page_ms, torch.Tensor) and isinstance(page_ls, torch.Tensor)
+        acc_all, m_all, l_all = page_os, page_ms, page_ls
+    else:
+        os_list = list(page_os)
+        ms_list = list(page_ms)
+        ls_list = list(page_ls)
+        if len(os_list) == 0 or len(os_list) != len(ms_list) or len(os_list) != len(ls_list):
+            raise ValueError("page_os, page_ms, and page_ls must be non-empty sequences of equal length")
+        acc_all = torch.stack([t.float() for t in os_list], dim=2)
+        m_all = torch.stack([t.float() for t in ms_list], dim=2)
+        l_all = torch.stack([t.float() for t in ls_list], dim=2)
+
+    B, H_q, n_total_pages, D = acc_all.shape
+    if HAS_TRITON and acc_all.is_cuda:
+        mc = m_all.contiguous()
+        lc = l_all.contiguous()
+        ac = acc_all.contiguous()
+        out = torch.empty((B, H_q, D), device=acc_all.device, dtype=out_dtype)
+        block_d = _next_pow2(D, min_val=16)
+        _cp_page_merge_rn_kernel[(B, H_q)](
+            mc, lc, ac, out,
+            n_total_pages,
+            mc.stride(0), mc.stride(1), mc.stride(2),
+            ac.stride(0), ac.stride(1), ac.stride(2),
+            out.stride(0), out.stride(1),
+            HEAD_DIM=D, BLOCK_D=block_d, num_warps=4,
+        )
+        return out
+
+    m_run = torch.full((B, H_q), -float("inf"), device=acc_all.device, dtype=torch.float32)
+    l_run = torch.zeros((B, H_q), device=acc_all.device, dtype=torch.float32)
+    acc_run = torch.zeros((B, H_q, D), device=acc_all.device, dtype=torch.float32)
+    for p in range(n_total_pages):
+        mp = m_all[:, :, p]
+        lp = l_all[:, :, p]
+        ap = acc_all[:, :, p, :]
+        valid = lp > 0.0
+        m_new = torch.where(valid, torch.maximum(m_run, mp), m_run)
+        a_old = torch.where(
+            valid,
+            torch.where(m_run == -float("inf"), torch.zeros_like(m_run), torch.exp(m_run - m_new)),
+            torch.ones_like(m_run),
+        )
+        a_new = torch.where(valid, torch.exp(mp - m_new), torch.zeros_like(mp))
+        l_run = l_run * a_old + lp * a_new
+        acc_run = acc_run * a_old[..., None] + ap * a_new[..., None]
+        m_run = m_new
+    return (acc_run / torch.clamp(l_run[..., None], min=1.0e-38)).to(out_dtype)
+
 
 class ContextParallelPageLSE:
     """
@@ -463,21 +556,26 @@ class ContextParallelPageLSE:
             m_out = torch.empty((B, H_q, n_loc), device=q.device, dtype=torch.float32)
             l_out = torch.empty((B, H_q, n_loc), device=q.device, dtype=torch.float32)
             acc_out = torch.empty((B, H_q, n_loc, D), device=q.device, dtype=torch.float32)
-            # Local k_local stores pages `0 .. n_loc - 1` contiguously; compute effective local length per page
-            pids_local = torch.arange(n_loc, device=q.device, dtype=torch.int32)
-            # Effective local_seq_len accounts for a partial final global page if present
-            last_glob = local_page_ids[-1]
-            valid_in_last = min(self.page_kv, max(0, total_seq_len - last_glob * self.page_kv))
-            eff_local_len = (n_loc - 1) * self.page_kv + valid_in_last
+            # Per-page valid token counts (handles permuted partial pages such as `[2, 0]`)
+            page_valid_lens = torch.tensor(
+                [min(self.page_kv, max(0, total_seq_len - p_glob * self.page_kv)) for p_glob in local_page_ids],
+                device=q.device,
+                dtype=torch.int32,
+            )
+            block_d = _next_pow2(D, min_val=16)
             _cp_page_stats_rn_kernel[(B, H_q, n_loc)](
                 qc, kc, vc, m_out, l_out, acc_out,
-                pids_local, eff_local_len, scale,
+                page_valid_lens, scale,
                 qc.stride(0), qc.stride(1),
                 kc.stride(0), kc.stride(1), kc.stride(2),
                 vc.stride(0), vc.stride(1), vc.stride(2),
                 m_out.stride(0), m_out.stride(1), m_out.stride(2),
                 acc_out.stride(0), acc_out.stride(1), acc_out.stride(2),
-                GQA_RATIO=gqa, HEAD_DIM=D, PAGE_KV=self.page_kv, BLOCK_KV=self.block_kv,
+                GQA_RATIO=gqa,
+                HEAD_DIM=D,
+                BLOCK_D=block_d,
+                PAGE_KV=self.page_kv,
+                BLOCK_KV=self.block_kv,
                 num_warps=4,
             )
             return m_out, l_out, acc_out
@@ -511,6 +609,19 @@ class ContextParallelPageLSE:
             l_out[:, :, pi] = l_i
             acc_out[:, :, pi, :] = acc_i
         return m_out, l_out, acc_out
+
+    def merge_page_summaries(
+        self,
+        page_os: Sequence[torch.Tensor],
+        page_ms: Sequence[torch.Tensor],
+        page_ls: Sequence[torch.Tensor],
+        out_dtype: torch.dtype = torch.bfloat16,
+    ) -> torch.Tensor:
+        """
+        Merge canonical ascending per-page `(acc_p, m_p, l_p)` summaries from :meth:`forward_local_pages`
+        into the final `[B, H_q, D]` context-parallel attention output.
+        """
+        return _cp_pagelse_tree_merge(page_os, page_ms, page_ls, out_dtype=out_dtype)
 
     def forward_distributed(
         self,
@@ -559,33 +670,7 @@ class ContextParallelPageLSE:
                     l_all[:, :, pid] = gathered[slot_i, :, :, 2]
                     acc_all[:, :, pid, :] = gathered[slot_i, :, :, 3:]
 
-        if HAS_TRITON and q.is_cuda:
-            out = torch.empty((B, H_q, D), device=q.device, dtype=out_dt)
-            _cp_page_merge_rn_kernel[(B, H_q)](
-                m_all, l_all, acc_all, out,
-                n_total_pages,
-                m_all.stride(0), m_all.stride(1), m_all.stride(2),
-                acc_all.stride(0), acc_all.stride(1), acc_all.stride(2),
-                out.stride(0), out.stride(1),
-                HEAD_DIM=D, num_warps=4,
-            )
-            return out
-
-        m_run = torch.full((B, H_q), -float("inf"), device=q.device, dtype=torch.float32)
-        l_run = torch.zeros((B, H_q), device=q.device, dtype=torch.float32)
-        acc_run = torch.zeros((B, H_q, D), device=q.device, dtype=torch.float32)
-        for p in range(n_total_pages):
-            mp = m_all[:, :, p]
-            lp = l_all[:, :, p]
-            ap = acc_all[:, :, p, :]
-            valid = lp > 0.0
-            m_new = torch.where(valid, torch.maximum(m_run, mp), m_run)
-            a_old = torch.where(valid, torch.where(m_run == -float("inf"), torch.zeros_like(m_run), torch.exp(m_run - m_new)), torch.ones_like(m_run))
-            a_new = torch.where(valid, torch.exp(mp - m_new), torch.zeros_like(mp))
-            l_run = l_run * a_old + lp * a_new
-            acc_run = acc_run * a_old[..., None] + ap * a_new[..., None]
-            m_run = m_new
-        return (acc_run / l_run[..., None]).to(out_dt)
+        return _cp_pagelse_tree_merge(acc_all, m_all, l_all, out_dtype=out_dt)
 
 
 # ==============================================================================
@@ -628,7 +713,7 @@ class ExpertParallelCanonicalCombine:
         out_dt = hidden_states.dtype
 
         # Step 1: Canonicalize router slots in ascending `expert_id` order!
-        sort_pos = top_k_indices.argsort(dim=-1)
+        sort_pos = top_k_indices.argsort(dim=-1, stable=True)
         canon_ids = top_k_indices.gather(-1, sort_pos)
         canon_wts = top_k_weights.float().gather(-1, sort_pos)
 
@@ -649,8 +734,7 @@ class ExpertParallelCanonicalCombine:
                     continue
                 x_e = hidden_states[tok_i]
                 gu = batch_invariant_linear(x_e, local_gate_up_proj[e_loc])
-                g, u = gu.chunk(2, dim=-1)
-                act = (F.silu(g.float()) * u.float()).to(out_dt)
+                act = _exact_swiglu_rn(gu, out_dt)
                 y_e = batch_invariant_linear(act, local_down_proj[e_loc])
                 slot_buf[tok_i, slot_j] = y_e.float() * canon_wts[tok_i, slot_j, None]
             return self._fold_slots(slot_buf, out_dt)
@@ -687,8 +771,7 @@ class ExpertParallelCanonicalCombine:
             if idx_e.numel() == 0:
                 continue
             gu = batch_invariant_linear(recv_x[idx_e], local_gate_up_proj[e_loc])
-            g, u = gu.chunk(2, dim=-1)
-            act = (F.silu(g.float()) * u.float()).to(out_dt)
+            act = _exact_swiglu_rn(gu, out_dt)
             recv_y[idx_e] = batch_invariant_linear(act, local_down_proj[e_loc])
 
         # Return expert outputs to origin ranks via inverse All-to-All
@@ -704,21 +787,30 @@ class ExpertParallelCanonicalCombine:
 
     def _fold_slots(self, slot_buf: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
         M_loc, k, D = slot_buf.shape
-        if HAS_TRITON and slot_buf.is_cuda:
+        k_pad = _next_pow2(k, min_val=1)
+        if HAS_TRITON and slot_buf.is_cuda and k_pad <= 16:
             out = torch.empty((M_loc, D), device=slot_buf.device, dtype=out_dtype)
             sc = slot_buf.contiguous()
             _moe_slot_tree_combine_rn_kernel[(M_loc, triton.cdiv(D, 256))](
-                sc, out, M_loc, D, sc.stride(0), sc.stride(1), out.stride(0), TOP_K=k, BLOCK_D=256, num_warps=4
+                sc,
+                out,
+                M_loc,
+                D,
+                sc.stride(0),
+                sc.stride(1),
+                out.stride(0),
+                TOP_K=k,
+                K_PAD=k_pad,
+                BLOCK_D=256,
+                num_warps=4,
             )
             return out
-        # CPU exact binary butterfly over `k` when `k` is power of 2
-        if (k & (k - 1)) == 0:
-            slabs = slot_buf.permute(1, 0, 2).contiguous()  # [k, M, D]
-            return canonical_butterfly_fold_slabs(slabs, out_dtype=out_dtype)
-        acc = slot_buf[:, 0].clone()
-        for j in range(1, k):
-            acc = canonical_fadd_rn_fp32(acc, slot_buf[:, j])
-        return acc.to(out_dtype)
+        # Exact power-of-2 `-0.0`-padded binary butterfly across all `k`
+        slabs = slot_buf.permute(1, 0, 2).contiguous()  # [k, M, D]
+        if k_pad > k:
+            pad_slabs = torch.full((k_pad - k, M_loc, D), -0.0, device=slot_buf.device, dtype=torch.float32)
+            slabs = torch.cat([slabs, pad_slabs], dim=0)
+        return canonical_butterfly_fold_slabs(slabs, out_dtype=out_dtype)
 
 
 # ==============================================================================
@@ -742,6 +834,7 @@ def run_pipeline_parallel_stages(
     and P2P ``isend`` / ``irecv``. Guarantees ``PP = 1 == PP = 2 == PP = 4`` across all
     microbatch sizes ``1 .. batch_size``.
     """
+    pp_ranks = _resolve_group_ranks(pp_group, pp_world)
     out_chunks: list[torch.Tensor] = []
     for mb0 in range(0, batch_size, microbatch_size):
         mb_len = min(microbatch_size, batch_size - mb0)
@@ -750,17 +843,16 @@ def run_pipeline_parallel_stages(
             h = x_full[mb0 : mb0 + mb_len].contiguous()
         else:
             h = torch.empty((mb_len, hidden_dim), device=device, dtype=dtype)
-            req = dist.irecv(h, src=pp_rank - 1, group=pp_group)
+            req = dist.irecv(h, src=pp_ranks[pp_rank - 1], group=pp_group)
             req.wait()
 
         for w_up, w_down in local_layers:
             gu = batch_invariant_linear(h, w_up)
-            g, u = gu.chunk(2, dim=-1)
-            act = (F.silu(g.float()) * u.float()).to(dtype)
+            act = _exact_swiglu_rn(gu, dtype)
             h = h + batch_invariant_linear(act, w_down)
 
         if pp_rank < pp_world - 1:
-            sreq = dist.isend(h.contiguous(), dst=pp_rank + 1, group=pp_group)
+            sreq = dist.isend(h.contiguous(), dst=pp_ranks[pp_rank + 1], group=pp_group)
             sreq.wait()
         else:
             out_chunks.append(h)

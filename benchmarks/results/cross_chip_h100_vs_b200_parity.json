@@ -1,4 +1,5 @@
 {
+  "timestamp_utc": "2026-11-29T19:48:05Z",
   "h100_atom_class": "AtomClass_0_32335c89f29c",
   "b200_atom_class": "AtomClass_0_32335c89f29c",
   "atom_class_identical": true,
@@ -130,6 +131,56 @@
         "sample_sha256_B1": "420fa6cce9c323bb07bf36d90ca10d62f3400ae355db025818c1b666c6d86dba",
         "sample_sha256_B4096": "7648c9965b4a07bd4df9f0410783a155d22317cf847d0badb1e68bb70eb7aba7"
       }
+    }
+  },
+  "extra_reductions_cross_chip": {
+    "log_softmax_V201024_inkling": {
+      "ours_B1_B4096_identical": true,
+      "tml_B1_B4096_identical": true,
+      "sample_sha256_B1": "b842c0145952a93ffad0b3af9bb51040fd8cdb1b41c12217dc05987cdea5667d",
+      "sample_sha256_B4096": "d09d4a7bb4aa4d663e39d8b49162afeb904814b7e4226fa3f1fa5ae09f553104"
+    },
+    "log_softmax_V201088": {
+      "ours_B1_B4096_identical": true,
+      "tml_B1_B4096_identical": true,
+      "sample_sha256_B1": "e0552d743a1bebe8178ed7e1cfd10d3e7649ac10406c9d4718ca5a25418bb213",
+      "sample_sha256_B4096": "f4ea2ad14a533c9a35775f2056085f614c8010a05b7208d39fc62af69bf165de"
+    },
+    "log_softmax_V248320_qwen35": {
+      "ours_B1_B4096_identical": true,
+      "tml_B1_B4096_identical": true,
+      "sample_sha256_B1": "f95e7dc2fbf2085b1165399ce4e069235cb0d781da53c5202c06afda9673cafc",
+      "sample_sha256_B4096": "ff6231b9faecfb331e0b6d2ace0637560b51dae0a96aad612156a7076c83793c"
+    },
+    "softmax_V4096": {
+      "ours_B1_B4096_identical": true,
+      "tml_B1_B4096_identical": true,
+      "sample_sha256_B1": "2c299cbfa742dad7b6a7e2e7db2b66091fa51f2af0154911b51533ebc993d4b1",
+      "sample_sha256_B4096": "e1e8549b34fceae1600002f238b7b7f2bad96b047c3d3c40e3bcba980dce3446"
+    },
+    "softmax_V32000": {
+      "ours_B1_B4096_identical": true,
+      "tml_B1_B4096_identical": true,
+      "sample_sha256_B1": "e8854289d428e0f1562d9eb6267acf37d194eb104aeb89a04195b10471463029",
+      "sample_sha256_B4096": "f81cb602a80847d3d696be5ac993a2358b9027886d6bb5b0512af5706ced758d"
+    },
+    "softmax_V128256": {
+      "ours_B1_B4096_identical": true,
+      "tml_B1_B4096_identical": true,
+      "sample_sha256_B1": "71d22d272255b1c399fb87093b14b84b4f271cf2e4b64e9ff11a16f8703013ac",
+      "sample_sha256_B4096": "8385baf6950b6c3eacbe8cad1bfd610eab9ed1f45c9d80198b083b6c89413f5e"
+    },
+    "swiglu_D4096": {
+      "ours_B1_B4096_identical": true,
+      "tml_B1_B4096_identical": true,
+      "sample_sha256_B1": "73c6270993037a8ef880379edcee19153ebfb4f4952ba99d6908af1861c31181",
+      "sample_sha256_B4096": "9d0142b29fd8708e434029cbd397bfdc28943ccd32b1ab3b33dadaa84484b331"
+    },
+    "swiglu_D14336": {
+      "ours_B1_B4096_identical": true,
+      "tml_B1_B4096_identical": true,
+      "sample_sha256_B1": "5a6c90ce3747ee1c3d1bdfefee6c02eb19906c780ae0a5b5e59812d0ad4646d6",
+      "sample_sha256_B4096": "eb76ecae619f0836a5fcc6b93d016769e29d01ca002a422546490e689aac24d5"
     }
   }
 }

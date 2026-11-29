@@ -17,7 +17,7 @@ from typing import Literal
 import torch
 import torch.distributed as dist
 
-from ..gemm import HAS_TRITON
+from .._prim_rn import HAS_TRITON
 from ..slab_plan import CANONICAL_BK as CANONICAL_BK
 from ..verify.f2_flag_algebra import (
     LinearLayout,
@@ -147,7 +147,7 @@ if HAS_TRITON:
     import triton
     import triton.language as tl
 
-    from ..gemm import _fadd_rn
+    from .._prim_rn import _fadd_rn
 
     @triton.jit
     def _fadd_rn_vec_kernel(a_ptr, b_ptr, out_ptr, n_elems, BLOCK_E: tl.constexpr):
@@ -159,48 +159,62 @@ if HAS_TRITON:
         tl.store(out_ptr + offs, _fadd_rn(a, b), mask=mask)
 
     @triton.jit
+    def _load_slab_elem(ws_ptr, stride_s, offs, mask, s_idx: tl.constexpr):
+        return tl.load(ws_ptr + s_idx * stride_s + offs, mask=mask, other=0.0).to(tl.float32)
+
+    @triton.jit
+    def _bfly_pair_rn(ws_ptr, stride_s, offs, mask, base_s: tl.constexpr):
+        s0 = _load_slab_elem(ws_ptr, stride_s, offs, mask, base_s + 0)
+        s1 = _load_slab_elem(ws_ptr, stride_s, offs, mask, base_s + 1)
+        return _fadd_rn(s0, s1)
+
+    @triton.jit
+    def _bfly_quad_rn(ws_ptr, stride_s, offs, mask, base_s: tl.constexpr):
+        p0 = _bfly_pair_rn(ws_ptr, stride_s, offs, mask, base_s + 0)
+        p1 = _bfly_pair_rn(ws_ptr, stride_s, offs, mask, base_s + 2)
+        return _fadd_rn(p0, p1)
+
+    @triton.jit
+    def _bfly_oct_rn(ws_ptr, stride_s, offs, mask, base_s: tl.constexpr):
+        q0 = _bfly_quad_rn(ws_ptr, stride_s, offs, mask, base_s + 0)
+        q1 = _bfly_quad_rn(ws_ptr, stride_s, offs, mask, base_s + 4)
+        return _fadd_rn(q0, q1)
+
+    @triton.jit
     def _bfly_fold_slabs_kernel(
         ws_ptr,
         out_ptr,
+        bias_ptr,
         n_elems,
+        n_cols,
         stride_s,
         N_SLABS: tl.constexpr,
         BLOCK_E: tl.constexpr,
-        OUT_IS_BF16: tl.constexpr,
+        HAS_BIAS: tl.constexpr = False,
     ):
-        pid = tl.program_id(0)
+        pid = tl.program_id(0).to(tl.int64)
         offs = pid * BLOCK_E + tl.arange(0, BLOCK_E)
         mask = offs < n_elems
 
         if N_SLABS == 2:
-            s0 = tl.load(ws_ptr + 0 * stride_s + offs, mask=mask, other=0.0)
-            s1 = tl.load(ws_ptr + 1 * stride_s + offs, mask=mask, other=0.0)
-            res = _fadd_rn(s0, s1)
+            res = _bfly_pair_rn(ws_ptr, stride_s, offs, mask, 0)
         elif N_SLABS == 4:
-            s0 = tl.load(ws_ptr + 0 * stride_s + offs, mask=mask, other=0.0)
-            s1 = tl.load(ws_ptr + 1 * stride_s + offs, mask=mask, other=0.0)
-            s2 = tl.load(ws_ptr + 2 * stride_s + offs, mask=mask, other=0.0)
-            s3 = tl.load(ws_ptr + 3 * stride_s + offs, mask=mask, other=0.0)
-            res = _fadd_rn(_fadd_rn(s0, s1), _fadd_rn(s2, s3))
+            res = _bfly_quad_rn(ws_ptr, stride_s, offs, mask, 0)
         elif N_SLABS == 8:
-            s0 = tl.load(ws_ptr + 0 * stride_s + offs, mask=mask, other=0.0)
-            s1 = tl.load(ws_ptr + 1 * stride_s + offs, mask=mask, other=0.0)
-            s2 = tl.load(ws_ptr + 2 * stride_s + offs, mask=mask, other=0.0)
-            s3 = tl.load(ws_ptr + 3 * stride_s + offs, mask=mask, other=0.0)
-            s4 = tl.load(ws_ptr + 4 * stride_s + offs, mask=mask, other=0.0)
-            s5 = tl.load(ws_ptr + 5 * stride_s + offs, mask=mask, other=0.0)
-            s6 = tl.load(ws_ptr + 6 * stride_s + offs, mask=mask, other=0.0)
-            s7 = tl.load(ws_ptr + 7 * stride_s + offs, mask=mask, other=0.0)
-            q0 = _fadd_rn(_fadd_rn(s0, s1), _fadd_rn(s2, s3))
-            q1 = _fadd_rn(_fadd_rn(s4, s5), _fadd_rn(s6, s7))
-            res = _fadd_rn(q0, q1)
+            res = _bfly_oct_rn(ws_ptr, stride_s, offs, mask, 0)
+        elif N_SLABS == 16:
+            oct0 = _bfly_oct_rn(ws_ptr, stride_s, offs, mask, 0)
+            oct1 = _bfly_oct_rn(ws_ptr, stride_s, offs, mask, 8)
+            res = _fadd_rn(oct0, oct1)
         else:
-            res = tl.load(ws_ptr + offs, mask=mask, other=0.0)
+            res = _load_slab_elem(ws_ptr, stride_s, offs, mask, 0)
 
-        if OUT_IS_BF16:
-            tl.store(out_ptr + offs, res.to(tl.bfloat16), mask=mask)
-        else:
-            tl.store(out_ptr + offs, res, mask=mask)
+        if HAS_BIAS:
+            col = offs % n_cols
+            bias = tl.load(bias_ptr + col, mask=mask, other=0.0).to(tl.float32)
+            res = _fadd_rn(res, bias)
+
+        tl.store(out_ptr + offs, res.to(out_ptr.dtype.element_ty), mask=mask)
 
 
 def canonical_fadd_rn_fp32(
@@ -237,40 +251,65 @@ def canonical_fadd_rn_fp32(
 
 def canonical_butterfly_fold_slabs(
     slabs_fp32: torch.Tensor,
-    out_dtype: torch.dtype = torch.float32,
+    out_dtype: torch.dtype | None = None,
+    *,
+    bias: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Fold ``(N_slabs, *trailing)`` FP32 slabs via the canonical depth-log2(N_slabs) butterfly tree."""
     assert slabs_fp32.dtype == torch.float32
     n_slabs = slabs_fp32.shape[0]
     assert n_slabs >= 1 and (n_slabs & (n_slabs - 1)) == 0, f"n_slabs={n_slabs} must be power of 2"
     trailing = slabs_fp32.shape[1:]
+    eff_dtype = (out.dtype if out is not None else torch.float32) if out_dtype is None else out_dtype
+    if bias is not None:
+        assert len(trailing) >= 1 and bias.ndim == 1 and bias.numel() == trailing[-1], (
+            f"Expected 1D bias matching trailing[-1]={trailing[-1] if trailing else None}, got {bias.shape}"
+        )
+    n_cols = int(trailing[-1]) if len(trailing) >= 1 else 1
+    n_elems = int(slabs_fp32[0].numel())
 
-    if n_slabs == 1:
+    if n_elems == 0:
+        return out if out is not None else torch.empty(trailing, device=slabs_fp32.device, dtype=eff_dtype)
+
+    if n_slabs == 1 and bias is None and out is None:
         res = slabs_fp32[0]
-        return res.to(out_dtype) if out_dtype != torch.float32 else res.clone()
+        return res.to(eff_dtype) if eff_dtype != torch.float32 else res.clone()
 
     if (
         HAS_TRITON
         and slabs_fp32.is_cuda
-        and not slabs_fp32.requires_grad
-        and n_slabs in (2, 4, 8)
-        and out_dtype in (torch.float32, torch.bfloat16)
+        and not (
+            torch.is_grad_enabled()
+            and (slabs_fp32.requires_grad or (bias is not None and bias.requires_grad))
+        )
+        and n_slabs in (1, 2, 4, 8, 16)
+        and eff_dtype in (torch.float32, torch.bfloat16, torch.float16)
     ):
-        ws = slabs_fp32.contiguous()
-        n_elems = int(ws[0].numel())
-        out = torch.empty(trailing, device=ws.device, dtype=out_dtype)
+        ws = slabs_fp32 if slabs_fp32.is_contiguous() else slabs_fp32.contiguous()
+        c_out = (
+            out
+            if (out is not None and out.is_contiguous() and out.shape == trailing and out.dtype == eff_dtype)
+            else torch.empty(trailing, device=ws.device, dtype=eff_dtype)
+        )
+        bias_c = (bias if bias.is_contiguous() else bias.contiguous()) if bias is not None else None
         block_e = 1024
         _bfly_fold_slabs_kernel[(triton.cdiv(n_elems, block_e),)](
             ws,
-            out.view(-1),
+            c_out.view(-1),
+            bias_c if bias_c is not None else c_out,
             n_elems,
+            n_cols,
             ws.stride(0),
             N_SLABS=n_slabs,
             BLOCK_E=block_e,
-            OUT_IS_BF16=(out_dtype == torch.bfloat16),
+            HAS_BIAS=(bias_c is not None),
             num_warps=4,
         )
-        return out
+        if out is not None and c_out is not out:
+            out.copy_(c_out)
+            return out
+        return c_out
 
     cur = slabs_fp32
     while cur.shape[0] > 1:
@@ -279,7 +318,19 @@ def canonical_butterfly_fold_slabs(
             dim=0,
         )
     res = cur[0]
-    return res.to(out_dtype) if out_dtype != torch.float32 else res
+    if bias is not None:
+        bias_f32 = bias.to(dtype=torch.float32, device=res.device)
+        if HAS_TRITON and res.is_cuda and not (res.requires_grad or bias.requires_grad):
+            res = canonical_fadd_rn_fp32(res, bias_f32.expand_as(res))
+        else:
+            res = res + bias_f32
+    elif n_slabs == 1 and out is None and eff_dtype == torch.float32:
+        res = res.clone()
+    res_cast = res.to(eff_dtype) if eff_dtype != torch.float32 else res
+    if out is not None:
+        out.copy_(res_cast)
+        return out
+    return res_cast
 
 
 def canonical_nvlink_butterfly_allreduce_fp32(

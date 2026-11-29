@@ -3,19 +3,23 @@ Public Batch- & Fleet-Invariant Operators & `torch.library` Mode API (`ops.py`).
 
 Provides:
   - Public operators: `batch_invariant_mm`, `batch_invariant_bmm`, `batch_invariant_addmm`,
-    `batch_invariant_linear`, `batch_invariant_log_softmax`, `batch_invariant_mean`,
-    `batch_invariant_rmsnorm`.
+    `batch_invariant_linear`, `batch_invariant_log_softmax`, `batch_invariant_softmax`,
+    `batch_invariant_mean`, `batch_invariant_rmsnorm`, `batch_invariant_fused_add_rmsnorm`,
+    `batch_invariant_swiglu`.
   - 100% drop-in `thinking-machines-lab/batch_invariant_ops` `torch.library` mode API:
     `set_batch_invariant_mode`, `enable_batch_invariant_mode`, `disable_batch_invariant_mode`,
-    `is_batch_invariant_mode_enabled` (preserving native PyTorch autograd across `F.linear`,
-    `torch.mm`, `torch.addmm`, `torch.bmm`, `F.log_softmax`, `torch.mean`, and `F.rms_norm`!).
+    `is_batch_invariant_mode_enabled` (preserving native PyTorch autograd and `.out` overloads
+    across `F.linear`, `torch.mm`, `torch.addmm`, `torch.bmm`, `F.log_softmax`, `F.softmax`,
+    `torch.mean`, and `F.rms_norm`).
 """
 
 from __future__ import annotations
 
+import math
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
+from typing import Any
 
 import torch
 import torch.nn.functional as F
@@ -30,10 +34,12 @@ from .gemm import (
     init_fleet_invariant_ops,
 )
 from .reductions import (
+    batch_invariant_fused_add_rmsnorm,
     batch_invariant_log_softmax,
     batch_invariant_mean,
     batch_invariant_rmsnorm,
     batch_invariant_softmax,
+    batch_invariant_swiglu,
 )
 from .slab_plan import (
     CANONICAL_BK,
@@ -46,6 +52,7 @@ from .slab_plan import (
 # ==============================================================================
 # 1. Public Matrix Multiplication & Linear Operators
 # ==============================================================================
+
 
 def batch_invariant_mm(a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
     """Batch- and fleet-invariant matrix multiplication `a @ b (+ bias)` (`b: [K, N]`)."""
@@ -100,6 +107,32 @@ def batch_invariant_addmm(
     return (mm_out + b_f32).to(mat1.dtype)
 
 
+def _mm_out(a: torch.Tensor, b: torch.Tensor, *, out: torch.Tensor) -> torch.Tensor:
+    return _unified_gemm_dispatch(a, b, b_transposed=False, out=out)
+
+
+def _addmm_out(
+    bias: torch.Tensor,
+    mat1: torch.Tensor,
+    mat2: torch.Tensor,
+    *,
+    beta: float = 1,
+    alpha: float = 1,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    if float(alpha) == 1.0 and float(beta) == 1.0:
+        return _unified_gemm_dispatch(mat1, mat2, b_transposed=False, bias=bias, out=out)
+    res = batch_invariant_addmm(bias, mat1, mat2, beta=beta, alpha=alpha)
+    out.copy_(res)
+    return out
+
+
+def _bmm_out(b1: torch.Tensor, b2: torch.Tensor, *, out: torch.Tensor) -> torch.Tensor:
+    res = batch_invariant_bmm(b1, b2)
+    out.copy_(res)
+    return out
+
+
 class _BatchInvariantLinearFn(torch.autograd.Function):
     """Autograd wrapper when `batch_invariant_linear` is called directly outside mode with `requires_grad=True`."""
 
@@ -113,7 +146,7 @@ class _BatchInvariantLinearFn(torch.autograd.Function):
         orig_shape = x.shape
         K = orig_shape[-1]
         N = weight.shape[0]
-        x_2d = x.detach().reshape(-1, K).contiguous()
+        x_2d = x.detach().reshape(math.prod(orig_shape[:-1]), K).contiguous()
         w_c = weight.detach().contiguous()
         b_c = bias.detach().contiguous() if bias is not None else None
         out_2d = _unified_gemm_dispatch(x_2d, w_c, b_transposed=True, bias=b_c)
@@ -126,7 +159,7 @@ class _BatchInvariantLinearFn(torch.autograd.Function):
     def backward(ctx, grad_output: torch.Tensor):
         x_2d, w_c = ctx.saved_tensors
         N = w_c.shape[0]
-        dy_2d = grad_output.detach().reshape(-1, N).contiguous()
+        dy_2d = grad_output.detach().reshape(math.prod(ctx.orig_shape[:-1]), N).contiguous()
         grad_x = (
             _unified_gemm_dispatch(dy_2d, w_c, b_transposed=False).reshape(ctx.orig_shape)
             if ctx.needs_input_grad[0]
@@ -158,7 +191,7 @@ def batch_invariant_linear(
     orig_shape = input.shape
     K = orig_shape[-1]
     N = weight.shape[0]
-    x_2d = input.reshape(-1, K).contiguous()
+    x_2d = input.reshape(math.prod(orig_shape[:-1]), K).contiguous()
     w_contig = weight.contiguous()
     b_contig = bias.contiguous() if bias is not None else None
     out_2d = _unified_gemm_dispatch(x_2d, w_contig, b_transposed=True, bias=b_contig)
@@ -174,6 +207,14 @@ _MODE_ENABLED: bool = False
 _ATEN_LIB: torch.library.Library | None = None
 
 
+def _lib_impl(lib: torch.library.Library, op_name: str, fn: Any, dispatch_key: str) -> None:
+    """Register `lib.impl` cleanly across PyTorch < 2.12 and >= 2.12 (`allow_override=True`)."""
+    try:
+        lib.impl(op_name, fn, dispatch_key, allow_override=True)
+    except TypeError:
+        lib.impl(op_name, fn, dispatch_key)
+
+
 def is_batch_invariant_mode_enabled() -> bool:
     """Return True iff batch-invariant `aten` operator overrides are currently active."""
     return _MODE_ENABLED
@@ -183,26 +224,33 @@ def enable_batch_invariant_mode() -> None:
     """
     Register batch- and fleet-invariant `aten` kernels globally via `torch.library`.
 
-    Hooks `mm`, `addmm`, `bmm`, `_log_softmax`, and `mean.dim` on `CUDA` and `CPU`
-    so PyTorch's native C++ `F.linear` decomposition & full autograd (`loss.backward()`)
-    are preserved cleanly, with zero-copy `weight.t()` TMA/`tcgen05` recognition.
-    `rms_norm` is hooked on `CompositeImplicitAutograd` via `_BatchInvariantRMSNormFn`.
+    Hooks `mm`, `mm.out`, `addmm`, `addmm.out`, `bmm`, `bmm.out`, `_log_softmax`,
+    `_softmax`, and `mean.dim` on `CUDA` and `CPU` so PyTorch's native C++ `F.linear`
+    decomposition, `torch.compile` `.out` lowering, and full autograd (`loss.backward()`)
+    are preserved cleanly. `rms_norm` is hooked on `CompositeImplicitAutograd`.
     """
     global _MODE_ENABLED, _ATEN_LIB
     with _MODE_LOCK:
         if _MODE_ENABLED:
             return
         lib = torch.library.Library("aten", "IMPL")
+        ops_table: tuple[tuple[str, Any], ...] = (
+            ("mm", batch_invariant_mm),
+            ("mm.out", _mm_out),
+            ("addmm", batch_invariant_addmm),
+            ("addmm.out", _addmm_out),
+            ("bmm", batch_invariant_bmm),
+            ("bmm.out", _bmm_out),
+            ("_log_softmax", batch_invariant_log_softmax),
+            ("_softmax", batch_invariant_softmax),
+            ("mean.dim", batch_invariant_mean),
+        )
         for key in ("CUDA", "CPU"):
-            lib.impl("mm", batch_invariant_mm, key)
-            lib.impl("addmm", batch_invariant_addmm, key)
-            lib.impl("bmm", batch_invariant_bmm, key)
-            lib.impl("_log_softmax", batch_invariant_log_softmax, key)
-            lib.impl("_softmax", batch_invariant_softmax, key)
-            lib.impl("mean.dim", batch_invariant_mean, key)
+            for op_name, fn in ops_table:
+                _lib_impl(lib, op_name, fn, key)
 
         if hasattr(torch.ops.aten, "rms_norm"):
-            lib.impl("rms_norm", batch_invariant_rmsnorm, "CompositeImplicitAutograd")
+            _lib_impl(lib, "rms_norm", batch_invariant_rmsnorm, "CompositeImplicitAutograd")
 
         _ATEN_LIB = lib
         _MODE_ENABLED = True
@@ -250,12 +298,14 @@ __all__ = [
     "HAS_TRITON",
     "batch_invariant_addmm",
     "batch_invariant_bmm",
+    "batch_invariant_fused_add_rmsnorm",
     "batch_invariant_linear",
     "batch_invariant_log_softmax",
     "batch_invariant_mean",
     "batch_invariant_mm",
     "batch_invariant_rmsnorm",
     "batch_invariant_softmax",
+    "batch_invariant_swiglu",
     "build_coset_schedule",
     "canonical_slab_plan",
     "disable_batch_invariant_mode",
