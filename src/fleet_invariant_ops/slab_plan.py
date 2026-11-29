@@ -28,15 +28,17 @@ def canonical_slab_plan(K: int, N: int, block_k: int = CANONICAL_BK) -> tuple[in
     and never from `num_sms`, ensuring bit-exact cross-chip (`H100 == B200`) identity.
 
     First-principles occupancy formula:
-      `n_tiles_32 = cdiv(N, 32)`; `target = pow2_ceil(cdiv(128, n_tiles_32))` capped at `16`.
+      `n_tiles_64 = cdiv(N, 64)`; `target = pow2_ceil(cdiv(224, n_tiles_64))` capped at `8`.
+      At `M <= 64`, `n_tiles_64 * n_slabs >= 224` keeps 1.5+ CTAs per SM across Hopper and
+      Blackwell while leaving wide projections (`N >= 14336`) at `n_slabs = 1`.
     """
     k_tiles = (K + block_k - 1) // block_k
     if k_tiles <= 1:
         return 1, 1
-    n_tiles_32 = max(1, (N + 31) // 32)
-    raw_target = (128 + n_tiles_32 - 1) // n_tiles_32
+    n_tiles_64 = max(1, (N + 63) // 64)
+    raw_target = (224 + n_tiles_64 - 1) // n_tiles_64
     target = 1
-    while target < raw_target and target < 16:
+    while target < raw_target and target < 8:
         target <<= 1
     target = min(target, k_tiles)
     slab_tiles = (k_tiles + target - 1) // target

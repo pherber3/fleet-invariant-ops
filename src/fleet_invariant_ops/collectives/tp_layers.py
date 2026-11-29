@@ -15,8 +15,8 @@ across ``TP in {1, 2, 4, 8, 16}`` and batch sizes:
   :func:`canonical_nvlink_butterfly_allreduce_fp32`.
 - :class:`CanonicalRMSNorm`: row-local FP32 RMSNorm (batch-invariant).
 - :class:`CanonicalTPTransformerBlock`: full pre-norm attention + SwiGLU FFN
-  block supporting ``TP = 1..16`` on CUDA (via ``fleet_invariant_ops.ops`` when
-  available) AND bit-exact deterministic CPU execution for fast local testing.
+  block supporting ``TP = 1..16`` on CUDA (via fused Triton/Host-TMA slab
+  kernels) AND bit-exact deterministic CPU execution for fast local testing.
 """
 
 from __future__ import annotations
@@ -29,12 +29,309 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 
+from ..gemm import HAS_HOST_TMA, HAS_TRITON, _get_dev_meta, _is_stream_capturing
 from .canonical_allreduce import (
     CANONICAL_BK,
     canonical_butterfly_fold_slabs,
     canonical_nvlink_butterfly_allreduce_fp32,
 )
 from .nvlink_oneshot_ipc import NVLinkOneShotButterfly
+
+if HAS_TRITON:
+    import triton
+    import triton.language as tl
+    from triton.language.extra.cuda import libdevice
+
+    from ..gemm import TensorDescriptor, _fadd_rn
+
+    @triton.jit
+    def _tp_slab_gemm_kernel(
+        a_ptr,
+        b_ptr,
+        out_ptr,
+        bias_ptr,
+        M,
+        N,
+        K_slab,
+        stride_am,
+        stride_ak,
+        stride_bk,
+        stride_bn,
+        stride_os,
+        stride_om,
+        stride_on,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        GROUP_M: tl.constexpr,
+        EVICT_B: tl.constexpr,
+        B_K_CONTIG: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
+        USE_IEEE_FP32: tl.constexpr,
+        OUT_MODE: tl.constexpr,  # 0: fp32, 1: bf16, 2: fp16
+    ):
+        """Fused 2D `(tile_mn, slab_id)` canonical K-slab GEMM with zero input copies."""
+        pid_mn = tl.program_id(0)
+        pid_s = tl.program_id(1)
+
+        num_pid_m = tl.cdiv(M, BLOCK_M)
+        num_pid_n = tl.cdiv(N, BLOCK_N)
+        num_pid_in_group = GROUP_M * num_pid_n
+        group_id = pid_mn // num_pid_in_group
+        first_pid_m = group_id * GROUP_M
+        group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
+        pid_m = first_pid_m + (pid_mn % group_size_m)
+        pid_n = (pid_mn % num_pid_in_group) // group_size_m
+
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        offs_am = offs_m % M
+        offs_bn = offs_n % N
+        offs_k = tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK_K), BLOCK_K), BLOCK_K)
+        if not B_K_CONTIG:  # noqa: SIM102 — Triton AST requires separate constexpr guard
+            if N % BLOCK_N == 0:
+                offs_bn = tl.max_contiguous(tl.multiple_of(offs_bn, BLOCK_N), BLOCK_N)
+
+        k_base = pid_s * K_slab
+        full_kt = K_slab // BLOCK_K
+        a_ptrs = a_ptr + offs_am[:, None] * stride_am + (k_base + offs_k)[None, :] * stride_ak
+        b_ptrs = b_ptr + (k_base + offs_k)[:, None] * stride_bk + offs_bn[None, :] * stride_bn
+
+        acc = tl.full((BLOCK_M, BLOCK_N), -0.0, dtype=tl.float32)
+        for _ in range(full_kt):
+            a = tl.load(a_ptrs)
+            if EVICT_B:  # noqa: SIM108 — Triton AST requires statement-level constexpr branch
+                b = tl.load(b_ptrs, eviction_policy="evict_first")
+            else:
+                b = tl.load(b_ptrs)
+            if USE_IEEE_FP32:  # noqa: SIM108 — Triton AST requires statement-level constexpr branch
+                acc = tl.dot(a, b, acc, input_precision="ieee")
+            else:
+                acc = tl.dot(a, b, acc)
+            a_ptrs += BLOCK_K * stride_ak
+            b_ptrs += BLOCK_K * stride_bk
+
+        k_rem = K_slab - full_kt * BLOCK_K
+        if k_rem > 0:
+            k_mask = offs_k < k_rem
+            a = tl.load(a_ptrs, mask=k_mask[None, :], other=0.0)
+            b = tl.load(b_ptrs, mask=k_mask[:, None], other=0.0)
+            if USE_IEEE_FP32:  # noqa: SIM108 — Triton AST requires statement-level constexpr branch
+                acc = tl.dot(a, b, acc, input_precision="ieee")
+            else:
+                acc = tl.dot(a, b, acc)
+
+        if HAS_BIAS:
+            bias = tl.load(bias_ptr + offs_n, mask=offs_n < N, other=0.0).to(tl.float32)
+            acc = _fadd_rn(acc, bias[None, :])
+
+        out_ptrs = out_ptr + pid_s * stride_os + offs_m[:, None] * stride_om + offs_n[None, :] * stride_on
+        mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+        if OUT_MODE == 1:
+            tl.store(out_ptrs, acc.to(tl.bfloat16), mask=mask)
+        elif OUT_MODE == 2:
+            tl.store(out_ptrs, acc.to(tl.float16), mask=mask)
+        else:
+            tl.store(out_ptrs, acc, mask=mask)
+
+    @triton.jit
+    def _tp_tma_bfly_gemm_kernel(
+        a_desc,
+        b_desc,
+        c_desc,
+        bias_ptr,
+        M,
+        N,
+        SLAB_TILES: tl.constexpr,
+        N_LOCAL_SLABS: tl.constexpr,  # 1, 2, 4, or 8
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        GROUP_M: tl.constexpr,
+        NUM_SMS: tl.constexpr,
+        WARP_SPECIALIZE: tl.constexpr,
+        EPILOGUE_SUBTILE: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
+        OUT_MODE: tl.constexpr,  # 0: fp32, 1: bf16, 2: fp16
+    ):
+        """
+        Persistent Host-TMA slab GEMM with in-register IEEE `.rn` binary butterfly fold.
+        Eliminates all `(N_LOCAL_SLABS, M, N)` workspace HBM traffic at `M >= 64`.
+        """
+        start_pid = tl.program_id(0)
+        num_pid_m = tl.cdiv(M, BLOCK_M)
+        num_pid_n = tl.cdiv(N, BLOCK_N)
+        num_tiles = num_pid_m * num_pid_n
+        num_pid_in_group = GROUP_M * num_pid_n
+
+        for tile_id in tl.range(start_pid, num_tiles, NUM_SMS, flatten=WARP_SPECIALIZE):
+            group_id = tile_id // num_pid_in_group
+            first_pid_m = group_id * GROUP_M
+            group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
+            pid_m = first_pid_m + (tile_id % group_size_m)
+            pid_n = (tile_id % num_pid_in_group) // group_size_m
+
+            offs_am = pid_m * BLOCK_M
+            offs_bn = pid_n * BLOCK_N
+
+            if N_LOCAL_SLABS == 1:
+                res = tl.full((BLOCK_M, BLOCK_N), -0.0, dtype=tl.float32)
+                for ki in tl.range(0, SLAB_TILES, warp_specialize=WARP_SPECIALIZE):
+                    offs_k = ki * BLOCK_K
+                    a = a_desc.load([offs_am, offs_k])
+                    b = b_desc.load([offs_bn, offs_k])
+                    res = tl.dot(a, b.T, res)
+            elif N_LOCAL_SLABS == 2:
+                s0 = tl.full((BLOCK_M, BLOCK_N), -0.0, dtype=tl.float32)
+                for ki in tl.range(0, SLAB_TILES, warp_specialize=WARP_SPECIALIZE):
+                    offs_k = ki * BLOCK_K
+                    a = a_desc.load([offs_am, offs_k])
+                    b = b_desc.load([offs_bn, offs_k])
+                    s0 = tl.dot(a, b.T, s0)
+                s1 = tl.full((BLOCK_M, BLOCK_N), -0.0, dtype=tl.float32)
+                for ki in tl.range(SLAB_TILES, 2 * SLAB_TILES, warp_specialize=WARP_SPECIALIZE):
+                    offs_k = ki * BLOCK_K
+                    a = a_desc.load([offs_am, offs_k])
+                    b = b_desc.load([offs_bn, offs_k])
+                    s1 = tl.dot(a, b.T, s1)
+                res = _fadd_rn(s0, s1)
+            elif N_LOCAL_SLABS == 4:
+                res = tl.full((BLOCK_M, BLOCK_N), -0.0, dtype=tl.float32)
+                for pair in range(2):
+                    pr = tl.full((BLOCK_M, BLOCK_N), -0.0, dtype=tl.float32)
+                    for sub in range(2):
+                        s = pair * 2 + sub
+                        sa = tl.full((BLOCK_M, BLOCK_N), -0.0, dtype=tl.float32)
+                        for ki in range(s * SLAB_TILES, (s + 1) * SLAB_TILES):
+                            offs_k = ki * BLOCK_K
+                            a = a_desc.load([offs_am, offs_k])
+                            b = b_desc.load([offs_bn, offs_k])
+                            sa = tl.dot(a, b.T, sa)
+                        pr = _fadd_rn(pr, sa)
+                    res = _fadd_rn(res, pr)
+            else:
+                res = tl.full((BLOCK_M, BLOCK_N), -0.0, dtype=tl.float32)
+                for half in range(2):
+                    qh = tl.full((BLOCK_M, BLOCK_N), -0.0, dtype=tl.float32)
+                    for pair in range(2):
+                        pr = tl.full((BLOCK_M, BLOCK_N), -0.0, dtype=tl.float32)
+                        for sub in range(2):
+                            s = half * 4 + pair * 2 + sub
+                            sa = tl.full((BLOCK_M, BLOCK_N), -0.0, dtype=tl.float32)
+                            for ki in range(s * SLAB_TILES, (s + 1) * SLAB_TILES):
+                                offs_k = ki * BLOCK_K
+                                a = a_desc.load([offs_am, offs_k])
+                                b = b_desc.load([offs_bn, offs_k])
+                                sa = tl.dot(a, b.T, sa)
+                            pr = _fadd_rn(pr, sa)
+                        qh = _fadd_rn(qh, pr)
+                    res = _fadd_rn(res, qh)
+
+            if HAS_BIAS:
+                offs_n = offs_bn + tl.arange(0, BLOCK_N)
+                bias = tl.load(bias_ptr + offs_n, mask=offs_n < N, other=0.0).to(tl.float32)
+                res = _fadd_rn(res, bias[None, :])
+
+            if EPILOGUE_SUBTILE:
+                acc_r = tl.reshape(res, (BLOCK_M, 2, BLOCK_N // 2))
+                acc_r = tl.permute(acc_r, (0, 2, 1))
+                acc0, acc1 = tl.split(acc_r)
+                if OUT_MODE == 1:
+                    c_desc.store([offs_am, offs_bn], acc0.to(tl.bfloat16))
+                    c_desc.store([offs_am, offs_bn + BLOCK_N // 2], acc1.to(tl.bfloat16))
+                elif OUT_MODE == 2:
+                    c_desc.store([offs_am, offs_bn], acc0.to(tl.float16))
+                    c_desc.store([offs_am, offs_bn + BLOCK_N // 2], acc1.to(tl.float16))
+                else:
+                    c_desc.store([offs_am, offs_bn], acc0)
+                    c_desc.store([offs_am, offs_bn + BLOCK_N // 2], acc1)
+            elif OUT_MODE == 1:
+                c_desc.store([offs_am, offs_bn], res.to(tl.bfloat16))
+            elif OUT_MODE == 2:
+                c_desc.store([offs_am, offs_bn], res.to(tl.float16))
+            else:
+                c_desc.store([offs_am, offs_bn], res)
+
+    @triton.jit
+    def _tp_causal_attn_kernel(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        out_ptr,
+        T_q,
+        T_kv,
+        pos_start,
+        gqa_ratio,
+        sm_scale,
+        stride_qb,
+        stride_qt,
+        stride_qh,
+        stride_qd,
+        stride_kb,
+        stride_kt,
+        stride_kh,
+        stride_kd,
+        stride_vb,
+        stride_vt,
+        stride_vh,
+        stride_vd,
+        stride_ob,
+        stride_ot,
+        stride_oh,
+        stride_od,
+        BLOCK_KV: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        D_H: tl.constexpr,
+        OUT_MODE: tl.constexpr,  # 0: fp32, 1: bf16, 2: fp16
+    ):
+        """Per-(batch, head, query_pos) exact FP32 online-softmax causal GQA kernel."""
+        pid_bh = tl.program_id(0)
+        t_q = tl.program_id(1)
+        H_q = tl.num_programs(2)
+        h_q = tl.program_id(2)
+        b_idx = pid_bh
+        _ = H_q
+        h_kv = h_q // gqa_ratio
+
+        d_offs = tl.arange(0, BLOCK_D)
+        d_mask = d_offs < D_H
+        q_ptrs = q_ptr + b_idx * stride_qb + t_q * stride_qt + h_q * stride_qh + d_offs * stride_qd
+        q_vec = tl.load(q_ptrs, mask=d_mask, other=0.0).to(tl.float32)
+
+        max_pos = pos_start + t_q
+        m_i = -1.0e30
+        l_i = 0.0
+        acc = tl.zeros([BLOCK_D], dtype=tl.float32)
+
+        kv_offs = tl.arange(0, BLOCK_KV)
+        for k0 in range(0, T_kv, BLOCK_KV):
+            if k0 <= max_pos:
+                k_idx = k0 + kv_offs
+                k_valid = k_idx <= tl.minimum(max_pos, T_kv - 1)
+                kv_mask = k_valid[:, None] & d_mask[None, :]
+                k_ptrs = k_ptr + b_idx * stride_kb + k_idx[:, None] * stride_kt + h_kv * stride_kh + d_offs[None, :] * stride_kd
+                v_ptrs = v_ptr + b_idx * stride_vb + k_idx[:, None] * stride_vt + h_kv * stride_vh + d_offs[None, :] * stride_vd
+                k_tile = tl.load(k_ptrs, mask=kv_mask, other=0.0).to(tl.float32)
+                v_tile = tl.load(v_ptrs, mask=kv_mask, other=0.0).to(tl.float32)
+
+                scores = tl.sum(k_tile * q_vec[None, :], axis=1) * sm_scale
+                scores = tl.where(k_valid, scores, -1.0e30)
+                m_blk = tl.max(scores, axis=0)
+                m_new = tl.maximum(m_i, m_blk)
+                alpha = libdevice.exp(m_i - m_new)
+                p = tl.where(k_valid, libdevice.exp(scores - m_new), 0.0)
+                l_i = l_i * alpha + tl.sum(p, axis=0)
+                acc = acc * alpha + tl.sum(p[:, None] * v_tile, axis=0)
+                m_i = m_new
+
+        out_vec = acc / tl.maximum(l_i, 1.0e-30)
+        o_ptrs = out_ptr + b_idx * stride_ob + t_q * stride_ot + h_q * stride_oh + d_offs * stride_od
+        if OUT_MODE == 1:
+            tl.store(o_ptrs, out_vec.to(tl.bfloat16), mask=d_mask)
+        elif OUT_MODE == 2:
+            tl.store(o_ptrs, out_vec.to(tl.float16), mask=d_mask)
+        else:
+            tl.store(o_ptrs, out_vec, mask=d_mask)
 
 
 def _try_get_cuda_ops():
@@ -47,6 +344,207 @@ def _try_get_cuda_ops():
         return None
 
 
+def _select_tp_ldg_tile(M: int, N: int, use_ieee_fp32: bool) -> tuple[int, int, int, int, int]:
+    """Select `(BM, BN, num_warps, num_stages, evict_b)` strictly inside `AtomClass_0`."""
+    if use_ieee_fp32:
+        bm = 16 if M <= 32 else 64
+        bn = 32 if N <= 512 else 64
+        return bm, bn, 4, 2, 1 if M <= 32 else 0
+    if M <= 16:
+        if N <= 512:
+            return 16, 16, 4, 3, 1
+        if N <= 2048:
+            return 16, 32, 4, 4, 1
+        if N <= 8192:
+            return 16, 64, 4, 4, 1
+        return 16, 128, 4, 3, 1
+    if M <= 32:
+        if N <= 1024:
+            return 32, 32, 4, 4, 1
+        return 32, 64, 4, 4, 1
+    if M <= 64:
+        return (64, 64, 4, 3, 0) if N <= 1024 else (64, 128, 4, 4, 0)
+    return (128, 128, 8, 3, 0) if N <= 4096 else (128, 256, 8, 3, 0)
+
+
+def _dtype_out_mode(dtype: torch.dtype) -> int:
+    if dtype == torch.bfloat16:
+        return 1
+    if dtype == torch.float16:
+        return 2
+    return 0
+
+
+def _tp_slab_bfly_gemm(
+    a: torch.Tensor,
+    w_nk: torch.Tensor,
+    n_local_slabs: int,
+    out_dtype: torch.dtype,
+    bias: torch.Tensor | None = None,
+    block_k: int = CANONICAL_BK,
+) -> torch.Tensor:
+    """
+    Compute `n_local_slabs` canonical K-slabs of `a @ w_nk.t()` and fold via the
+    depth-`log2(n_local_slabs)` IEEE `.rn` binary butterfly tree into `out_dtype`.
+
+    On CUDA, executes in 1 launch (Host-TMA persistent butterfly for `M >= 64`, or
+    `n_local_slabs == 1` LDG) or 1 2D slab launch + 1 L2 butterfly fold (`M < 64`,
+    `n_local_slabs > 1`), with zero input slicing copies.
+    """
+    M, K_shard = a.shape
+    N, K2 = w_nk.shape
+    assert K_shard == K2, f"Shape mismatch: a={a.shape}, w_nk={w_nk.shape}"
+    assert K_shard % n_local_slabs == 0, f"K_shard={K_shard} not divisible by n_local_slabs={n_local_slabs}"
+    k_slab = K_shard // n_local_slabs
+
+    if M == 0 or N == 0:
+        return torch.empty((M, N), device=a.device, dtype=out_dtype)
+
+    can_gpu_fast = (
+        HAS_TRITON
+        and a.is_cuda
+        and a.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and not (
+            torch.is_grad_enabled()
+            and (a.requires_grad or w_nk.requires_grad or (bias is not None and bias.requires_grad))
+        )
+    )
+    if can_gpu_fast:
+        fio_ops = _try_get_cuda_ops()
+        if fio_ops is not None and not _is_stream_capturing():
+            fio_ops.init_fleet_invariant_ops(a.device)
+
+        sm_num, num_sms = _get_dev_meta(a.device)
+        use_ieee_fp32 = a.dtype == torch.float32
+        out_mode = _dtype_out_mode(out_dtype)
+        has_bias = bias is not None
+
+        tma_ok = (
+            (not use_ieee_fp32)
+            and sm_num >= 90
+            and HAS_HOST_TMA
+            and a.is_contiguous()
+            and w_nk.is_contiguous()
+            and (k_slab % block_k == 0)
+            and (K_shard % 8 == 0)
+            and (N % 8 == 0)
+            and M >= 64
+            and N >= 128
+            and n_local_slabs in (1, 2, 4, 8)
+        )
+        if tma_ok:
+            out = torch.empty((M, N), device=a.device, dtype=out_dtype)
+            if out.data_ptr() % 16 == 0:
+                slab_tiles = k_slab // block_k
+                bm = 128
+                bn = 256 if (n_local_slabs == 1 and N >= 256) else (64 if (sm_num >= 100 and n_local_slabs >= 8) else 128)
+                epi = n_local_slabs == 1 and bn == 256 and (N % 256 == 0)
+                ws_flag = n_local_slabs <= 2
+                ns = 3 if bn == 256 else 4
+                ad = TensorDescriptor.from_tensor(a, [bm, block_k])
+                bd = TensorDescriptor.from_tensor(w_nk, [bn, block_k])
+                cd = TensorDescriptor.from_tensor(out, [bm, bn // 2] if epi else [bm, bn])
+                grid = (min(num_sms, ((M + bm - 1) // bm) * ((N + bn - 1) // bn)),)
+                _tp_tma_bfly_gemm_kernel[grid](
+                    ad,
+                    bd,
+                    cd,
+                    bias if bias is not None else out,
+                    M,
+                    N,
+                    SLAB_TILES=slab_tiles,
+                    N_LOCAL_SLABS=n_local_slabs,
+                    BLOCK_M=bm,
+                    BLOCK_N=bn,
+                    BLOCK_K=block_k,
+                    GROUP_M=8,
+                    NUM_SMS=num_sms,
+                    WARP_SPECIALIZE=ws_flag,
+                    EPILOGUE_SUBTILE=epi,
+                    HAS_BIAS=has_bias,
+                    OUT_MODE=out_mode,
+                    num_warps=8,
+                    num_stages=ns,
+                )
+                return out
+
+        bm, bn, nw, ns, evict_b = _select_tp_ldg_tile(M, N, use_ieee_fp32)
+        b_view = w_nk.t()
+        b_k_contig = w_nk.is_contiguous()
+        grid_2d = (((M + bm - 1) // bm) * ((N + bn - 1) // bn), n_local_slabs)
+
+        if n_local_slabs == 1:
+            out = torch.empty((M, N), device=a.device, dtype=out_dtype)
+            _tp_slab_gemm_kernel[grid_2d](
+                a,
+                b_view,
+                out,
+                bias if bias is not None else out,
+                M,
+                N,
+                k_slab,
+                a.stride(0),
+                a.stride(1),
+                b_view.stride(0),
+                b_view.stride(1),
+                0,
+                out.stride(0),
+                out.stride(1),
+                BLOCK_M=bm,
+                BLOCK_N=bn,
+                BLOCK_K=block_k,
+                GROUP_M=4,
+                EVICT_B=evict_b,
+                B_K_CONTIG=b_k_contig,
+                HAS_BIAS=has_bias,
+                USE_IEEE_FP32=use_ieee_fp32,
+                OUT_MODE=out_mode,
+                num_warps=nw,
+                num_stages=ns,
+            )
+            return out
+
+        ws = torch.empty((n_local_slabs, M, N), device=a.device, dtype=torch.float32)
+        _tp_slab_gemm_kernel[grid_2d](
+            a,
+            b_view,
+            ws,
+            ws,
+            M,
+            N,
+            k_slab,
+            a.stride(0),
+            a.stride(1),
+            b_view.stride(0),
+            b_view.stride(1),
+            ws.stride(0),
+            ws.stride(1),
+            ws.stride(2),
+            BLOCK_M=bm,
+            BLOCK_N=bn,
+            BLOCK_K=block_k,
+            GROUP_M=4,
+            EVICT_B=evict_b,
+            B_K_CONTIG=b_k_contig,
+            HAS_BIAS=False,
+            USE_IEEE_FP32=use_ieee_fp32,
+            OUT_MODE=0,
+            num_warps=nw,
+            num_stages=ns,
+        )
+        folded = canonical_butterfly_fold_slabs(ws, out_dtype=torch.float32 if has_bias else out_dtype)
+        if bias is not None:
+            folded = (folded + bias.float()).to(out_dtype)
+        return folded
+
+    # Deterministic CPU / autograd fallback
+    slabs = _exact_slab_matmul_fp32(a, w_nk, n_local_slabs=n_local_slabs, block_k=block_k)
+    folded_cpu = canonical_butterfly_fold_slabs(slabs, out_dtype=torch.float32)
+    if bias is not None:
+        folded_cpu = folded_cpu + bias.float()
+    return folded_cpu.to(out_dtype)
+
+
 def _exact_slab_matmul_fp32(
     a: torch.Tensor,
     w_nk: torch.Tensor,
@@ -56,12 +554,6 @@ def _exact_slab_matmul_fp32(
     """
     Compute ``n_local_slabs`` independent canonical K-slabs of ``a @ w_nk.t()``
     in FP32, returning shape ``(n_local_slabs, M, N)``.
-
-    On CUDA, dispatches each slab to ``fleet_invariant_ops.ops.batch_invariant_mm``
-    when available (fixed-BK single-accumulator GEMM inside
-    ``AtomClass_0_8cea8979b119``). On CPU, accumulates each fixed-``block_k`` tile
-    in strict deterministic order inside FP32 so ``TP=1 == TP=2 == TP=4 == TP=8``
-    is bit-for-bit identical without a GPU.
     """
     M, K_shard = a.shape
     N, K2 = w_nk.shape
@@ -69,29 +561,56 @@ def _exact_slab_matmul_fp32(
     assert K_shard % n_local_slabs == 0, f"K_shard={K_shard} not divisible by n_local_slabs={n_local_slabs}"
     k_slab = K_shard // n_local_slabs
 
-    fio_ops = _try_get_cuda_ops() if a.is_cuda else None
-    slabs = torch.empty((n_local_slabs, M, N), device=a.device, dtype=torch.float32)
-
-    if fio_ops is not None and hasattr(fio_ops, "batch_invariant_mm"):
-        wt = w_nk.t()
-        for s in range(n_local_slabs):
-            lo = s * k_slab
-            hi = lo + k_slab
-            slabs[s] = fio_ops.batch_invariant_mm(a[:, lo:hi], wt[lo:hi, :]).float()
+    if (
+        HAS_TRITON
+        and a.is_cuda
+        and a.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and not (a.requires_grad or w_nk.requires_grad)
+    ):
+        use_ieee_fp32 = a.dtype == torch.float32
+        bm, bn, nw, ns, evict_b = _select_tp_ldg_tile(M, N, use_ieee_fp32)
+        b_view = w_nk.t()
+        slabs = torch.empty((n_local_slabs, M, N), device=a.device, dtype=torch.float32)
+        grid_2d = (((M + bm - 1) // bm) * ((N + bn - 1) // bn), n_local_slabs)
+        _tp_slab_gemm_kernel[grid_2d](
+            a,
+            b_view,
+            slabs,
+            slabs,
+            M,
+            N,
+            k_slab,
+            a.stride(0),
+            a.stride(1),
+            b_view.stride(0),
+            b_view.stride(1),
+            slabs.stride(0),
+            slabs.stride(1),
+            slabs.stride(2),
+            BLOCK_M=bm,
+            BLOCK_N=bn,
+            BLOCK_K=block_k,
+            GROUP_M=4,
+            EVICT_B=evict_b,
+            B_K_CONTIG=w_nk.is_contiguous(),
+            HAS_BIAS=False,
+            USE_IEEE_FP32=use_ieee_fp32,
+            OUT_MODE=0,
+            num_warps=nw,
+            num_stages=ns,
+        )
         return slabs
 
-    # Bit-exact CPU / fallback slab-reset accumulation (chunked by fixed `bk`
-    # so slab boundaries and per-element accumulation order match exactly across TP).
     a_f32 = a.float()
     w_f32 = w_nk.float()
     bk = min(block_k, k_slab)
+    slabs = torch.empty((n_local_slabs, M, N), device=a.device, dtype=torch.float32)
     for s in range(n_local_slabs):
         lo = s * k_slab
         hi = lo + k_slab
         acc = torch.zeros((M, N), device=a.device, dtype=torch.float32)
         for k0 in range(lo, hi, bk):
             k1 = min(k0 + bk, hi)
-            # Fixed-order inner tile dot (strictly independent of M / batch size!)
             for kk in range(k0, k1):
                 acc = acc + a_f32[:, kk : kk + 1] * w_f32[:, kk : kk + 1].t()
         slabs[s] = acc
@@ -114,7 +633,6 @@ class CanonicalRMSNorm(nn.Module):
                 return fio_ops.batch_invariant_rmsnorm(x, self.weight, eps=self.eps)
         x_f32 = x.float()
         w_f32 = self.weight.float()
-        # Strict row-wise FP32 sum (batch-independent)
         sq_sum = (x_f32 * x_f32).sum(dim=-1, keepdim=True)
         inv_rms = 1.0 / torch.sqrt(sq_sum / float(self.dim) + self.eps)
         return (x_f32 * inv_rms * w_f32).to(x.dtype)
@@ -168,11 +686,15 @@ class ColumnParallelLinear(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig_shape = x.shape
         x2 = x.contiguous().view(-1, self.in_features)
-        slabs = _exact_slab_matmul_fp32(x2, self.weight, n_local_slabs=1, block_k=self.block_k)
-        out = slabs[0]
-        if self.bias is not None:
-            out = out + self.bias.float()
-        return out.to(x.dtype).view(*orig_shape[:-1], self.out_features_per_partition)
+        out = _tp_slab_bfly_gemm(
+            x2,
+            self.weight,
+            n_local_slabs=1,
+            out_dtype=x.dtype,
+            bias=self.bias,
+            block_k=self.block_k,
+        )
+        return out.view(*orig_shape[:-1], self.out_features_per_partition)
 
 
 class RowParallelLinear(nn.Module):
@@ -186,7 +708,7 @@ class RowParallelLinear(nn.Module):
     :func:`canonical_nvlink_butterfly_allreduce_fp32`.
 
     Guarantees **0.0 ULP** bitwise equality across ``TP in {1, 2, 4, 8, ...}``
-    dividing ``n_slabs_global``!
+    dividing ``n_slabs_global``.
     """
 
     def __init__(
@@ -242,13 +764,14 @@ class RowParallelLinear(nn.Module):
         """Compute local canonical butterfly-folded FP32 partial before inter-rank AllReduce."""
         orig_shape = x_shard.shape
         x2 = x_shard.contiguous().view(-1, self.in_features_per_partition)
-        slabs = _exact_slab_matmul_fp32(
+        folded = _tp_slab_bfly_gemm(
             x2,
             self.weight,
             n_local_slabs=self.n_local_slabs,
+            out_dtype=torch.float32,
+            bias=None,
             block_k=self.block_k,
         )
-        folded = canonical_butterfly_fold_slabs(slabs, out_dtype=torch.float32)
         return folded.view(*orig_shape[:-1], self.out_features)
 
     def reduce_partial(
@@ -277,6 +800,18 @@ class RowParallelLinear(nn.Module):
         x_shard: torch.Tensor,
         skip_allreduce: bool = False,
     ) -> torch.Tensor:
+        if (skip_allreduce is False) and (self.tp_size == 1):
+            orig_shape = x_shard.shape
+            x2 = x_shard.contiguous().view(-1, self.in_features_per_partition)
+            out = _tp_slab_bfly_gemm(
+                x2,
+                self.weight,
+                n_local_slabs=self.n_local_slabs,
+                out_dtype=x_shard.dtype,
+                bias=self.bias,
+                block_k=self.block_k,
+            )
+            return out.view(*orig_shape[:-1], self.out_features)
         partial_f32 = self.forward_local_partial_fp32(x_shard)
         return self.reduce_partial(partial_f32, out_dtype=x_shard.dtype, skip_allreduce=skip_allreduce)
 
@@ -371,31 +906,73 @@ class CanonicalTPTransformerBlock(nn.Module):
         q: torch.Tensor,
         k: torch.Tensor,
         v: torch.Tensor,
+        pos_start: int = 0,
     ) -> torch.Tensor:
         """
         Strict per-query, per-head causal attention in FP32 (independent of batch size
         and TP rank since attention heads are completely uncoupled across shards).
         """
-        B, T, H_q, D_h = q.shape
+        B, T_q, H_q, D_h = q.shape
+        T_kv = k.shape[1]
+        scale = 1.0 / math.sqrt(D_h)
+
+        if HAS_TRITON and q.is_cuda and not (q.requires_grad or k.requires_grad or v.requires_grad):
+            out = torch.empty_like(q)
+            block_d = 1 << (D_h - 1).bit_length() if D_h > 1 else 1
+            block_d = max(16, block_d)
+            _tp_causal_attn_kernel[(B, T_q, H_q)](
+                q,
+                k,
+                v,
+                out,
+                T_q,
+                T_kv,
+                pos_start,
+                self.gqa_ratio,
+                scale,
+                q.stride(0),
+                q.stride(1),
+                q.stride(2),
+                q.stride(3),
+                k.stride(0),
+                k.stride(1),
+                k.stride(2),
+                k.stride(3),
+                v.stride(0),
+                v.stride(1),
+                v.stride(2),
+                v.stride(3),
+                out.stride(0),
+                out.stride(1),
+                out.stride(2),
+                out.stride(3),
+                BLOCK_KV=32,
+                BLOCK_D=block_d,
+                D_H=D_h,
+                OUT_MODE=_dtype_out_mode(q.dtype),
+                num_warps=4,
+            )
+            return out
+
         qf = q.float()
         kf = k.float()
         vf = v.float()
-        scale = 1.0 / math.sqrt(D_h)
-        out = torch.empty_like(qf)
+        out_cpu = torch.empty_like(qf)
 
         for b in range(B):
             for h in range(H_q):
                 h_kv = h // self.gqa_ratio
-                for t in range(T):
-                    q_vec = qf[b, t, h]  # [D_h]
-                    k_ctx = kf[b, : t + 1, h_kv]  # [t+1, D_h]
-                    v_ctx = vf[b, : t + 1, h_kv]  # [t+1, D_h]
+                for t in range(T_q):
+                    end_pos = min(T_kv, pos_start + t + 1)
+                    q_vec = qf[b, t, h]
+                    k_ctx = kf[b, :end_pos, h_kv]
+                    v_ctx = vf[b, :end_pos, h_kv]
                     scores = (k_ctx * q_vec[None, :]).sum(dim=-1) * scale
                     m = scores.max()
                     p = torch.exp(scores - m)
                     l_sum = p.sum()
-                    out[b, t, h] = (p[:, None] * v_ctx).sum(dim=0) / l_sum
-        return out.to(q.dtype)
+                    out_cpu[b, t, h] = (p[:, None] * v_ctx).sum(dim=0) / l_sum
+        return out_cpu.to(q.dtype)
 
     def forward_attention_partial_fp32(self, x: torch.Tensor) -> torch.Tensor:
         B, T, _ = x.shape
@@ -414,6 +991,20 @@ class CanonicalTPTransformerBlock(nn.Module):
         return self.wdown.forward_local_partial_fp32(act)
 
     def forward(self, x: torch.Tensor, skip_allreduce: bool = False) -> torch.Tensor:
+        if (skip_allreduce is False) and (self.tp_size == 1):
+            B, T, _ = x.shape
+            h = self.norm1(x)
+            q = self.wq(h).view(B, T, self.n_heads_local, self.head_dim)
+            k = self.wk(h).view(B, T, self.n_kv_heads_local, self.head_dim)
+            v = self.wv(h).view(B, T, self.n_kv_heads_local, self.head_dim)
+            attn = self._canonical_causal_attention(q, k, v).reshape(B, T, self.n_heads_local * self.head_dim)
+            x = x + self.wo(attn)
+            h2 = self.norm2(x)
+            gate = self.wgate(h2).float()
+            up = self.wup(h2).float()
+            act = (F.silu(gate) * up).to(x.dtype)
+            return x + self.wdown(act)
+
         o_part = self.forward_attention_partial_fp32(x)
         x = x + self.wo.reduce_partial(o_part, out_dtype=x.dtype, skip_allreduce=skip_allreduce)
         d_part = self.forward_ffn_partial_fp32(x)

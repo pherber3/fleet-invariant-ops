@@ -434,7 +434,7 @@ def batch_invariant_mean(
 ) -> torch.Tensor:
     """Batch- and fleet-invariant `torch.mean(x, dim=dim, keepdim=keepdim, dtype=dtype)`."""
     out_dtype = dtype if dtype is not None else x.dtype
-    if dim is None:
+    if dim is None or (not isinstance(dim, int) and len(dim) == 0):
         dims = list(range(x.ndim))
     elif isinstance(dim, int):
         dims = [dim if dim >= 0 else x.ndim + dim]
@@ -513,6 +513,15 @@ def batch_invariant_rmsnorm(
     return _rmsnorm_forward_2d(x_2d, w_1d, eps_val).reshape(orig_shape)
 
 
+def batch_invariant_softmax(
+    x: torch.Tensor, dim: int = -1, half_to_float: bool = False
+) -> torch.Tensor:
+    """Batch- and fleet-invariant `softmax(x, dim=dim)` via FP32 canonical `log_softmax`."""
+    out_dtype = torch.float32 if half_to_float else x.dtype
+    lsm_f32 = batch_invariant_log_softmax(x, dim=dim, half_to_float=True)
+    return torch.exp(lsm_f32).to(out_dtype)
+
+
 __all__ = [
     "_BatchInvariantRMSNormFn",
     "_cpu_canonical_log_softmax",
@@ -521,4 +530,5 @@ __all__ = [
     "batch_invariant_log_softmax",
     "batch_invariant_mean",
     "batch_invariant_rmsnorm",
+    "batch_invariant_softmax",
 ]

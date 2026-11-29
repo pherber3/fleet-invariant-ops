@@ -1,0 +1,172 @@
+{
+  "model": "Qwen/Qwen3-8B",
+  "cross_chip_feynman_step0_sha256_identical": true,
+  "serving_h100": {
+    "tag": "h100",
+    "device_name": "NVIDIA H100 80GB HBM3",
+    "compute_capability": "sm_90",
+    "model": "Qwen/Qwen3-8B",
+    "serving": {
+      "stock": {
+        "stack": "stock",
+        "num_requests": 128,
+        "total_generated_tokens": 12735,
+        "wall_seconds": 11.13,
+        "output_tok_per_s": 1144.2,
+        "num_feynman_probes": 16,
+        "unique_completions_including_solo": 3,
+        "step0_logit_bf16_bit_flips_vs_solo": 2358167,
+        "sample_feynman_text": "Richard Feynman (1918\u20131988) was an American theoretical physicist, Nobel laureate, and one of the most celebrated scientists of the 20th century. He is widely regarded as one of the greatest physicists of all time, known",
+        "solo_logits0_sha256": "3d9bc70b2224cb0b8d517febb4c45cc07efbfc76590eea867e96463aedf92907"
+      },
+      "tml": {
+        "stack": "tml",
+        "num_requests": 128,
+        "total_generated_tokens": 12735,
+        "wall_seconds": 21.544,
+        "output_tok_per_s": 591.12,
+        "num_feynman_probes": 16,
+        "unique_completions_including_solo": 1,
+        "step0_logit_bf16_bit_flips_vs_solo": 0,
+        "sample_feynman_text": "Richard Feynman (1918\u20131988) was an American theoretical physicist, Nobel laureate, and one of the most influential and celebrated scientists of the 20th century. He is best known for his work in quantum mechanics, partic",
+        "solo_logits0_sha256": "a666f8b4b59b7635cce7141a04a57567b7f19ec141ad2fd7a4017b78d436e0ef"
+      },
+      "ours": {
+        "stack": "ours",
+        "num_requests": 128,
+        "total_generated_tokens": 12735,
+        "wall_seconds": 16.307,
+        "output_tok_per_s": 780.96,
+        "num_feynman_probes": 16,
+        "unique_completions_including_solo": 1,
+        "step0_logit_bf16_bit_flips_vs_solo": 0,
+        "sample_feynman_text": "Richard Feynman (1918\u20131988) was an American theoretical physicist, Nobel laureate, and one of the most celebrated scientists of the 20th century. He is widely regarded as one of the greatest physicists of all time, known",
+        "solo_logits0_sha256": "2f3757c6a6e830dd1b9b24ce5355b061b51dbfe1c42ba915b2e99f5f949c544c"
+      },
+      "summary_ratios": {
+        "tml_slowdown_vs_stock": 1.936,
+        "ours_slowdown_vs_stock": 1.465,
+        "ours_pct_of_stock_throughput": 68.3,
+        "ours_speedup_vs_tml": 1.321
+      }
+    }
+  },
+  "serving_b200": {
+    "tag": "b200",
+    "device_name": "NVIDIA B200",
+    "compute_capability": "sm_100",
+    "model": "Qwen/Qwen3-8B",
+    "serving": {
+      "stock": {
+        "stack": "stock",
+        "num_requests": 128,
+        "total_generated_tokens": 12735,
+        "wall_seconds": 3.556,
+        "output_tok_per_s": 3580.86,
+        "num_feynman_probes": 16,
+        "unique_completions_including_solo": 5,
+        "step0_logit_bf16_bit_flips_vs_solo": 0,
+        "sample_feynman_text": "Richard Feynman (1918\u20131988) was an American theoretical physicist, Nobel laureate, and one of the most celebrated scientists of the 20th century. He is best known for his work in quantum mechanics, particularly for devel",
+        "solo_logits0_sha256": "e804a6671871cc238f142981132cda22050e26c62126b798812ce24d7243b700"
+      },
+      "tml": {
+        "stack": "tml",
+        "num_requests": 128,
+        "total_generated_tokens": 12735,
+        "wall_seconds": 8.265,
+        "output_tok_per_s": 1540.91,
+        "num_feynman_probes": 16,
+        "unique_completions_including_solo": 1,
+        "step0_logit_bf16_bit_flips_vs_solo": 0,
+        "sample_feynman_text": "Richard Feynman (1918\u20131988) was an American theoretical physicist, Nobel laureate, and one of the most influential and celebrated scientists of the 20th century. He is best known for his work in quantum mechanics, partic",
+        "solo_logits0_sha256": "a666f8b4b59b7635cce7141a04a57567b7f19ec141ad2fd7a4017b78d436e0ef"
+      },
+      "ours": {
+        "stack": "ours",
+        "num_requests": 128,
+        "total_generated_tokens": 12735,
+        "wall_seconds": 4.734,
+        "output_tok_per_s": 2690.14,
+        "num_feynman_probes": 16,
+        "unique_completions_including_solo": 1,
+        "step0_logit_bf16_bit_flips_vs_solo": 0,
+        "sample_feynman_text": "Richard Feynman (1918\u20131988) was an American theoretical physicist, Nobel laureate, and one of the most celebrated scientists of the 20th century. He is widely regarded as one of the greatest physicists of all time, known",
+        "solo_logits0_sha256": "2f3757c6a6e830dd1b9b24ce5355b061b51dbfe1c42ba915b2e99f5f949c544c"
+      },
+      "summary_ratios": {
+        "tml_slowdown_vs_stock": 2.324,
+        "ours_slowdown_vs_stock": 1.331,
+        "ours_pct_of_stock_throughput": 75.1,
+        "ours_speedup_vs_tml": 1.746
+      }
+    }
+  },
+  "crossfleet_rl_h100_tp2_to_b200_tp1": {
+    "stock": {
+      "rollout_sampler": "2x NVIDIA H100 (sm_90, TP=2, B=8 decode)",
+      "prefill_trainer": "1x NVIDIA B200 (sm_100a, TP=1, batched prefill)",
+      "total_trajectory_tokens": 512,
+      "vocab_size": 151936,
+      "total_logprobs_hashed": 77791232,
+      "full_77M_fp32_sha256_identical": false,
+      "full_77M_bf16_sha256_identical": false,
+      "h100_tp2_full_fp32_sha256": "1378f51f60de0dca3df681e28cd14c7c4f8ab7cad4ded620eed967d965c7bcaa",
+      "b200_tp1_full_fp32_sha256": "02c21ec6f836af12ba543b4b81c96d17a1df8b24c86db16b9567370d40993ad0",
+      "chosen_token_fp32_bit_flips": 286,
+      "argmax_token_mismatches": 4,
+      "slice_64x151936_fp32_bit_flips": 9089570,
+      "slice_64x151936_bf16_bit_flips": 5069607,
+      "slice_total_elements": 9723904,
+      "mean_kl_sampler_trainer": 0.0003289295709691942,
+      "max_kl_sampler_trainer": 0.006826341152191162,
+      "max_abs_delta_chosen_logprob": 0.13279229402542114,
+      "min_is_ratio": 0.8756469488143921,
+      "max_is_ratio": 1.1240081787109375,
+      "max_abs_is_ratio_err": 0.12435305118560791
+    },
+    "tml": {
+      "rollout_sampler": "2x NVIDIA H100 (sm_90, TP=2, B=8 decode)",
+      "prefill_trainer": "1x NVIDIA B200 (sm_100a, TP=1, batched prefill)",
+      "total_trajectory_tokens": 512,
+      "vocab_size": 151936,
+      "total_logprobs_hashed": 77791232,
+      "full_77M_fp32_sha256_identical": false,
+      "full_77M_bf16_sha256_identical": false,
+      "h100_tp2_full_fp32_sha256": "0827e582b15391bd4ba2265800253def461881d6a4e1f393eb95eeaf32e9c96b",
+      "b200_tp1_full_fp32_sha256": "09ad43d77e21db1346f8e56bbca6e258925514f388787a6f5b8db882920b0c24",
+      "chosen_token_fp32_bit_flips": 295,
+      "argmax_token_mismatches": 0,
+      "slice_64x151936_fp32_bit_flips": 9265858,
+      "slice_64x151936_bf16_bit_flips": 5483701,
+      "slice_total_elements": 9723904,
+      "mean_kl_sampler_trainer": 0.0006671842420473695,
+      "max_kl_sampler_trainer": 0.008546209894120693,
+      "max_abs_delta_chosen_logprob": 0.10194069147109985,
+      "min_is_ratio": 0.9169111251831055,
+      "max_is_ratio": 1.1073178052902222,
+      "max_abs_is_ratio_err": 0.10731780529022217
+    },
+    "ours": {
+      "rollout_sampler": "2x NVIDIA H100 (sm_90, TP=2, B=8 decode)",
+      "prefill_trainer": "1x NVIDIA B200 (sm_100a, TP=1, batched prefill)",
+      "total_trajectory_tokens": 512,
+      "vocab_size": 151936,
+      "total_logprobs_hashed": 77791232,
+      "full_77M_fp32_sha256_identical": true,
+      "full_77M_bf16_sha256_identical": true,
+      "h100_tp2_full_fp32_sha256": "d91f8a7a34818e19c08cffc092c5b9fc4f935375bb51cfcc4d050c21590a7e9a",
+      "b200_tp1_full_fp32_sha256": "d91f8a7a34818e19c08cffc092c5b9fc4f935375bb51cfcc4d050c21590a7e9a",
+      "chosen_token_fp32_bit_flips": 0,
+      "argmax_token_mismatches": 0,
+      "slice_64x151936_fp32_bit_flips": 0,
+      "slice_64x151936_bf16_bit_flips": 0,
+      "slice_total_elements": 9723904,
+      "mean_kl_sampler_trainer": 0.0,
+      "max_kl_sampler_trainer": 0.0,
+      "max_abs_delta_chosen_logprob": 0.0,
+      "min_is_ratio": 1.0,
+      "max_is_ratio": 1.0,
+      "max_abs_is_ratio_err": 0.0
+    }
+  }
+}

@@ -45,8 +45,8 @@ import torch.distributed as dist
 from .canonical_allreduce import canonical_nvlink_butterfly_allreduce_fp32
 
 MAX_BLOCKS: int = 128
-MAX_ONESHOT_BYTES: int = 16 * 1024 * 1024  # 16 MB FP32 (4,194,304 floats)
-ONESHOT_CROSSOVER_BYTES: int = 8 * 1024 * 1024  # Crossover above 8 MB
+MAX_ONESHOT_BYTES: int = 64 * 1024 * 1024  # 64 MB FP32 (16,777,216 floats; 1-shot <=2 MB, 2-shot <=64 MB)
+ONESHOT_CROSSOVER_BYTES: int = 64 * 1024 * 1024  # Full CUDA-IPC coverage up to 64 MB
 
 CUDA_SRC_PATH: Path = Path(__file__).resolve().parent.parent / "csrc" / "nvlink_oneshot_bfly.cu"
 CUDA_SRC: str = CUDA_SRC_PATH.read_text(encoding="utf-8")

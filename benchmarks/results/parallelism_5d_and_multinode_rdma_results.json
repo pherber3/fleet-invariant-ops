@@ -1,0 +1,313 @@
+{
+  "workspace_max_concurrent_gpus": 10,
+  "multinode_transport": "Modal i6pn=True private IPv6 inter-node container fabric + intra-node CUDA-IPC NVLinkOneShotButterfly (`@modal.clustered` requires full 8-GPU H100 nodes = 16 GPUs > 10-GPU workspace cap)",
+  "intra_node_4xh100_5d": {
+    "f2_multinode_equivalence": {
+      "checks": {
+        "1N_x_2G": true,
+        "1N_x_4G": true,
+        "1N_x_8G": true,
+        "2N_x_2G": true,
+        "2N_x_4G": true,
+        "2N_x_8G": true,
+        "4N_x_4G": true
+      },
+      "mean_verify_us": 55.39
+    },
+    "dp": {
+      "solo_vs_B128_stock_flips": 0,
+      "solo_vs_B128_ours_flips": 0,
+      "fsdp_sweep": [
+        {
+          "dp_fsdp": 1,
+          "local_batch": 128,
+          "stock_flips_vs_dp1": 0,
+          "ours_flips_vs_dp1": 0,
+          "ours_sha256": "6c313b597492a0fe02c6bebea1707ee5af49f6b5278a7d0f6c811c9a90e1422e"
+        },
+        {
+          "dp_fsdp": 2,
+          "local_batch": 64,
+          "stock_flips_vs_dp1": 0,
+          "ours_flips_vs_dp1": 0,
+          "ours_sha256": "6c313b597492a0fe02c6bebea1707ee5af49f6b5278a7d0f6c811c9a90e1422e"
+        },
+        {
+          "dp_fsdp": 4,
+          "local_batch": 32,
+          "stock_flips_vs_dp1": 0,
+          "ours_flips_vs_dp1": 0,
+          "ours_sha256": "6c313b597492a0fe02c6bebea1707ee5af49f6b5278a7d0f6c811c9a90e1422e"
+        }
+      ]
+    },
+    "pp": [
+      {
+        "pp": 1,
+        "microbatch": 8,
+        "stock_flips_vs_pp1_mb128": 0,
+        "ours_flips_vs_pp1_mb128": 0,
+        "ours_ms": 26.205,
+        "ours_sha256": "1749248314992ac489f090576df6dd95e4976afda216245306ead16c79cd3e8b"
+      },
+      {
+        "pp": 1,
+        "microbatch": 32,
+        "stock_flips_vs_pp1_mb128": 0,
+        "ours_flips_vs_pp1_mb128": 0,
+        "ours_ms": 7.671,
+        "ours_sha256": "1749248314992ac489f090576df6dd95e4976afda216245306ead16c79cd3e8b"
+      },
+      {
+        "pp": 1,
+        "microbatch": 128,
+        "stock_flips_vs_pp1_mb128": 0,
+        "ours_flips_vs_pp1_mb128": 0,
+        "ours_ms": 2.192,
+        "ours_sha256": "1749248314992ac489f090576df6dd95e4976afda216245306ead16c79cd3e8b"
+      },
+      {
+        "pp": 2,
+        "microbatch": 8,
+        "stock_flips_vs_pp1_mb128": 0,
+        "ours_flips_vs_pp1_mb128": 0,
+        "ours_ms": 15.813,
+        "ours_sha256": "1749248314992ac489f090576df6dd95e4976afda216245306ead16c79cd3e8b"
+      },
+      {
+        "pp": 2,
+        "microbatch": 32,
+        "stock_flips_vs_pp1_mb128": 0,
+        "ours_flips_vs_pp1_mb128": 0,
+        "ours_ms": 4.456,
+        "ours_sha256": "1749248314992ac489f090576df6dd95e4976afda216245306ead16c79cd3e8b"
+      },
+      {
+        "pp": 2,
+        "microbatch": 128,
+        "stock_flips_vs_pp1_mb128": 0,
+        "ours_flips_vs_pp1_mb128": 0,
+        "ours_ms": 1.864,
+        "ours_sha256": "1749248314992ac489f090576df6dd95e4976afda216245306ead16c79cd3e8b"
+      },
+      {
+        "pp": 4,
+        "microbatch": 8,
+        "stock_flips_vs_pp1_mb128": 0,
+        "ours_flips_vs_pp1_mb128": 0,
+        "ours_ms": 9.762,
+        "ours_sha256": "1749248314992ac489f090576df6dd95e4976afda216245306ead16c79cd3e8b"
+      },
+      {
+        "pp": 4,
+        "microbatch": 32,
+        "stock_flips_vs_pp1_mb128": 0,
+        "ours_flips_vs_pp1_mb128": 0,
+        "ours_ms": 2.965,
+        "ours_sha256": "1749248314992ac489f090576df6dd95e4976afda216245306ead16c79cd3e8b"
+      },
+      {
+        "pp": 4,
+        "microbatch": 128,
+        "stock_flips_vs_pp1_mb128": 0,
+        "ours_flips_vs_pp1_mb128": 0,
+        "ours_ms": 1.718,
+        "ours_sha256": "1749248314992ac489f090576df6dd95e4976afda216245306ead16c79cd3e8b"
+      }
+    ],
+    "cp": [
+      {
+        "cp": 1,
+        "stock_ring_flips_vs_cp1": 0,
+        "ours_page_lse_flips_vs_cp1": 0,
+        "stock_us": 5585.17,
+        "ours_us": 407.04,
+        "ours_sha256": "b55f8a5f799813d799359a931566b767d004866b33ec8b3bc69acd89e88b2bb8"
+      },
+      {
+        "cp": 2,
+        "stock_ring_flips_vs_cp1": 25,
+        "ours_page_lse_flips_vs_cp1": 0,
+        "stock_us": 2874.56,
+        "ours_us": 1811.03,
+        "ours_sha256": "b55f8a5f799813d799359a931566b767d004866b33ec8b3bc69acd89e88b2bb8"
+      },
+      {
+        "cp": 4,
+        "stock_ring_flips_vs_cp1": 23,
+        "ours_page_lse_flips_vs_cp1": 0,
+        "stock_us": 1548.31,
+        "ours_us": 1612.23,
+        "ours_sha256": "b55f8a5f799813d799359a931566b767d004866b33ec8b3bc69acd89e88b2bb8"
+      }
+    ],
+    "tp": [
+      {
+        "tp": 1,
+        "stock_nccl_flips_vs_tp1": 0,
+        "ours_bfly_flips_vs_tp1": 0,
+        "stock_us": 42.87,
+        "ours_us": 246.27,
+        "ours_sha256": "ce7bfb544b3bd4a6fd77bfea3de27266b29539549d98f1504f74acf5d6a582ba"
+      },
+      {
+        "tp": 2,
+        "stock_nccl_flips_vs_tp1": 196374,
+        "ours_bfly_flips_vs_tp1": 0,
+        "stock_us": 53.27,
+        "ours_us": 95.9,
+        "ours_sha256": "ce7bfb544b3bd4a6fd77bfea3de27266b29539549d98f1504f74acf5d6a582ba"
+      },
+      {
+        "tp": 4,
+        "stock_nccl_flips_vs_tp1": 261997,
+        "ours_bfly_flips_vs_tp1": 0,
+        "stock_us": 51.3,
+        "ours_us": 92.51,
+        "ours_sha256": "ce7bfb544b3bd4a6fd77bfea3de27266b29539549d98f1504f74acf5d6a582ba"
+      }
+    ],
+    "ep": [
+      {
+        "ep": 1,
+        "stock_deepep_style_flips_vs_ep1": 0,
+        "ours_canonical_slot_flips_vs_ep1": 0,
+        "stock_ms": 20.729,
+        "ours_ms": 43.263,
+        "ours_sha256": "6674aa57548ce00213c79e0c434af95764f606e058f5fccb0f209f35edca31fa"
+      },
+      {
+        "ep": 2,
+        "stock_deepep_style_flips_vs_ep1": 21,
+        "ours_canonical_slot_flips_vs_ep1": 0,
+        "stock_ms": 9.491,
+        "ours_ms": 20.228,
+        "ours_sha256": "6674aa57548ce00213c79e0c434af95764f606e058f5fccb0f209f35edca31fa"
+      },
+      {
+        "ep": 4,
+        "stock_deepep_style_flips_vs_ep1": 20,
+        "ours_canonical_slot_flips_vs_ep1": 0,
+        "stock_ms": 5.589,
+        "ours_ms": 10.985,
+        "ours_sha256": "6674aa57548ce00213c79e0c434af95764f606e058f5fccb0f209f35edca31fa"
+      }
+    ],
+    "ref_hashes": {
+      "dp_1gpu_sha256": "6c313b597492a0fe02c6bebea1707ee5af49f6b5278a7d0f6c811c9a90e1422e",
+      "tp_1gpu_16slab_sha256": "ce7bfb544b3bd4a6fd77bfea3de27266b29539549d98f1504f74acf5d6a582ba",
+      "cp_1gpu_sha256": "b55f8a5f799813d799359a931566b767d004866b33ec8b3bc69acd89e88b2bb8",
+      "ep_1gpu_sha256": "6674aa57548ce00213c79e0c434af95764f606e058f5fccb0f209f35edca31fa",
+      "pp_1gpu_sha256": "1749248314992ac489f090576df6dd95e4976afda216245306ead16c79cd3e8b"
+    },
+    "modal_region": "us-central",
+    "modal_cloud_provider": "CLOUD_PROVIDER_OCI"
+  },
+  "multinode_2nodes_x_2h100": {
+    "n_nodes": 2,
+    "gpus_per_node": 2,
+    "world_size": 4,
+    "nvlink_ipc_tier1_active": true,
+    "multinode_tp_hierarchical_bfly": {
+      "stock_nccl_flips_vs_1gpu": 262510,
+      "ours_hier_flips_vs_1gpu": 0,
+      "ours_sha256": "ce7bfb544b3bd4a6fd77bfea3de27266b29539549d98f1504f74acf5d6a582ba",
+      "ref_1gpu_16slab_sha256": "ce7bfb544b3bd4a6fd77bfea3de27266b29539549d98f1504f74acf5d6a582ba",
+      "exact_sha256_match_vs_1gpu": true
+    },
+    "multinode_pp": {
+      "ours_flips_vs_pp1": 0,
+      "ours_sha256": "1749248314992ac489f090576df6dd95e4976afda216245306ead16c79cd3e8b"
+    },
+    "multinode_cp": {
+      "stock_ring_flips_vs_cp1": 23,
+      "ours_page_lse_flips_vs_cp1": 0,
+      "ours_sha256": "b55f8a5f799813d799359a931566b767d004866b33ec8b3bc69acd89e88b2bb8"
+    },
+    "multinode_ep": {
+      "stock_deepep_flips_vs_ep1": 21,
+      "ours_canonical_flips_vs_ep1": 0,
+      "ours_sha256": "6674aa57548ce00213c79e0c434af95764f606e058f5fccb0f209f35edca31fa"
+    },
+    "payload_latency_sweep": [
+      {
+        "bf16_bytes": 65536,
+        "stock_nccl_multinode_us": 1295.36,
+        "ours_hier_nvlink_rdma_us": 1283.61,
+        "inter_node_rdma_bytes_per_gpu": 65536,
+        "inter_node_traffic_reduction_vs_full_fp32": "2x"
+      },
+      {
+        "bf16_bytes": 262144,
+        "stock_nccl_multinode_us": 3269.87,
+        "ours_hier_nvlink_rdma_us": 4514.18,
+        "inter_node_rdma_bytes_per_gpu": 262144,
+        "inter_node_traffic_reduction_vs_full_fp32": "2x"
+      },
+      {
+        "bf16_bytes": 1048576,
+        "stock_nccl_multinode_us": 11161.84,
+        "ours_hier_nvlink_rdma_us": 16233.45,
+        "inter_node_rdma_bytes_per_gpu": 1048576,
+        "inter_node_traffic_reduction_vs_full_fp32": "2x"
+      },
+      {
+        "bf16_bytes": 4194304,
+        "stock_nccl_multinode_us": 44747.96,
+        "ours_hier_nvlink_rdma_us": 60917.13,
+        "inter_node_rdma_bytes_per_gpu": 4194304,
+        "inter_node_traffic_reduction_vs_full_fp32": "2x"
+      },
+      {
+        "bf16_bytes": 16777216,
+        "stock_nccl_multinode_us": 179251.45,
+        "ours_hier_nvlink_rdma_us": 243887.28,
+        "inter_node_rdma_bytes_per_gpu": 16777216,
+        "inter_node_traffic_reduction_vs_full_fp32": "2x"
+      }
+    ],
+    "cluster_container_ips_count": 2,
+    "cluster_distinct_hostnames_count": 1,
+    "cluster_hostnames": [
+      "modal",
+      "modal"
+    ],
+    "cluster_i6pn_ips": [
+      "fdaa:a00:50:44:9974:912c:6b7d:c493",
+      "fdaa:a00:50:44:9974:ca60:e5e7:2f5c"
+    ],
+    "node0_nic_probe": {
+      "hostname": "modal",
+      "sys_class_infiniband": [],
+      "ibv_devinfo": "Failed to get IB devices list: Function not implemented",
+      "i6pn_ipv6": "fdaa:a00:50:44:9974:912c:6b7d:c493",
+      "i6pn_ifname": "eth1",
+      "i6pn_prefix48": "fdaa:a00:50",
+      "modal_region": "eu-north",
+      "modal_cloud_provider": "CLOUD_PROVIDER_UNSPECIFIED"
+    },
+    "peer_nodes": [
+      {
+        "node_rank": 1,
+        "node_nic_probe": {
+          "hostname": "modal",
+          "sys_class_infiniband": [],
+          "ibv_devinfo": "Failed to get IB devices list: Function not implemented",
+          "i6pn_ipv6": "fdaa:a00:50:44:9974:ca60:e5e7:2f5c",
+          "i6pn_ifname": "eth1",
+          "i6pn_prefix48": "fdaa:a00:50",
+          "modal_region": "eu-north",
+          "modal_cloud_provider": "CLOUD_PROVIDER_UNSPECIFIED"
+        }
+      }
+    ]
+  },
+  "cross_topology_sha256_identical": {
+    "dp_fsdp_1gpu_eq_1x4": true,
+    "pp_1gpu_eq_1x4_eq_2x2": true,
+    "cp_1gpu_eq_1x4_eq_2x2": true,
+    "tp_1gpu_eq_1x4_eq_2x2": true,
+    "ep_1gpu_eq_1x4_eq_2x2": true
+  },
+  "wall_seconds": 269.65
+}

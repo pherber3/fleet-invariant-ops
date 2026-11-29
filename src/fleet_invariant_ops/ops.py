@@ -24,6 +24,7 @@ from .gemm import (
     HAS_HOST_TMA,
     HAS_TRITON,
     _cpu_canonical_gemm,
+    _gpu_canonical_bmm,
     _unified_gemm_dispatch,
     discover_silicon_atom_cosets,
     init_fleet_invariant_ops,
@@ -32,6 +33,7 @@ from .reductions import (
     batch_invariant_log_softmax,
     batch_invariant_mean,
     batch_invariant_rmsnorm,
+    batch_invariant_softmax,
 )
 from .slab_plan import (
     CANONICAL_BK,
@@ -61,6 +63,8 @@ def batch_invariant_bmm(b1: torch.Tensor, b2: torch.Tensor) -> torch.Tensor:
     B, M, K = b1.shape
     B2, K2, N = b2.shape
     assert B == B2 and K == K2, f"incompatible bmm shapes {tuple(b1.shape)} vs {tuple(b2.shape)}"
+    if b1.is_cuda and HAS_TRITON and b1.dtype in (torch.bfloat16, torch.float16, torch.float32):
+        return _gpu_canonical_bmm(b1, b2)
     out = torch.empty((B, M, N), device=b1.device, dtype=b1.dtype)
     for i in range(B):
         _unified_gemm_dispatch(b1[i], b2[i], b_transposed=False, out=out[i])
@@ -194,6 +198,7 @@ def enable_batch_invariant_mode() -> None:
             lib.impl("addmm", batch_invariant_addmm, key)
             lib.impl("bmm", batch_invariant_bmm, key)
             lib.impl("_log_softmax", batch_invariant_log_softmax, key)
+            lib.impl("_softmax", batch_invariant_softmax, key)
             lib.impl("mean.dim", batch_invariant_mean, key)
 
         if hasattr(torch.ops.aten, "rms_norm"):
@@ -250,6 +255,7 @@ __all__ = [
     "batch_invariant_mean",
     "batch_invariant_mm",
     "batch_invariant_rmsnorm",
+    "batch_invariant_softmax",
     "build_coset_schedule",
     "canonical_slab_plan",
     "disable_batch_invariant_mode",

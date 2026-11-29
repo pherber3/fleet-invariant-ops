@@ -36,6 +36,13 @@ from .nvlink_oneshot_ipc import (
     NVLinkOneShotButterfly,
     compile_oneshot_library,
 )
+from .rdma_5d_parallel import (
+    ContextParallelPageLSE,
+    ExpertParallelCanonicalCombine,
+    HierarchicalNodeRDMAButterfly,
+    make_hierarchical_nvlink_rdma_schedule,
+    run_pipeline_parallel_stages,
+)
 from .tp_layers import (
     CanonicalRMSNorm,
     CanonicalTPTransformerBlock,
@@ -54,7 +61,10 @@ __all__ = [
     "CanonicalRMSNorm",
     "CanonicalTPTransformerBlock",
     "ColumnParallelLinear",
+    "ContextParallelPageLSE",
     "DistributedLinearLayout",
+    "ExpertParallelCanonicalCombine",
+    "HierarchicalNodeRDMAButterfly",
     "NVLinkOneShotButterfly",
     "RowParallelLinear",
     "canonical_butterfly_fold_slabs",
@@ -62,4 +72,6 @@ __all__ = [
     "canonical_nvlink_butterfly_allreduce_fp32",
     "compile_oneshot_library",
     "make_distributed_tp_schedule",
+    "make_hierarchical_nvlink_rdma_schedule",
+    "run_pipeline_parallel_stages",
 ]

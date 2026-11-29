@@ -256,6 +256,83 @@ if HAS_TRITON:
                 c_desc.store([offs_am, offs_bn], acc.to(out_dtype))
 
     @triton.jit
+    def _persistent_tma_l2_slabfold_kernel(
+        a_desc, b_desc, c_desc, scratch_ptr, bias_ptr,
+        M, N, K,
+        N_SLABS: tl.constexpr,
+        SLAB_TILES: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        GROUP_M: tl.constexpr,
+        NUM_SMS: tl.constexpr,
+        WARP_SPECIALIZE: tl.constexpr,
+        B_TRANSPOSED: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
+        OUT_IS_FP16: tl.constexpr,
+    ):
+        """
+        Single-accumulator `128x256` persistent Host-TMA SlabFold kernel for `N_SLABS >= 2`.
+        Stages running FP32 slab totals in a per-CTA coherent L1/L2 scratch slice (`NUM_SMS * 128 KiB`,
+        fitting inside L2) so only one `(BLOCK_M, BLOCK_N)` accumulator is live during `wgmma`.
+        """
+        start_pid = tl.program_id(axis=0)
+        num_pid_m = tl.cdiv(M, BLOCK_M)
+        num_pid_n = tl.cdiv(N, BLOCK_N)
+        k_tiles = tl.cdiv(K, BLOCK_K)
+        num_tiles = num_pid_m * num_pid_n
+        num_pid_in_group = GROUP_M * num_pid_n
+        out_dtype = tl.float16 if OUT_IS_FP16 else tl.bfloat16
+        half_n: tl.constexpr = BLOCK_N // 2
+        sub_elems: tl.constexpr = BLOCK_M * half_n
+        r_offs = tl.arange(0, BLOCK_M)[:, None] * half_n + tl.arange(0, half_n)[None, :]
+        sc0_ptrs = scratch_ptr + start_pid.to(tl.int64) * (2 * sub_elems) + r_offs
+        sc1_ptrs = sc0_ptrs + sub_elems
+
+        for tile_id in tl.range(start_pid, num_tiles, NUM_SMS, flatten=False):
+            group_id = tile_id // num_pid_in_group
+            first_pid_m = group_id * GROUP_M
+            group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
+            pid_m = first_pid_m + (tile_id % group_size_m)
+            pid_n = (tile_id % num_pid_in_group) // group_size_m
+            offs_am = pid_m * BLOCK_M
+            offs_bn = pid_n * BLOCK_N
+
+            for s in range(N_SLABS):
+                ki_start = s * SLAB_TILES
+                ki_end = tl.minimum(ki_start + SLAB_TILES, k_tiles)
+                slab_acc = tl.full((BLOCK_M, BLOCK_N), -0.0, dtype=tl.float32)
+                for ki in tl.range(ki_start, ki_end, warp_specialize=WARP_SPECIALIZE):
+                    offs_k = ki * BLOCK_K
+                    a = a_desc.load([offs_am, offs_k])
+                    if B_TRANSPOSED:
+                        b = b_desc.load([offs_bn, offs_k])
+                        slab_acc = tl.dot(a, b.T, slab_acc)
+                    else:
+                        b = b_desc.load([offs_k, offs_bn])
+                        slab_acc = tl.dot(a, b, slab_acc)
+
+                s0, s1 = tl.split(tl.permute(tl.reshape(slab_acc, (BLOCK_M, 2, half_n)), (0, 2, 1)))
+                if s == 0:
+                    tl.store(sc0_ptrs, s0)
+                    tl.store(sc1_ptrs, s1)
+                elif s < N_SLABS - 1:
+                    tl.store(sc0_ptrs, _fadd_rn(tl.load(sc0_ptrs), s0))
+                    tl.store(sc1_ptrs, _fadd_rn(tl.load(sc1_ptrs), s1))
+                else:
+                    o0 = _fadd_rn(tl.load(sc0_ptrs), s0)
+                    o1 = _fadd_rn(tl.load(sc1_ptrs), s1)
+                    if HAS_BIAS:
+                        n0 = offs_bn + tl.arange(0, half_n)
+                        b0 = tl.load(bias_ptr + n0, mask=n0 < N, other=0.0).to(tl.float32)
+                        o0 = _fadd_rn(o0, b0[None, :])
+                        n1 = offs_bn + half_n + tl.arange(0, half_n)
+                        b1 = tl.load(bias_ptr + n1, mask=n1 < N, other=0.0).to(tl.float32)
+                        o1 = _fadd_rn(o1, b1[None, :])
+                    c_desc.store([offs_am, offs_bn], o0.to(out_dtype))
+                    c_desc.store([offs_am, offs_bn + half_n], o1.to(out_dtype))
+
+    @triton.jit
     def _cont_tma_ws0_kernel(
         a_desc, b_desc, c_desc, bias_ptr,
         M, N, K,
@@ -376,7 +453,7 @@ if HAS_TRITON:
     @triton.jit
     def _compute_slab_ldg(
         a_ptr, b_ptr,
-        offs_am, offs_bn, offs_k,
+        offs_m, mask_m, offs_bn, offs_k,
         K, stride_am, stride_ak, stride_bk, stride_bn,
         ki_start, ki_end,
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
@@ -385,12 +462,12 @@ if HAS_TRITON:
     ):
         full_k_tiles = K // BLOCK_K
         ki_full_end = tl.minimum(ki_end, full_k_tiles)
-        a_ptrs = a_ptr + offs_am[:, None] * stride_am + (ki_start * BLOCK_K + offs_k[None, :]) * stride_ak
-        b_ptrs = b_ptr + (ki_start * BLOCK_K + offs_k[:, None]) * stride_bk + offs_bn[None, :] * stride_bn
+        a_ptrs = a_ptr + offs_m[:, None].to(tl.int64) * stride_am + (ki_start * BLOCK_K + offs_k[None, :]) * stride_ak
+        b_ptrs = b_ptr + (ki_start * BLOCK_K + offs_k[:, None]).to(tl.int64) * stride_bk + offs_bn[None, :] * stride_bn
 
         acc = tl.full((BLOCK_M, BLOCK_N), -0.0, dtype=tl.float32)
         for _ in range(ki_start, ki_full_end):
-            a = tl.load(a_ptrs)
+            a = tl.load(a_ptrs, mask=mask_m[:, None], other=0.0)
             if EVICT_B:  # noqa: SIM108 — Triton AST requires statement-level constexpr branch
                 b = tl.load(b_ptrs, eviction_policy="evict_first")
             else:
@@ -407,7 +484,7 @@ if HAS_TRITON:
                 k_rem = K - full_k_tiles * BLOCK_K
                 if k_rem > 0:
                     k_mask = offs_k < k_rem
-                    a = tl.load(a_ptrs, mask=k_mask[None, :], other=0.0)
+                    a = tl.load(a_ptrs, mask=mask_m[:, None] & k_mask[None, :], other=0.0)
                     b = tl.load(b_ptrs, mask=k_mask[:, None], other=0.0)
                     if USE_IEEE_FP32:  # noqa: SIM108 — Triton AST requires statement-level constexpr branch
                         acc = tl.dot(a, b, acc, input_precision="ieee")
@@ -449,7 +526,6 @@ if HAS_TRITON:
 
         offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
         offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-        offs_am = offs_m % M
         offs_bn = offs_n % N
         offs_k = tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK_K), BLOCK_K), BLOCK_K)
         if not B_K_CONTIG:  # noqa: SIM102 — Triton AST requires separate constexpr guard
@@ -463,7 +539,7 @@ if HAS_TRITON:
         if SPLIT_K == 1:
             ki_end0 = tl.minimum(SLAB_TILES, k_tiles)
             total_acc = _compute_slab_ldg(
-                a_ptr, b_ptr, offs_am, offs_bn, offs_k,
+                a_ptr, b_ptr, offs_m, mask_m, offs_bn, offs_k,
                 K, stride_am, stride_ak, stride_bk, stride_bn,
                 0, ki_end0, BLOCK_M, BLOCK_N, BLOCK_K, EVICT_B, USE_IEEE_FP32,
             )
@@ -472,7 +548,7 @@ if HAS_TRITON:
                 ki_end = tl.minimum(ki_start + SLAB_TILES, k_tiles)
                 if ki_start < k_tiles:
                     slab_acc = _compute_slab_ldg(
-                        a_ptr, b_ptr, offs_am, offs_bn, offs_k,
+                        a_ptr, b_ptr, offs_m, mask_m, offs_bn, offs_k,
                         K, stride_am, stride_ak, stride_bk, stride_bn,
                         ki_start, ki_end, BLOCK_M, BLOCK_N, BLOCK_K, EVICT_B, USE_IEEE_FP32,
                     )
@@ -493,7 +569,7 @@ if HAS_TRITON:
                 ki_end = tl.minimum(ki_start + SLAB_TILES, k_tiles)
                 if ki_start < k_tiles:
                     slab_acc = _compute_slab_ldg(
-                        a_ptr, b_ptr, offs_am, offs_bn, offs_k,
+                        a_ptr, b_ptr, offs_m, mask_m, offs_bn, offs_k,
                         K, stride_am, stride_ak, stride_bk, stride_bn,
                         ki_start, ki_end, BLOCK_M, BLOCK_N, BLOCK_K, EVICT_B, USE_IEEE_FP32,
                     )
@@ -524,6 +600,89 @@ if HAS_TRITON:
                     total_acc.to(c_ptr.dtype.element_ty), mask=mask_out,
                 )
 
+    @triton.jit
+    def _bmm_slabfold_kernel(
+        a_ptr, b_ptr, c_ptr,
+        M, N, K,
+        N_SLABS, SLAB_TILES,
+        stride_ab, stride_am, stride_ak,
+        stride_bb, stride_bk, stride_bn,
+        stride_cb, stride_cm, stride_cn,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        USE_IEEE_FP32: tl.constexpr,
+    ):
+        """Single-launch 3D batched canonical slab-folded `bmm` (`[Batch, M, K] @ [Batch, K, N]`)."""
+        pid_mn = tl.program_id(0)
+        pid_b = tl.program_id(1).to(tl.int64)
+        num_pid_n = tl.cdiv(N, BLOCK_N)
+        pid_m = pid_mn // num_pid_n
+        pid_n = pid_mn % num_pid_n
+
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        offs_bn = offs_n % N
+        offs_k = tl.arange(0, BLOCK_K)
+        mask_m = offs_m < M
+        mask_n = offs_n < N
+        mask_out = mask_m[:, None] & mask_n[None, :]
+        k_tiles = tl.cdiv(K, BLOCK_K)
+
+        a_batch = a_ptr + pid_b * stride_ab
+        b_batch = b_ptr + pid_b * stride_bb
+        c_batch = c_ptr + pid_b * stride_cb
+
+        ki_end0 = tl.minimum(SLAB_TILES, k_tiles)
+        total_acc = _compute_slab_ldg(
+            a_batch, b_batch, offs_m, mask_m, offs_bn, offs_k,
+            K, stride_am, stride_ak, stride_bk, stride_bn,
+            0, ki_end0, BLOCK_M, BLOCK_N, BLOCK_K, 0, USE_IEEE_FP32,
+        )
+        for s in range(1, N_SLABS):
+            ki_start = s * SLAB_TILES
+            ki_end = tl.minimum(ki_start + SLAB_TILES, k_tiles)
+            if ki_start < k_tiles:
+                slab_acc = _compute_slab_ldg(
+                    a_batch, b_batch, offs_m, mask_m, offs_bn, offs_k,
+                    K, stride_am, stride_ak, stride_bk, stride_bn,
+                    ki_start, ki_end, BLOCK_M, BLOCK_N, BLOCK_K, 0, USE_IEEE_FP32,
+                )
+                total_acc = _fadd_rn(total_acc, slab_acc)
+
+        tl.store(
+            c_batch + offs_m[:, None].to(tl.int64) * stride_cm + offs_n[None, :].to(tl.int64) * stride_cn,
+            total_acc.to(c_ptr.dtype.element_ty), mask=mask_out,
+        )
+
+
+def _gpu_canonical_bmm(b1: torch.Tensor, b2: torch.Tensor) -> torch.Tensor:
+    """Single-launch GPU canonical `bmm` across arbitrary batch count `B` (`0` Python loop overhead)."""
+    B, M, K = b1.shape
+    N = b2.shape[2]
+    out = torch.empty((B, M, N), device=b1.device, dtype=b1.dtype)
+    if B == 0 or M == 0 or N == 0:
+        return out
+    if K == 0:
+        return out.zero_()
+    n_slabs, slab_tiles = canonical_slab_plan(K, N, CANONICAL_BK)
+    use_ieee = b1.dtype == torch.float32
+    bm = 16
+    bn = 64
+    ns = 2 if use_ieee else 3
+    grid = (((M + bm - 1) // bm) * ((N + bn - 1) // bn), B)
+    _bmm_slabfold_kernel[grid](
+        b1, b2, out,
+        M, N, K, n_slabs, slab_tiles,
+        b1.stride(0), b1.stride(1), b1.stride(2),
+        b2.stride(0), b2.stride(1), b2.stride(2),
+        out.stride(0), out.stride(1), out.stride(2),
+        BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=CANONICAL_BK,
+        USE_IEEE_FP32=use_ieee,
+        num_warps=4, num_stages=ns,
+    )
+    return out
+
 
 # ==============================================================================
 # 3. Silicon Atom Partitioner, Blackwell tcgen05 Loader & Unified Dispatch
@@ -532,6 +691,7 @@ if HAS_TRITON:
 _ATOM_CACHE: dict[str, dict[str, Any]] = {}
 _DEV_INFO_CACHE: dict[torch.device, tuple[int, int, str]] = {}
 _SEM_BUF: dict[tuple[torch.device, int], torch.Tensor] = {}
+_L2_SLAB_SCRATCH: dict[tuple[torch.device, int], torch.Tensor] = {}
 _DUMMY_SK1_BUF: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
 _TUNED_SPLITK: dict[int, Any] = {}
 _TUNED_LDG_SK1 = None
@@ -579,7 +739,7 @@ def _get_atom_filter(device: torch.device) -> tuple[str | None, dict[tuple[int, 
 
 
 def _m_bucket(M: int) -> int:
-    for b in (16, 64, 256, 512, 1024, 2048):
+    for b in (1, 4, 16, 32, 64, 128, 256, 512, 1024, 2048):
         if M <= b:
             return b
     return 4096
@@ -909,10 +1069,7 @@ def init_fleet_invariant_ops(device: torch.device | str = "cuda") -> dict[str, A
     )(_splitk_serial_kernel)
 
     fp32_ldg_configs = [
-        triton.Config({"BLOCK_M": 16, "BLOCK_N": 32, "BLOCK_K": 64, "SPLIT_K": 1, "GROUP_M": 4, "EVICT_B": 1}, num_warps=4, num_stages=2),
         triton.Config({"BLOCK_M": 16, "BLOCK_N": 64, "BLOCK_K": 64, "SPLIT_K": 1, "GROUP_M": 4, "EVICT_B": 1}, num_warps=4, num_stages=2),
-        triton.Config({"BLOCK_M": 32, "BLOCK_N": 64, "BLOCK_K": 64, "SPLIT_K": 1, "GROUP_M": 4, "EVICT_B": 1}, num_warps=4, num_stages=2),
-        triton.Config({"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 64, "SPLIT_K": 1, "GROUP_M": 8, "EVICT_B": 0}, num_warps=4, num_stages=2),
     ]
     _TUNED_LDG_SK1_FP32 = triton.autotune(
         configs=fp32_ldg_configs,
@@ -922,29 +1079,41 @@ def init_fleet_invariant_ops(device: torch.device | str = "cuda") -> dict[str, A
     sk_metas: dict[str, Any] = {}
     for cap in (2, 4, 8, 16):
         raw_sk = [
-            triton.Config({"BLOCK_M": 16, "BLOCK_N": 16, "BLOCK_K": 64, "SPLIT_K": 2, "GROUP_M": 1, "EVICT_B": 1}, num_warps=4, num_stages=3),
             triton.Config({"BLOCK_M": 16, "BLOCK_N": 32, "BLOCK_K": 64, "SPLIT_K": 1, "GROUP_M": 1, "EVICT_B": 1}, num_warps=4, num_stages=3),
             triton.Config({"BLOCK_M": 16, "BLOCK_N": 64, "BLOCK_K": 64, "SPLIT_K": 1, "GROUP_M": 1, "EVICT_B": 1}, num_warps=4, num_stages=3),
+            triton.Config({"BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_K": 64, "SPLIT_K": 1, "GROUP_M": 4, "EVICT_B": 0}, num_warps=4, num_stages=4),
+            triton.Config({"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 64, "SPLIT_K": 1, "GROUP_M": 8, "EVICT_B": 0}, num_warps=8, num_stages=3),
+            triton.Config({"BLOCK_M": 16, "BLOCK_N": 16, "BLOCK_K": 64, "SPLIT_K": 2, "GROUP_M": 1, "EVICT_B": 1}, num_warps=4, num_stages=3),
             triton.Config({"BLOCK_M": 16, "BLOCK_N": 32, "BLOCK_K": 64, "SPLIT_K": 2, "GROUP_M": 1, "EVICT_B": 1}, num_warps=4, num_stages=3),
             triton.Config({"BLOCK_M": 16, "BLOCK_N": 64, "BLOCK_K": 64, "SPLIT_K": 2, "GROUP_M": 1, "EVICT_B": 1}, num_warps=4, num_stages=3),
+            triton.Config({"BLOCK_M": 16, "BLOCK_N": 128, "BLOCK_K": 64, "SPLIT_K": 2, "GROUP_M": 1, "EVICT_B": 1}, num_warps=4, num_stages=3),
             triton.Config({"BLOCK_M": 32, "BLOCK_N": 64, "BLOCK_K": 64, "SPLIT_K": 2, "GROUP_M": 1, "EVICT_B": 1}, num_warps=4, num_stages=3),
+            triton.Config({"BLOCK_M": 32, "BLOCK_N": 128, "BLOCK_K": 64, "SPLIT_K": 2, "GROUP_M": 1, "EVICT_B": 1}, num_warps=4, num_stages=3),
             triton.Config({"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 64, "SPLIT_K": 2, "GROUP_M": 1, "EVICT_B": 1}, num_warps=4, num_stages=3),
+            triton.Config({"BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_K": 64, "SPLIT_K": 2, "GROUP_M": 1, "EVICT_B": 0}, num_warps=4, num_stages=3),
         ]
         if cap >= 4:
             raw_sk.extend([
                 triton.Config({"BLOCK_M": 16, "BLOCK_N": 16, "BLOCK_K": 64, "SPLIT_K": 4, "GROUP_M": 1, "EVICT_B": 1}, num_warps=4, num_stages=4),
                 triton.Config({"BLOCK_M": 16, "BLOCK_N": 32, "BLOCK_K": 64, "SPLIT_K": 4, "GROUP_M": 1, "EVICT_B": 1}, num_warps=4, num_stages=4),
                 triton.Config({"BLOCK_M": 16, "BLOCK_N": 64, "BLOCK_K": 64, "SPLIT_K": 4, "GROUP_M": 1, "EVICT_B": 1}, num_warps=4, num_stages=3),
+                triton.Config({"BLOCK_M": 16, "BLOCK_N": 128, "BLOCK_K": 64, "SPLIT_K": 4, "GROUP_M": 1, "EVICT_B": 1}, num_warps=4, num_stages=3),
                 triton.Config({"BLOCK_M": 32, "BLOCK_N": 64, "BLOCK_K": 64, "SPLIT_K": 4, "GROUP_M": 1, "EVICT_B": 1}, num_warps=4, num_stages=3),
+                triton.Config({"BLOCK_M": 32, "BLOCK_N": 128, "BLOCK_K": 64, "SPLIT_K": 4, "GROUP_M": 1, "EVICT_B": 1}, num_warps=4, num_stages=3),
                 triton.Config({"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 64, "SPLIT_K": 4, "GROUP_M": 1, "EVICT_B": 1}, num_warps=4, num_stages=4),
+                triton.Config({"BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_K": 64, "SPLIT_K": 4, "GROUP_M": 1, "EVICT_B": 0}, num_warps=4, num_stages=3),
+                triton.Config({"BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_K": 64, "SPLIT_K": 4, "GROUP_M": 1, "EVICT_B": 0}, num_warps=8, num_stages=3),
             ])
         if cap >= 8:
             raw_sk.extend([
                 triton.Config({"BLOCK_M": 16, "BLOCK_N": 16, "BLOCK_K": 64, "SPLIT_K": 8, "GROUP_M": 1, "EVICT_B": 1}, num_warps=4, num_stages=4),
                 triton.Config({"BLOCK_M": 16, "BLOCK_N": 32, "BLOCK_K": 64, "SPLIT_K": 8, "GROUP_M": 1, "EVICT_B": 1}, num_warps=4, num_stages=3),
                 triton.Config({"BLOCK_M": 16, "BLOCK_N": 64, "BLOCK_K": 64, "SPLIT_K": 8, "GROUP_M": 1, "EVICT_B": 1}, num_warps=4, num_stages=3),
+                triton.Config({"BLOCK_M": 16, "BLOCK_N": 128, "BLOCK_K": 64, "SPLIT_K": 8, "GROUP_M": 1, "EVICT_B": 1}, num_warps=4, num_stages=3),
                 triton.Config({"BLOCK_M": 32, "BLOCK_N": 64, "BLOCK_K": 64, "SPLIT_K": 8, "GROUP_M": 1, "EVICT_B": 1}, num_warps=4, num_stages=3),
+                triton.Config({"BLOCK_M": 32, "BLOCK_N": 128, "BLOCK_K": 64, "SPLIT_K": 8, "GROUP_M": 1, "EVICT_B": 1}, num_warps=4, num_stages=3),
                 triton.Config({"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 64, "SPLIT_K": 8, "GROUP_M": 1, "EVICT_B": 1}, num_warps=4, num_stages=4),
+                triton.Config({"BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_K": 64, "SPLIT_K": 8, "GROUP_M": 1, "EVICT_B": 0}, num_warps=4, num_stages=3),
             ])
         if cap >= 16:
             raw_sk.extend([
@@ -963,9 +1132,7 @@ def init_fleet_invariant_ops(device: torch.device | str = "cuda") -> dict[str, A
         sk_metas[f"cap_{cap}"] = sk_meta
 
         fp32_sk = [
-            triton.Config({"BLOCK_M": 16, "BLOCK_N": 32, "BLOCK_K": 64, "SPLIT_K": 1, "GROUP_M": 1, "EVICT_B": 1}, num_warps=4, num_stages=2),
-            triton.Config({"BLOCK_M": 16, "BLOCK_N": 64, "BLOCK_K": 64, "SPLIT_K": 2, "GROUP_M": 1, "EVICT_B": 1}, num_warps=4, num_stages=2),
-            triton.Config({"BLOCK_M": 32, "BLOCK_N": 64, "BLOCK_K": 64, "SPLIT_K": min(4, cap), "GROUP_M": 1, "EVICT_B": 1}, num_warps=4, num_stages=2),
+            triton.Config({"BLOCK_M": 16, "BLOCK_N": 64, "BLOCK_K": 64, "SPLIT_K": min(4, cap), "GROUP_M": 1, "EVICT_B": 1}, num_warps=4, num_stages=2),
         ]
         _TUNED_SPLITK_FP32[cap] = triton.autotune(
             configs=fp32_sk,
@@ -981,14 +1148,35 @@ def init_fleet_invariant_ops(device: torch.device | str = "cuda") -> dict[str, A
     return _INIT_META
 
 
-def _get_stream_sem(device: torch.device, max_tiles: int) -> torch.Tensor:
+_WS_SCRATCH: dict[tuple[torch.device, int], torch.Tensor] = {}
+_FAST_TUNER_BEST: dict[tuple[Any, ...], Any] = {}
+
+
+def _get_splitk_ws(
+    device: torch.device, n_slabs: int, M: int, N: int, capturing: bool
+) -> torch.Tensor:
+    """Return a `(n_slabs, M, N)` FP32 split-K workspace view from per-(device, stream) scratch."""
+    need = max(n_slabs * M * N, 1)
+    if capturing:
+        return torch.empty((n_slabs, M, N), device=device, dtype=torch.float32)
+    stream_id = int(torch.cuda.current_stream(device).cuda_stream)
+    key = (device, stream_id)
+    buf = _WS_SCRATCH.get(key)
+    if buf is None or buf.numel() < need:
+        buf = torch.empty((max(need, 6 * 1024 * 1024),), device=device, dtype=torch.float32)
+        _WS_SCRATCH[key] = buf
+    return buf.narrow(0, 0, n_slabs * M * N).view(n_slabs, M, N)
+
+
+def _get_stream_sem(device: torch.device, max_tiles: int, capturing: bool | None = None) -> torch.Tensor:
     """
     Return a zero-initialized per-(device, stream) semaphore buffer.
     During CUDAGraph capture, allocates directly on the capture stream without caching
     into the global dict so graph-private memory is never leaked outside the graph.
     """
     need = max(max_tiles, 1)
-    if _is_stream_capturing():
+    is_cap = _is_stream_capturing() if capturing is None else capturing
+    if is_cap:
         return torch.zeros((need,), device=device, dtype=torch.int32)
     stream_id = int(torch.cuda.current_stream(device).cuda_stream)
     key = (device, stream_id)
@@ -1021,6 +1209,20 @@ def _call_tcgen05(
     )
     if rc != 0:
         raise RuntimeError(f"tcgen05_slabfold_bf16 failed rc={rc}")
+
+
+def _get_l2_slab_scratch(device: torch.device, n_elems: int) -> torch.Tensor:
+    """Return a per-(device, stream) FP32 L2 scratch buffer (`NUM_SMS * 128 * 256` floats)."""
+    need = max(n_elems, 1)
+    if _is_stream_capturing():
+        return torch.empty((need,), device=device, dtype=torch.float32)
+    stream_id = int(torch.cuda.current_stream(device).cuda_stream)
+    key = (device, stream_id)
+    buf = _L2_SLAB_SCRATCH.get(key)
+    if buf is None or buf.numel() < need:
+        buf = torch.empty((need,), device=device, dtype=torch.float32)
+        _L2_SLAB_SCRATCH[key] = buf
+    return buf
 
 
 def _get_dummy_sk1_bufs(device: torch.device, capturing: bool) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1070,6 +1272,7 @@ def _run_tma_n1(
         (128, 128, 8, 4, True, False),
         (256, 128, 8, 3, True, False),
         (64, 128, 4, 4, True, False),
+        (64, 64, 4, 4, True, False),
         (128, 64, 4, 4, False, False),
     ]
     if sm_num >= 100:
@@ -1091,64 +1294,6 @@ def _run_tma_n1(
     _exec(best)
 
 
-def _run_2stg_tma_splitk(
-    a: torch.Tensor, b_raw: torch.Tensor, c: torch.Tensor, bias: torch.Tensor | None,
-    n_slabs: int, slab_tiles: int, b_transposed: bool, sm_num: int,
-) -> None:
-    M, K = a.shape
-    N = b_raw.shape[0] if b_transposed else b_raw.shape[1]
-    has_bias = bias is not None
-    out_is_fp16 = (a.dtype == torch.float16)
-    key = (_m_bucket(M), N, K, n_slabs, b_transposed, has_bias, int(out_is_fp16))
-
-    def _exec(cfg: tuple[int, int, int, int, bool]) -> None:
-        bm, bn, nw, ns, ws_f = cfg
-        m_pad = ((M + bm - 1) // bm) * bm
-        # Stream-ordered per-call allocation (O(1) via PyTorch caching allocator, multi-stream & CUDAGraph safe)
-        ws = torch.empty((n_slabs * m_pad, N), device=a.device, dtype=torch.float32)
-        ad = TensorDescriptor.from_tensor(a, [bm, CANONICAL_BK])
-        bd = TensorDescriptor.from_tensor(b_raw, [bn, CANONICAL_BK] if b_transposed else [CANONICAL_BK, bn])
-        wsd = TensorDescriptor.from_tensor(ws, [bm, bn])
-        g1 = (((M + bm - 1) // bm) * ((N + bn - 1) // bn), n_slabs)
-        _tma_splitk_stage1_kernel[g1](
-            ad, bd, wsd, M, m_pad, N, K,
-            SLAB_TILES=slab_tiles, BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=CANONICAL_BK,
-            GROUP_M=8, WARP_SPECIALIZE=ws_f, B_TRANSPOSED=b_transposed,
-            num_warps=nw, num_stages=ns,
-        )
-        g2 = ((M * N + 1023) // 1024,)
-        _tma_splitk_stage2_reduce_kernel[g2](
-            ws, bias if bias is not None else c, c,
-            M, m_pad, N, N_SLABS=n_slabs, BLOCK_E=1024, HAS_BIAS=has_bias, num_warps=8,
-        )
-
-    hit = _TMA_2STG_BEST.get(key)
-    if hit is not None:
-        _exec(hit)
-        return
-
-    raw_cands: list[tuple[int, int, int, int, bool]] = [
-        (128, 128, 8, 4, True),
-        (128, 128, 8, 4, False),
-        (128, 64, 4, 4, False),
-        (64, 128, 4, 4, False),
-        (64, 128, 8, 4, False),
-        (128, 256, 8, 3, True),
-    ]
-    if sm_num >= 100:
-        raw_cands.insert(0, (128, 128, 4, 4, True))
-
-    dom, amap = _get_atom_filter(a.device)
-    cands = [
-        cfg for cfg in raw_cands
-        if (dom is None or amap.get((cfg[0], cfg[1], CANONICAL_BK, cfg[2], True)) == dom)
-        and not (N < cfg[1] and cfg[1] > 64)
-    ]
-    fallback = (128, 64, 4, 4, False)
-    best = _autotune_cached(_TMA_2STG_BEST, key, cands, _exec, a.device, fallback)
-    _exec(best)
-
-
 def _run_large_narrow_tma(
     a: torch.Tensor, b_raw: torch.Tensor, c: torch.Tensor, bias: torch.Tensor | None,
     n_slabs: int, slab_tiles: int, b_transposed: bool, num_sms: int, sm_num: int,
@@ -1163,6 +1308,40 @@ def _run_large_narrow_tma(
         kind, cfg = choice
         if kind == "tcgen05":
             _call_tcgen05(a, b_raw, c, bias, n_slabs, slab_tiles, num_sms, int(cfg), b_transposed)
+        elif kind == "l2_subtile":
+            bm, bn, nw, ns, ws_f = cfg
+            scratch = _get_l2_slab_scratch(a.device, num_sms * bm * bn)
+            ad = TensorDescriptor.from_tensor(a, [bm, CANONICAL_BK])
+            bd = TensorDescriptor.from_tensor(b_raw, [bn, CANONICAL_BK] if b_transposed else [CANONICAL_BK, bn])
+            cd = TensorDescriptor.from_tensor(c, [bm, bn // 2])
+            grid = (min(num_sms, ((M + bm - 1) // bm) * ((N + bn - 1) // bn)),)
+            _persistent_tma_l2_slabfold_kernel[grid](
+                ad, bd, cd, scratch, bias if bias is not None else c,
+                M, N, K, N_SLABS=n_slabs, SLAB_TILES=slab_tiles,
+                BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=CANONICAL_BK,
+                GROUP_M=8, NUM_SMS=num_sms, WARP_SPECIALIZE=ws_f,
+                B_TRANSPOSED=b_transposed, HAS_BIAS=has_bias,
+                OUT_IS_FP16=out_is_fp16, num_warps=nw, num_stages=ns,
+            )
+        elif kind == "tma_2stg":
+            bm, bn, nw, ns, ws_f = cfg
+            m_pad = ((M + bm - 1) // bm) * bm
+            ws = torch.empty((n_slabs * m_pad, N), device=a.device, dtype=torch.float32)
+            ad = TensorDescriptor.from_tensor(a, [bm, CANONICAL_BK])
+            bd = TensorDescriptor.from_tensor(b_raw, [bn, CANONICAL_BK] if b_transposed else [CANONICAL_BK, bn])
+            wsd = TensorDescriptor.from_tensor(ws, [bm, bn])
+            g1 = (((M + bm - 1) // bm) * ((N + bn - 1) // bn), n_slabs)
+            _tma_splitk_stage1_kernel[g1](
+                ad, bd, wsd, M, m_pad, N, K,
+                SLAB_TILES=slab_tiles, BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=CANONICAL_BK,
+                GROUP_M=8, WARP_SPECIALIZE=ws_f, B_TRANSPOSED=b_transposed,
+                num_warps=nw, num_stages=ns,
+            )
+            g2 = ((M * N + 1023) // 1024,)
+            _tma_splitk_stage2_reduce_kernel[g2](
+                ws, bias if bias is not None else c, c,
+                M, m_pad, N, N_SLABS=n_slabs, BLOCK_E=1024, HAS_BIAS=has_bias, num_warps=8,
+            )
         elif kind == "cont_ws0":
             bm, bn, nw, ns = cfg
             ad = TensorDescriptor.from_tensor(a, [bm, CANONICAL_BK])
@@ -1207,6 +1386,31 @@ def _run_large_narrow_tma(
         if N >= 256:
             pool.append(("tcgen05", 2))
 
+    if N >= 256 and N % 16 == 0:
+        l2_cands = [(128, 256, 8, 3, True)]
+        if sm_num >= 100:
+            l2_cands.insert(0, (128, 256, 4, 3, True))
+        for bm, bn, nw, ns, ws_f in l2_cands:
+            if dom is None or amap.get((bm, bn, CANONICAL_BK, nw, True)) == dom:
+                pool.append(("l2_subtile", (bm, bn, nw, ns, ws_f)))
+
+    ws_2stg_bytes = n_slabs * ((M + 127) // 128) * 128 * N * 4
+    if tiles_128 < 2 * num_sms and ws_2stg_bytes <= 64 * 1024 * 1024:
+        stg_cands = [
+            (128, 128, 8, 4, True),
+            (64, 128, 4, 4, True),
+            (64, 128, 8, 4, False),
+            (128, 64, 4, 4, False),
+            (128, 256, 8, 3, True),
+        ]
+        if sm_num >= 100:
+            stg_cands.insert(0, (128, 128, 4, 4, True))
+        for bm, bn, nw, ns, ws_f in stg_cands:
+            if N < bn and bn > 64:
+                continue
+            if dom is None or amap.get((bm, bn, CANONICAL_BK, nw, True)) == dom:
+                pool.append(("tma_2stg", (bm, bn, nw, ns, ws_f)))
+
     for bm, bn, nw, ns in [(128, 128, 8, 4), (128, 64, 4, 4), (64, 128, 4, 4), (64, 128, 8, 4), (256, 64, 8, 3)]:
         if N < bn and bn > 64:
             continue
@@ -1228,6 +1432,8 @@ def _run_large_narrow_tma(
 
     fallback: tuple[str, Any] = ("outer", (128, 64, 4, 4, False))
     best = _autotune_cached(_LARGE_NARROW_BEST, key, pool, _run_choice, a.device, fallback)
+    if best[0] == "tma_2stg":
+        _TMA_2STG_BEST[key] = best[1]
     _run_choice(best)
 
 
@@ -1248,7 +1454,16 @@ def _launch_splitk_direct(
     M, K = a.shape
     N = c.shape[1]
     bm = 16 if M <= 32 else 64
-    bn = 64 if N >= 64 else 32
+    if split_k > 1 or use_ieee_fp32:
+        bn = 64 if N >= 64 else 32
+    elif N <= 512:
+        bn = 16 if M <= 16 else 32
+    elif N <= 2048:
+        bn = 32 if M <= 16 else 64
+    elif N <= 8192:
+        bn = 64
+    else:
+        bn = 128
     ns = 2 if use_ieee_fp32 else 3
     grid = (
         ((M + bm - 1) // bm) * ((N + bn - 1) // bn),
@@ -1348,23 +1563,18 @@ def _unified_gemm_dispatch(
             _run_tma_n1(a, b_raw, c, fused_bias, slab_tiles, b_transposed, num_sms, sm_num)
             return _finish(c)
     else:
-        if tma_aligned:
-            tiles_128 = ((M + 127) // 128) * ((N + 127) // 128)
-            ws_bytes = n_slabs * ((M + 127) // 128) * 128 * N * 4
-            if tiles_128 < num_sms and ws_bytes <= 16 * 1024 * 1024:
-                _run_2stg_tma_splitk(a, b_raw, c, fused_bias, n_slabs, slab_tiles, b_transposed, sm_num)
-                return _finish(c)
+        if tma_aligned and M >= 256:
             _run_large_narrow_tma(a, b_raw, c, fused_bias, n_slabs, slab_tiles, b_transposed, num_sms, sm_num)
             return _finish(c)
 
-        est_tiles_64 = ((M + 63) // 64) * ((N + 63) // 64)
+        est_tiles_128 = ((M + 127) // 128) * ((N + 127) // 128)
         ws_bytes = n_slabs * M * N * 4
-        if est_tiles_64 < 2 * num_sms and ws_bytes <= 20 * 1024 * 1024:
+        if est_tiles_128 < 2 * num_sms and ws_bytes <= 24 * 1024 * 1024:
             cap = 2 if n_slabs <= 2 else (4 if n_slabs <= 4 else (8 if n_slabs <= 8 else 16))
             b_view = b_raw.t() if b_transposed else b_raw
             max_tiles = ((M + 15) // 16) * ((N + 15) // 16)
-            ws = torch.empty((n_slabs, M, N), device=a.device, dtype=torch.float32)
-            sem = _get_stream_sem(a.device, max_tiles)
+            ws = _get_splitk_ws(a.device, n_slabs, M, N, capturing)
+            sem = _get_stream_sem(a.device, max_tiles, capturing)
             tuner = _TUNED_SPLITK_FP32.get(cap) if use_ieee_fp32 else _TUNED_SPLITK.get(cap)
             if capturing or tuner is None:
                 _launch_splitk_direct(
@@ -1372,6 +1582,26 @@ def _unified_gemm_dispatch(
                     split_k=min(4, n_slabs),
                 )
                 return _finish(c)
+
+            m_b, n_b, k_b = _m_bucket(M), (N + 63) >> 6, (K + 63) >> 6
+            has_b = fused_bias is not None
+            fast_k = ("sk", cap, m_b, n_b, k_b, n_slabs, b_transposed, has_b, use_ieee_fp32, a.dtype, a.device.index)
+            best_cfg = _FAST_TUNER_BEST.get(fast_k)
+            if best_cfg is not None:
+                bm_c = best_cfg.kwargs["BLOCK_M"]
+                bn_c = best_cfg.kwargs["BLOCK_N"]
+                sk_c = best_cfg.kwargs["SPLIT_K"]
+                _splitk_serial_kernel[(((M + bm_c - 1) // bm_c) * ((N + bn_c - 1) // bn_c), sk_c)](
+                    a, b_view, c, fused_bias if has_b else c, ws, sem,
+                    M, N, K, n_slabs, slab_tiles,
+                    m_b, n_b, k_b, n_slabs,
+                    a.stride(0), a.stride(1), b_view.stride(0), b_view.stride(1), c.stride(0), c.stride(1),
+                    ws.stride(0), ws.stride(1), ws.stride(2),
+                    B_K_CONTIG=b_transposed, HAS_BIAS=has_b, USE_IEEE_FP32=use_ieee_fp32,
+                    **best_cfg.all_kwargs(),
+                )
+                return _finish(c)
+
             def _grid_sk(meta: dict[str, Any]) -> tuple[int, int]:
                 return (
                     ((M + meta["BLOCK_M"] - 1) // meta["BLOCK_M"]) * ((N + meta["BLOCK_N"] - 1) // meta["BLOCK_N"]),
@@ -1379,13 +1609,15 @@ def _unified_gemm_dispatch(
                 )
 
             tuner[_grid_sk](
-                a, b_view, c, fused_bias if fused_bias is not None else c, ws, sem,
+                a, b_view, c, fused_bias if has_b else c, ws, sem,
                 M, N, K, n_slabs, slab_tiles,
-                _m_bucket(M), (N + 63) >> 6, (K + 63) >> 6, n_slabs,
+                m_b, n_b, k_b, n_slabs,
                 a.stride(0), a.stride(1), b_view.stride(0), b_view.stride(1), c.stride(0), c.stride(1),
                 ws.stride(0), ws.stride(1), ws.stride(2),
-                B_K_CONTIG=b_transposed, HAS_BIAS=(fused_bias is not None), USE_IEEE_FP32=use_ieee_fp32,
+                B_K_CONTIG=b_transposed, HAS_BIAS=has_b, USE_IEEE_FP32=use_ieee_fp32,
             )
+            if getattr(tuner, "best_config", None) is not None:
+                _FAST_TUNER_BEST[fast_k] = tuner.best_config
             return _finish(c)
 
     # Universal LDG SlabFold-SK1 fallback (sm < 90, FP32, or small-M N_SLABS=1)
@@ -1399,6 +1631,24 @@ def _unified_gemm_dispatch(
         )
         return _finish(c)
 
+    m_b, n_b, k_b = _m_bucket(M), (N + 63) >> 6, (K + 63) >> 6
+    has_b = fused_bias is not None
+    fast_k = ("ldg", m_b, n_b, k_b, n_slabs, b_transposed, has_b, use_ieee_fp32, a.dtype, a.device.index)
+    best_cfg = _FAST_TUNER_BEST.get(fast_k)
+    if best_cfg is not None:
+        bm_c = best_cfg.kwargs["BLOCK_M"]
+        bn_c = best_cfg.kwargs["BLOCK_N"]
+        _splitk_serial_kernel[(((M + bm_c - 1) // bm_c) * ((N + bn_c - 1) // bn_c), 1)](
+            a, b_view, c, fused_bias if has_b else c, dummy_ws, dummy_sem,
+            M, N, K, n_slabs, slab_tiles,
+            m_b, n_b, k_b, n_slabs,
+            a.stride(0), a.stride(1), b_view.stride(0), b_view.stride(1), c.stride(0), c.stride(1),
+            0, 0, 0,
+            B_K_CONTIG=b_transposed, HAS_BIAS=has_b, USE_IEEE_FP32=use_ieee_fp32,
+            **best_cfg.all_kwargs(),
+        )
+        return _finish(c)
+
     def _grid_ldg(meta: dict[str, Any]) -> tuple[int, int]:
         return (
             ((M + meta["BLOCK_M"] - 1) // meta["BLOCK_M"]) * ((N + meta["BLOCK_N"] - 1) // meta["BLOCK_N"]),
@@ -1406,13 +1656,15 @@ def _unified_gemm_dispatch(
         )
 
     tuner[_grid_ldg](
-        a, b_view, c, fused_bias if fused_bias is not None else c, dummy_ws, dummy_sem,
+        a, b_view, c, fused_bias if has_b else c, dummy_ws, dummy_sem,
         M, N, K, n_slabs, slab_tiles,
-        _m_bucket(M), (N + 63) >> 6, (K + 63) >> 6, n_slabs,
+        m_b, n_b, k_b, n_slabs,
         a.stride(0), a.stride(1), b_view.stride(0), b_view.stride(1), c.stride(0), c.stride(1),
         0, 0, 0,
-        B_K_CONTIG=b_transposed, HAS_BIAS=(fused_bias is not None), USE_IEEE_FP32=use_ieee_fp32,
+        B_K_CONTIG=b_transposed, HAS_BIAS=has_b, USE_IEEE_FP32=use_ieee_fp32,
     )
+    if getattr(tuner, "best_config", None) is not None:
+        _FAST_TUNER_BEST[fast_k] = tuner.best_config
     return _finish(c)
 
 

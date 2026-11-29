@@ -1,0 +1,487 @@
+{
+  "models": [
+    "thinkingmachines/Inkling-2-Mini",
+    "Qwen/Qwen3.5-9B"
+  ],
+  "cross_chip_h100_vs_b200_parity": {
+    "inkling_2_mini_solo_bf16_sha256_match": {
+      "stock": false,
+      "tml": false,
+      "ours": true
+    },
+    "qwen3_5_9b_solo_bf16_sha256_match": {
+      "stock": false,
+      "tml": true,
+      "ours": true
+    }
+  },
+  "h100": {
+    "tag": "h100",
+    "device_name": "NVIDIA H100 80GB HBM3",
+    "compute_capability": "sm_90",
+    "inkling_2_mini": {
+      "prompt_seq_len": 25,
+      "stacks": {
+        "stock": {
+          "solo_logits_bf16_sha256": "d7c89b62c124d8065b9f59711a5e5c0c26cddcb774b6f407f2933ec531f042d2",
+          "solo_lp32_sha256": "501bcebf9372aec92029a58d7f74e712f114114c2fa7e6602867a6bb5d096518",
+          "batch_flips_bf16_vs_B1": {
+            "1": 0,
+            "4": 374654,
+            "8": 362552,
+            "16": 374577,
+            "32": 365882
+          },
+          "batch_flips_fp32_vs_B1": {
+            "1": 0,
+            "4": 200057,
+            "8": 183526,
+            "16": 200057,
+            "32": 200057
+          },
+          "total_batch_bf16_flips": 1477665,
+          "fixed_B8_moe_cotraffic_bf16_flips": 0,
+          "fixed_B8_prefill_moe_cotraffic_bf16_flips": 0,
+          "fixed_B8_decode_moe_cotraffic_bf16_flips": 0,
+          "prefill_forward_ms_by_B": {
+            "1": 132.742,
+            "4": 133.846,
+            "8": 133.258,
+            "16": 143.396,
+            "32": 155.783
+          },
+          "decode_24tok_s_by_B": {
+            "B1_24tok_s": 3.479,
+            "B4_24tok_s": 3.537,
+            "B8_24tok_s": 3.366,
+            "B16_24tok_s": 3.412
+          },
+          "multi_batch_serve_wall_s": 13.794,
+          "multi_batch_output_tok_per_s": 50.46,
+          "unique_feynman_completions_across_4_regimes": 1,
+          "sample_feynman_completion": "The user asks about Richard Feynman and why path integrals matter in physics. Need answer informative. Need ensure"
+        },
+        "tml": {
+          "solo_logits_bf16_sha256": "a7172fb3f715b367d8ff279ad35d94eaeb708e79edae48da53ea747860015783",
+          "solo_lp32_sha256": "80fae7f49a3f6cc5dfea2058b5868be6eac3b7ebffb21be0457e5716d178e69b",
+          "batch_flips_bf16_vs_B1": {
+            "1": 0,
+            "4": 343781,
+            "8": 384246,
+            "16": 384246,
+            "32": 384246
+          },
+          "batch_flips_fp32_vs_B1": {
+            "1": 0,
+            "4": 200057,
+            "8": 200057,
+            "16": 200057,
+            "32": 200057
+          },
+          "total_batch_bf16_flips": 1496519,
+          "fixed_B8_moe_cotraffic_bf16_flips": 0,
+          "fixed_B8_prefill_moe_cotraffic_bf16_flips": 0,
+          "fixed_B8_decode_moe_cotraffic_bf16_flips": 0,
+          "prefill_forward_ms_by_B": {
+            "1": 186.335,
+            "4": 188.282,
+            "8": 183.731,
+            "16": 182.815,
+            "32": 187.294
+          },
+          "decode_24tok_s_by_B": {
+            "B1_24tok_s": 4.48,
+            "B4_24tok_s": 4.497,
+            "B8_24tok_s": 4.527,
+            "B16_24tok_s": 4.585
+          },
+          "multi_batch_serve_wall_s": 18.091,
+          "multi_batch_output_tok_per_s": 38.47,
+          "unique_feynman_completions_across_4_regimes": 1,
+          "sample_feynman_completion": "The user asks about Richard Feynman and why path integrals matter in physics. Need answer informative. Need ensure"
+        },
+        "ours": {
+          "solo_logits_bf16_sha256": "dd6eb75c3dd2427df61da54fe96210b4a36477389bcc9cd19740102448d6e464",
+          "solo_lp32_sha256": "91e824394678e68bae41e50fc4f1354bd9ba744241947d3f4fafde129cc8d8d6",
+          "batch_flips_bf16_vs_B1": {
+            "1": 0,
+            "4": 0,
+            "8": 0,
+            "16": 0,
+            "32": 0
+          },
+          "batch_flips_fp32_vs_B1": {
+            "1": 0,
+            "4": 0,
+            "8": 0,
+            "16": 0,
+            "32": 0
+          },
+          "total_batch_bf16_flips": 0,
+          "fixed_B8_moe_cotraffic_bf16_flips": 0,
+          "fixed_B8_prefill_moe_cotraffic_bf16_flips": 0,
+          "fixed_B8_decode_moe_cotraffic_bf16_flips": 0,
+          "prefill_forward_ms_by_B": {
+            "1": 1235.215,
+            "4": 1736.719,
+            "8": 1861.024,
+            "16": 1910.8,
+            "32": 1933.492
+          },
+          "decode_24tok_s_by_B": {
+            "B1_24tok_s": 10.307,
+            "B4_24tok_s": 15.064,
+            "B8_24tok_s": 19.404,
+            "B16_24tok_s": 18.683
+          },
+          "multi_batch_serve_wall_s": 63.458,
+          "multi_batch_output_tok_per_s": 10.97,
+          "unique_feynman_completions_across_4_regimes": 1,
+          "sample_feynman_completion": "The user asks about Richard Feynman and why path integrals matter in physics. Need answer informative. Need ensure"
+        }
+      },
+      "summary_ratios": {
+        "ours_speedup_vs_tml_serving": 0.285,
+        "ours_pct_of_stock_serving": 21.7,
+        "tml_slowdown_vs_stock_serving": 1.312
+      }
+    },
+    "qwen3_5_9b": {
+      "prompt_seq_len": 22,
+      "stacks": {
+        "stock": {
+          "solo_logits_bf16_sha256": "8a0c856ba312f8516a804e0f511c102a02e81d07f305a9a85a7b65e257eaff1c",
+          "solo_lp32_sha256": "eed9408db247a5ecac2fafbe613ddaadddf011ca05c57633dad3c935f095b514",
+          "batch_flips_bf16_vs_B1": {
+            "1": 0,
+            "4": 213822,
+            "8": 213822,
+            "16": 216846,
+            "32": 216846
+          },
+          "total_batch_bf16_flips": 861336,
+          "prefill_forward_ms_by_B": {
+            "1": 40.511,
+            "4": 38.372,
+            "8": 39.912,
+            "16": 49.538,
+            "32": 70.383
+          },
+          "multi_batch_serve_wall_s": 45.204,
+          "multi_batch_output_tok_per_s": 20.53,
+          "unique_feynman_completions_across_4_regimes": 1,
+          "sample_feynman_completion": "**Richard Feynman** (1918\u20131988) was an American theoretical physicist who played a pivotal role in the development of quantum"
+        },
+        "tml": {
+          "solo_logits_bf16_sha256": "5294ac01b83dc8266c4f44123af741840f55d83e837ade5631776cbec9df41e1",
+          "solo_lp32_sha256": "d5b612e34bf44b004c215c93b4f6b1e9f03ccd7b67baa5c540a034f2a99008ed",
+          "batch_flips_bf16_vs_B1": {
+            "1": 0,
+            "4": 0,
+            "8": 0,
+            "16": 0,
+            "32": 0
+          },
+          "total_batch_bf16_flips": 0,
+          "prefill_forward_ms_by_B": {
+            "1": 54.078,
+            "4": 53.324,
+            "8": 53.871,
+            "16": 53.607,
+            "32": 88.927
+          },
+          "multi_batch_serve_wall_s": 5.994,
+          "multi_batch_output_tok_per_s": 154.82,
+          "unique_feynman_completions_across_4_regimes": 1,
+          "sample_feynman_completion": "**Richard Feynman** (1918\u20131988) was an American theoretical physicist who played a pivotal role in the development of quantum"
+        },
+        "ours": {
+          "solo_logits_bf16_sha256": "fb044ec7079c5abeafeb62ebfffcb28f5fe295e29040f4a99ec97e2d49aee6f8",
+          "solo_lp32_sha256": "fbe05ab9fff5e544595a2f61d8d9f17be11fdb4aa181643fb15d46c76e81527c",
+          "batch_flips_bf16_vs_B1": {
+            "1": 0,
+            "4": 0,
+            "8": 0,
+            "16": 0,
+            "32": 0
+          },
+          "total_batch_bf16_flips": 0,
+          "prefill_forward_ms_by_B": {
+            "1": 42.187,
+            "4": 43.308,
+            "8": 43.054,
+            "16": 43.226,
+            "32": 47.138
+          },
+          "multi_batch_serve_wall_s": 6.601,
+          "multi_batch_output_tok_per_s": 140.58,
+          "unique_feynman_completions_across_4_regimes": 1,
+          "sample_feynman_completion": "**Richard Feynman** (1918\u20131988) was an American theoretical physicist who played a pivotal role in the development of quantum"
+        }
+      },
+      "summary_ratios": {
+        "ours_speedup_vs_tml_serving": 0.908,
+        "ours_pct_of_stock_serving": 684.8,
+        "tml_slowdown_vs_stock_serving": 0.133
+      }
+    }
+  },
+  "b200": {
+    "tag": "b200",
+    "device_name": "NVIDIA B200",
+    "compute_capability": "sm_100",
+    "inkling_2_mini": {
+      "prompt_seq_len": 25,
+      "stacks": {
+        "stock": {
+          "solo_logits_bf16_sha256": "9cffc43ea4433ebca9a559d38b7829b6e5c3d5797e5eac1d75fa09490137d72b",
+          "solo_lp32_sha256": "efa5e7c0b3137f55caec18e3342be26b67e522fedea96761c5375f50a37f8312",
+          "batch_flips_bf16_vs_B1": {
+            "1": 0,
+            "4": 339699,
+            "8": 367027,
+            "16": 334308,
+            "32": 371165
+          },
+          "batch_flips_fp32_vs_B1": {
+            "1": 0,
+            "4": 173517,
+            "8": 185560,
+            "16": 170884,
+            "32": 187425
+          },
+          "total_batch_bf16_flips": 1412199,
+          "fixed_B8_moe_cotraffic_bf16_flips": 0,
+          "fixed_B8_prefill_moe_cotraffic_bf16_flips": 0,
+          "fixed_B8_decode_moe_cotraffic_bf16_flips": 0,
+          "prefill_forward_ms_by_B": {
+            "1": 77.655,
+            "4": 78.106,
+            "8": 77.384,
+            "16": 80.431,
+            "32": 109.724
+          },
+          "decode_24tok_s_by_B": {
+            "B1_24tok_s": 1.894,
+            "B4_24tok_s": 1.912,
+            "B8_24tok_s": 1.942,
+            "B16_24tok_s": 2.002
+          },
+          "multi_batch_serve_wall_s": 7.75,
+          "multi_batch_output_tok_per_s": 89.8,
+          "unique_feynman_completions_across_4_regimes": 1,
+          "sample_feynman_completion": "The user asks about Richard Feynman and why path integrals matter in physics. Need answer informative. Need ensure"
+        },
+        "tml": {
+          "solo_logits_bf16_sha256": "34a199b8de3959e2f037fbdf0375329f3ccb75756c94d0f0f6b570c080fe429e",
+          "solo_lp32_sha256": "69a11352893d04b0a41f76e2dccb2440cd619b452848559e3716399c22d02fca",
+          "batch_flips_bf16_vs_B1": {
+            "1": 0,
+            "4": 306296,
+            "8": 368362,
+            "16": 352691,
+            "32": 363030
+          },
+          "batch_flips_fp32_vs_B1": {
+            "1": 0,
+            "4": 200057,
+            "8": 200057,
+            "16": 200057,
+            "32": 200057
+          },
+          "total_batch_bf16_flips": 1390379,
+          "fixed_B8_moe_cotraffic_bf16_flips": 0,
+          "fixed_B8_prefill_moe_cotraffic_bf16_flips": 0,
+          "fixed_B8_decode_moe_cotraffic_bf16_flips": 0,
+          "prefill_forward_ms_by_B": {
+            "1": 105.687,
+            "4": 103.214,
+            "8": 104.109,
+            "16": 104.535,
+            "32": 114.175
+          },
+          "decode_24tok_s_by_B": {
+            "B1_24tok_s": 2.519,
+            "B4_24tok_s": 2.537,
+            "B8_24tok_s": 2.577,
+            "B16_24tok_s": 2.535
+          },
+          "multi_batch_serve_wall_s": 10.168,
+          "multi_batch_output_tok_per_s": 68.45,
+          "unique_feynman_completions_across_4_regimes": 1,
+          "sample_feynman_completion": "The user asks about Richard Feynman and why path integrals matter in physics. Need answer informative. Need ensure"
+        },
+        "ours": {
+          "solo_logits_bf16_sha256": "dd6eb75c3dd2427df61da54fe96210b4a36477389bcc9cd19740102448d6e464",
+          "solo_lp32_sha256": "91e824394678e68bae41e50fc4f1354bd9ba744241947d3f4fafde129cc8d8d6",
+          "batch_flips_bf16_vs_B1": {
+            "1": 0,
+            "4": 0,
+            "8": 0,
+            "16": 0,
+            "32": 0
+          },
+          "batch_flips_fp32_vs_B1": {
+            "1": 0,
+            "4": 0,
+            "8": 0,
+            "16": 0,
+            "32": 0
+          },
+          "total_batch_bf16_flips": 0,
+          "fixed_B8_moe_cotraffic_bf16_flips": 0,
+          "fixed_B8_prefill_moe_cotraffic_bf16_flips": 0,
+          "fixed_B8_decode_moe_cotraffic_bf16_flips": 0,
+          "prefill_forward_ms_by_B": {
+            "1": 731.651,
+            "4": 1084.261,
+            "8": 1154.126,
+            "16": 1119.243,
+            "32": 1190.69
+          },
+          "decode_24tok_s_by_B": {
+            "B1_24tok_s": 6.184,
+            "B4_24tok_s": 8.949,
+            "B8_24tok_s": 11.464,
+            "B16_24tok_s": 10.994
+          },
+          "multi_batch_serve_wall_s": 37.592,
+          "multi_batch_output_tok_per_s": 18.51,
+          "unique_feynman_completions_across_4_regimes": 1,
+          "sample_feynman_completion": "The user asks about Richard Feynman and why path integrals matter in physics. Need answer informative. Need ensure"
+        }
+      },
+      "summary_ratios": {
+        "ours_speedup_vs_tml_serving": 0.27,
+        "ours_pct_of_stock_serving": 20.6,
+        "tml_slowdown_vs_stock_serving": 1.312
+      }
+    },
+    "qwen3_5_9b": {
+      "prompt_seq_len": 22,
+      "stacks": {
+        "stock": {
+          "solo_logits_bf16_sha256": "4367c17baadef61168e758bdbed3136d67892008edf33e9aaacab50061a692b4",
+          "solo_lp32_sha256": "e1fe1e6b43b4ca66cf305ef6c465a9942ee58df183a4bc7e558a1f5ae08b3cd8",
+          "batch_flips_bf16_vs_B1": {
+            "1": 0,
+            "4": 0,
+            "8": 0,
+            "16": 0,
+            "32": 0
+          },
+          "total_batch_bf16_flips": 0,
+          "prefill_forward_ms_by_B": {
+            "1": 23.48,
+            "4": 23.055,
+            "8": 22.917,
+            "16": 32.202,
+            "32": 53.142
+          },
+          "multi_batch_serve_wall_s": 2.154,
+          "multi_batch_output_tok_per_s": 430.87,
+          "unique_feynman_completions_across_4_regimes": 1,
+          "sample_feynman_completion": "**Richard Feynman** (1918\u20131988) was an American theoretical physicist who played a pivotal role in the development of quantum"
+        },
+        "tml": {
+          "solo_logits_bf16_sha256": "5294ac01b83dc8266c4f44123af741840f55d83e837ade5631776cbec9df41e1",
+          "solo_lp32_sha256": "d5b612e34bf44b004c215c93b4f6b1e9f03ccd7b67baa5c540a034f2a99008ed",
+          "batch_flips_bf16_vs_B1": {
+            "1": 0,
+            "4": 0,
+            "8": 0,
+            "16": 0,
+            "32": 0
+          },
+          "total_batch_bf16_flips": 0,
+          "prefill_forward_ms_by_B": {
+            "1": 32.076,
+            "4": 31.039,
+            "8": 35.059,
+            "16": 41.83,
+            "32": 70.921
+          },
+          "multi_batch_serve_wall_s": 3.306,
+          "multi_batch_output_tok_per_s": 280.69,
+          "unique_feynman_completions_across_4_regimes": 1,
+          "sample_feynman_completion": "**Richard Feynman** (1918\u20131988) was an American theoretical physicist who played a pivotal role in the development of quantum"
+        },
+        "ours": {
+          "solo_logits_bf16_sha256": "fb044ec7079c5abeafeb62ebfffcb28f5fe295e29040f4a99ec97e2d49aee6f8",
+          "solo_lp32_sha256": "fbe05ab9fff5e544595a2f61d8d9f17be11fdb4aa181643fb15d46c76e81527c",
+          "batch_flips_bf16_vs_B1": {
+            "1": 0,
+            "4": 0,
+            "8": 0,
+            "16": 0,
+            "32": 0
+          },
+          "total_batch_bf16_flips": 0,
+          "prefill_forward_ms_by_B": {
+            "1": 22.852,
+            "4": 23.452,
+            "8": 22.916,
+            "16": 24.21,
+            "32": 35.448
+          },
+          "multi_batch_serve_wall_s": 3.358,
+          "multi_batch_output_tok_per_s": 276.34,
+          "unique_feynman_completions_across_4_regimes": 1,
+          "sample_feynman_completion": "**Richard Feynman** (1918\u20131988) was an American theoretical physicist who played a pivotal role in the development of quantum"
+        }
+      },
+      "hybrid_rl_h100_decode_to_b200_prefill": {
+        "stock": {
+          "sampler": "NVIDIA H100 (sm_90, T=1 autoregressive recurrent decode)",
+          "trainer": "NVIDIA B200 (sm_100a, T=L_p+N_gen single-pass prefill)",
+          "total_logprobs_hashed": 63569920,
+          "full_63M_fp32_sha256_identical": false,
+          "h100_decode_sha256": "bf8039f5423f09719e08184b97d843a369b3de16cd10963757a2ff0917587e68",
+          "b200_prefill_sha256": "141fb278d0c3c1544ce073fadf07e61b8963052fa95fb64dc7cad5067efbfe36",
+          "chosen_token_fp32_bit_flips": 234,
+          "argmax_token_mismatches": 0,
+          "slice_32x248320_fp32_bit_flips": 7625381,
+          "slice_total_elements": 7946240,
+          "mean_kl_sampler_trainer": 0.00029279873706400394,
+          "max_kl_sampler_trainer": 0.0018476895056664944,
+          "max_abs_is_ratio_err": 0.0884469747543335
+        },
+        "tml": {
+          "sampler": "NVIDIA H100 (sm_90, T=1 autoregressive recurrent decode)",
+          "trainer": "NVIDIA B200 (sm_100a, T=L_p+N_gen single-pass prefill)",
+          "total_logprobs_hashed": 63569920,
+          "full_63M_fp32_sha256_identical": false,
+          "h100_decode_sha256": "f2f053cbc75d82ae0dbbda9718b774992f3a25a2566991f0eb194cd9e1b8f405",
+          "b200_prefill_sha256": "5eebfbc4096ac30bbb79e476476b163656cb4c2fc28749ad6814afbf40925366",
+          "chosen_token_fp32_bit_flips": 237,
+          "argmax_token_mismatches": 0,
+          "slice_32x248320_fp32_bit_flips": 7497916,
+          "slice_total_elements": 7946240,
+          "mean_kl_sampler_trainer": 0.00023888525902293622,
+          "max_kl_sampler_trainer": 0.0014164382591843605,
+          "max_abs_is_ratio_err": 0.09445130825042725
+        },
+        "ours": {
+          "sampler": "NVIDIA H100 (sm_90, T=1 autoregressive recurrent decode)",
+          "trainer": "NVIDIA B200 (sm_100a, T=L_p+N_gen single-pass prefill)",
+          "total_logprobs_hashed": 63569920,
+          "full_63M_fp32_sha256_identical": true,
+          "h100_decode_sha256": "8c811eaff403e97ec5e5eac19d3bc0287ee23a6b5f88d18bb27f275c38e9a529",
+          "b200_prefill_sha256": "8c811eaff403e97ec5e5eac19d3bc0287ee23a6b5f88d18bb27f275c38e9a529",
+          "chosen_token_fp32_bit_flips": 0,
+          "argmax_token_mismatches": 0,
+          "slice_32x248320_fp32_bit_flips": 0,
+          "slice_total_elements": 7946240,
+          "mean_kl_sampler_trainer": 0.0,
+          "max_kl_sampler_trainer": 0.0,
+          "max_abs_is_ratio_err": 0.0
+        }
+      },
+      "summary_ratios": {
+        "ours_speedup_vs_tml_serving": 0.985,
+        "ours_pct_of_stock_serving": 64.1,
+        "tml_slowdown_vs_stock_serving": 1.535
+      }
+    }
+  }
+}

@@ -48,6 +48,26 @@ __device__ __forceinline__ float ld_cg_f1(const float* ptr) {
     return v;
 }
 
+__device__ __forceinline__ uint2 ld_cg_u2(const uint2* ptr) {
+    uint2 v;
+    asm volatile(
+        "ld.global.cg.v2.u32 {%0, %1}, [%2];"
+        : "=r"(v.x), "=r"(v.y)
+        : "l"(ptr)
+    );
+    return v;
+}
+
+__device__ __forceinline__ uint2 f4_to_bf16x4_rn(float4 r) {
+    union {
+        __nv_bfloat162 b2[2];
+        uint2 u2;
+    } conv;
+    conv.b2[0] = __float22bfloat162_rn(make_float2(r.x, r.y));
+    conv.b2[1] = __float22bfloat162_rn(make_float2(r.z, r.w));
+    return conv.u2;
+}
+
 template <int TP, int OUT_BF16>
 __global__ void oneshot_bfly_kernel(
     const float* __restrict__ src,
@@ -181,6 +201,206 @@ __global__ void oneshot_bfly_kernel(
     }
 }
 
+template <int TP, int OUT_BF16>
+__global__ void twoshot_bfly_kernel(
+    const float* __restrict__ src,
+    void* __restrict__ dst,
+    size_t n_elems,
+    int rank,
+    float* p0_s0, float* p1_s0, float* p2_s0, float* p3_s0,
+    float* p0_s1, float* p1_s1, float* p2_s1, float* p3_s1,
+    uint32_t* f0, uint32_t* f1, uint32_t* f2, uint32_t* f3,
+    uint32_t* __restrict__ dev_block_epoch
+) {
+    // Bandwidth-optimal 2-shot Reduce-Scatter + All-Gather inside a single CUDA-IPC kernel.
+    // Advances dev_block_epoch[bid] by +2 (ep1 = old+1, ep2 = old+2) so slot1 = ep1 & 1
+    // and slot2 = ep2 & 1 are strictly disjoint and 100% composable with 1-shot (+1) calls.
+    const int bid = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int nblk = MAX_BLOCKS;
+
+    __shared__ uint32_t s_ep1;
+    if (tid == 0) {
+        uint32_t e1 = dev_block_epoch[bid] + 1u;
+        s_ep1 = e1;
+        dev_block_epoch[bid] = e1 + 1u;
+    }
+    __syncthreads();
+    const uint32_t ep1 = s_ep1;
+    const uint32_t ep2 = ep1 + 1u;
+    const int slot1 = (int)(ep1 & 1u);
+    const int slot2 = (int)(ep2 & 1u);
+
+    float* pdata1[4];
+    float* pdata2[4];
+    if (slot1 == 0) {
+        pdata1[0] = p0_s0; pdata1[1] = p1_s0; pdata1[2] = p2_s0; pdata1[3] = p3_s0;
+        pdata2[0] = p0_s1; pdata2[1] = p1_s1; pdata2[2] = p2_s1; pdata2[3] = p3_s1;
+    } else {
+        pdata1[0] = p0_s1; pdata1[1] = p1_s1; pdata1[2] = p2_s1; pdata1[3] = p3_s1;
+        pdata2[0] = p0_s0; pdata2[1] = p1_s0; pdata2[2] = p2_s0; pdata2[3] = p3_s0;
+    }
+    uint32_t* pflags[4] = {f0, f1, f2, f3};
+
+    const size_t n_vec = n_elems >> 2;
+    const size_t chunk = (n_vec + (size_t)nblk - 1) / (size_t)nblk;
+    const size_t raw_lo = (size_t)bid * chunk;
+    const size_t v_lo = (raw_lo < n_vec) ? raw_lo : n_vec;
+    const size_t v_hi = (v_lo + chunk < n_vec) ? (v_lo + chunk) : n_vec;
+    const size_t blk_len = v_hi - v_lo;
+    const size_t sub_chunk = (blk_len + (size_t)TP - 1) / (size_t)TP;
+
+    // 1. Stage local input slice into slot1
+    float* self_in = pdata1[rank];
+    if (src != self_in) {
+        const float4* src_v4 = reinterpret_cast<const float4*>(src);
+        float4* self_v4 = reinterpret_cast<float4*>(self_in);
+        for (size_t i = v_lo + tid; i < v_hi; i += blockDim.x) {
+            self_v4[i] = src_v4[i];
+        }
+        if (bid == nblk - 1) {
+            size_t tail = n_vec << 2;
+            for (size_t j = tail + tid; j < n_elems; j += blockDim.x) {
+                self_in[j] = src[j];
+            }
+        }
+    }
+    __syncthreads();
+
+    // 2. Per-CTA barrier #1 (ep1): guarantees all peers finished prior launch and staged slot1[v_lo..v_hi)
+    if (tid == 0) {
+        asm volatile("fence.acq_rel.sys;" ::: "memory");
+        #pragma unroll
+        for (int p = 0; p < TP; ++p) {
+            if (p != rank) {
+                uint32_t* dst_flag = pflags[p] + bid * TP + rank;
+                asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(dst_flag), "r"(ep1) : "memory");
+            }
+        }
+        #pragma unroll
+        for (int p = 0; p < TP; ++p) {
+            if (p != rank) {
+                uint32_t* my_flag = pflags[rank] + bid * TP + p;
+                uint32_t got = 0;
+                do {
+                    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(got) : "l"(my_flag) : "memory");
+                } while (got < ep1);
+            }
+        }
+    }
+    __syncthreads();
+
+    // 3. Reduce-Scatter: rank reduces ONLY its 1/TP sub-slice of [v_lo, v_hi) using exact .rn butterfly
+    const size_t r_off = (size_t)rank * sub_chunk;
+    const size_t my_lo = v_lo + ((r_off < blk_len) ? r_off : blk_len);
+    const size_t my_hi = (my_lo + sub_chunk < v_hi) ? (my_lo + sub_chunk) : v_hi;
+
+    const float4* v0p = reinterpret_cast<const float4*>(pdata1[0]);
+    const float4* v1p = reinterpret_cast<const float4*>(pdata1[1]);
+    const float4* v2p = (TP == 4) ? reinterpret_cast<const float4*>(pdata1[2]) : nullptr;
+    const float4* v3p = (TP == 4) ? reinterpret_cast<const float4*>(pdata1[3]) : nullptr;
+
+    for (size_t i = my_lo + tid; i < my_hi; i += blockDim.x) {
+        float4 a0 = ld_cg_f4(v0p + i);
+        float4 a1 = ld_cg_f4(v1p + i);
+        float4 s01 = fadd4_rn(a0, a1);
+        float4 res;
+        if constexpr (TP == 2) {
+            res = s01;
+        } else {
+            float4 a2 = ld_cg_f4(v2p + i);
+            float4 a3 = ld_cg_f4(v3p + i);
+            res = fadd4_rn(s01, fadd4_rn(a2, a3));
+        }
+        if constexpr (OUT_BF16) {
+            uint2 packed = f4_to_bf16x4_rn(res);
+            reinterpret_cast<uint2*>(pdata2[rank])[i] = packed;
+            reinterpret_cast<uint2*>(dst)[i] = packed;
+        } else {
+            reinterpret_cast<float4*>(pdata2[rank])[i] = res;
+            reinterpret_cast<float4*>(dst)[i] = res;
+        }
+    }
+
+    if (bid == nblk - 1 && rank == 0) {
+        size_t tail = n_vec << 2;
+        for (size_t j = tail + tid; j < n_elems; j += blockDim.x) {
+            float a0 = ld_cg_f1(pdata1[0] + j);
+            float a1 = ld_cg_f1(pdata1[1] + j);
+            float res = fadd_rn(a0, a1);
+            if constexpr (TP == 4) {
+                float a2 = ld_cg_f1(pdata1[2] + j);
+                float a3 = ld_cg_f1(pdata1[3] + j);
+                res = fadd_rn(res, fadd_rn(a2, a3));
+            }
+            pdata2[0][j] = res;
+            if constexpr (OUT_BF16) {
+                reinterpret_cast<__nv_bfloat16*>(dst)[j] = __float2bfloat16_rn(res);
+            } else {
+                reinterpret_cast<float*>(dst)[j] = res;
+            }
+        }
+    }
+    __syncthreads();
+
+    // 4. Per-CTA barrier #2 (ep2): reduced sub-slices in slot2 are visible across NVLink
+    if (tid == 0) {
+        asm volatile("fence.acq_rel.sys;" ::: "memory");
+        #pragma unroll
+        for (int p = 0; p < TP; ++p) {
+            if (p != rank) {
+                uint32_t* dst_flag = pflags[p] + bid * TP + rank;
+                asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(dst_flag), "r"(ep2) : "memory");
+            }
+        }
+        #pragma unroll
+        for (int p = 0; p < TP; ++p) {
+            if (p != rank) {
+                uint32_t* my_flag = pflags[rank] + bid * TP + p;
+                uint32_t got = 0;
+                do {
+                    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(got) : "l"(my_flag) : "memory");
+                } while (got < ep2);
+            }
+        }
+    }
+    __syncthreads();
+
+    // 5. All-Gather: fetch already-reduced sub-slices from peers (half-bandwidth uint2 when OUT_BF16!)
+    #pragma unroll
+    for (int p = 0; p < TP; ++p) {
+        if (p != rank) {
+            const size_t p_off = (size_t)p * sub_chunk;
+            const size_t p_lo = v_lo + ((p_off < blk_len) ? p_off : blk_len);
+            const size_t p_hi = (p_lo + sub_chunk < v_hi) ? (p_lo + sub_chunk) : v_hi;
+            if constexpr (OUT_BF16) {
+                const uint2* peer_u2 = reinterpret_cast<const uint2*>(pdata2[p]);
+                uint2* dst_u2 = reinterpret_cast<uint2*>(dst);
+                for (size_t i = p_lo + tid; i < p_hi; i += blockDim.x) {
+                    dst_u2[i] = ld_cg_u2(peer_u2 + i);
+                }
+            } else {
+                const float4* peer_f4 = reinterpret_cast<const float4*>(pdata2[p]);
+                float4* dst_f4 = reinterpret_cast<float4*>(dst);
+                for (size_t i = p_lo + tid; i < p_hi; i += blockDim.x) {
+                    dst_f4[i] = ld_cg_f4(peer_f4 + i);
+                }
+            }
+        }
+    }
+    if (bid == nblk - 1 && rank != 0) {
+        size_t tail = n_vec << 2;
+        for (size_t j = tail + tid; j < n_elems; j += blockDim.x) {
+            float res = ld_cg_f1(pdata2[0] + j);
+            if constexpr (OUT_BF16) {
+                reinterpret_cast<__nv_bfloat16*>(dst)[j] = __float2bfloat16_rn(res);
+            } else {
+                reinterpret_cast<float*>(dst)[j] = res;
+            }
+        }
+    }
+}
+
 extern "C" {
 
 void* oneshot_alloc_local(
@@ -298,9 +518,29 @@ int oneshot_launch(
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     const float* src = reinterpret_cast<const float*>(src_ptr);
     void* dst = reinterpret_cast<void*>(dst_ptr);
+    // Switch from latency-optimal 1-shot to bandwidth-optimal 2-shot (Reduce-Scatter + All-Gather) above 2 MB
+    const bool use_twoshot = (n_elems * sizeof(float)) > (2ULL * 1024ULL * 1024ULL);
 
     if (ctx->tp == 2) {
-        if (out_bf16) {
+        if (use_twoshot) {
+            if (out_bf16) {
+                twoshot_bfly_kernel<2, 1><<<blocks, 256, 0, stream>>>(
+                    src, dst, n_elems, ctx->rank,
+                    ctx->peer_data[0][0], ctx->peer_data[0][1], nullptr, nullptr,
+                    ctx->peer_data[1][0], ctx->peer_data[1][1], nullptr, nullptr,
+                    ctx->peer_flags[0], ctx->peer_flags[1], nullptr, nullptr,
+                    ctx->dev_block_epoch
+                );
+            } else {
+                twoshot_bfly_kernel<2, 0><<<blocks, 256, 0, stream>>>(
+                    src, dst, n_elems, ctx->rank,
+                    ctx->peer_data[0][0], ctx->peer_data[0][1], nullptr, nullptr,
+                    ctx->peer_data[1][0], ctx->peer_data[1][1], nullptr, nullptr,
+                    ctx->peer_flags[0], ctx->peer_flags[1], nullptr, nullptr,
+                    ctx->dev_block_epoch
+                );
+            }
+        } else if (out_bf16) {
             oneshot_bfly_kernel<2, 1><<<blocks, 256, 0, stream>>>(
                 src, dst, n_elems, ctx->rank,
                 ctx->peer_data[0][0], ctx->peer_data[0][1], nullptr, nullptr,
@@ -318,7 +558,25 @@ int oneshot_launch(
             );
         }
     } else if (ctx->tp == 4) {
-        if (out_bf16) {
+        if (use_twoshot) {
+            if (out_bf16) {
+                twoshot_bfly_kernel<4, 1><<<blocks, 256, 0, stream>>>(
+                    src, dst, n_elems, ctx->rank,
+                    ctx->peer_data[0][0], ctx->peer_data[0][1], ctx->peer_data[0][2], ctx->peer_data[0][3],
+                    ctx->peer_data[1][0], ctx->peer_data[1][1], ctx->peer_data[1][2], ctx->peer_data[1][3],
+                    ctx->peer_flags[0], ctx->peer_flags[1], ctx->peer_flags[2], ctx->peer_flags[3],
+                    ctx->dev_block_epoch
+                );
+            } else {
+                twoshot_bfly_kernel<4, 0><<<blocks, 256, 0, stream>>>(
+                    src, dst, n_elems, ctx->rank,
+                    ctx->peer_data[0][0], ctx->peer_data[0][1], ctx->peer_data[0][2], ctx->peer_data[0][3],
+                    ctx->peer_data[1][0], ctx->peer_data[1][1], ctx->peer_data[1][2], ctx->peer_data[1][3],
+                    ctx->peer_flags[0], ctx->peer_flags[1], ctx->peer_flags[2], ctx->peer_flags[3],
+                    ctx->dev_block_epoch
+                );
+            }
+        } else if (out_bf16) {
             oneshot_bfly_kernel<4, 1><<<blocks, 256, 0, stream>>>(
                 src, dst, n_elems, ctx->rank,
                 ctx->peer_data[0][0], ctx->peer_data[0][1], ctx->peer_data[0][2], ctx->peer_data[0][3],

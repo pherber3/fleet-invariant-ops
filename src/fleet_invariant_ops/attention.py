@@ -45,6 +45,7 @@ def get_batch_invariant_attention_block_size() -> int:
 
 
 if HAS_TRITON:
+    from .gemm import _fadd_rn, _fmul_rn
 
     @triton.jit
     def _flashdecode_gqa_bi_stage1_kernel(
@@ -142,15 +143,16 @@ if HAS_TRITON:
                 m_new = tl.maximum(m_i, m_p)
                 alpha = tl.where(m_new > -1.0e20, tl.exp(m_i - m_new), 0.0)
                 beta = tl.where(p_valid, tl.exp(m_p - m_new), 0.0)
-                l_new = l_i * alpha + l_p * beta
-                acc = acc * alpha[:, None] + tl.dot((p_exp * beta[:, None]).to(tl.bfloat16), v)
+                l_new = _fadd_rn(_fmul_rn(l_i, alpha), _fmul_rn(l_p, beta))
+                p_scaled = _fmul_rn(p_exp, beta[:, None]).to(tl.bfloat16)
+                acc = _fadd_rn(_fmul_rn(acc, alpha[:, None]), tl.dot(p_scaled, v))
                 m_i = m_new
                 l_i = l_new
 
         has_any = l_i > 0.0
         inv_l = tl.where(has_any, 1.0 / tl.maximum(l_i, 1.0e-30), 0.0)
-        out_split = acc * inv_l[:, None]
-        lse_split = tl.where(has_any, m_i + tl.log(tl.maximum(l_i, 1.0e-30)), -1.0e30)
+        out_split = _fmul_rn(acc, inv_l[:, None])
+        lse_split = tl.where(has_any, _fadd_rn(m_i, tl.log(tl.maximum(l_i, 1.0e-30))), -1.0e30)
 
         po_ptrs = (
             Part_O_ptr
@@ -205,7 +207,7 @@ if HAS_TRITON:
         m_max = tl.max(lse_s, axis=0)
         w = tl.where(sp_mask & (lse_s > -1.0e20), tl.exp(lse_s - m_max), 0.0)
         w_sum = tl.sum(w, axis=0)
-        lse_full = m_max + tl.log(tl.maximum(w_sum, 1.0e-30))
+        lse_full = _fadd_rn(m_max, tl.log(tl.maximum(w_sum, 1.0e-30)))
         w_norm = w / tl.maximum(w_sum, 1.0e-30)
 
         po_ptrs = (
@@ -217,7 +219,7 @@ if HAS_TRITON:
             + d_offs[None, :] * stride_pod
         )
         po = tl.load(po_ptrs, mask=sp_mask[:, None] & d_mask[None, :], other=0.0)
-        out_row = tl.sum(po * w_norm[:, None], axis=0)
+        out_row = tl.sum(_fmul_rn(po, w_norm[:, None]), axis=0)
 
         o_ptrs = Out_ptr + h_idx * stride_oh + s_idx * stride_os + g_idx * stride_og + d_offs * stride_od
         tl.store(o_ptrs, out_row.to(tl.bfloat16), mask=d_mask)
