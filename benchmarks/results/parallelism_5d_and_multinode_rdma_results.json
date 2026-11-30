@@ -209,6 +209,14 @@
     "gpus_per_node": 2,
     "world_size": 4,
     "nvlink_ipc_tier1_active": true,
+    "multinode_dp": {
+      "dp_fsdp": 4,
+      "local_batch": 32,
+      "stock_flips_vs_dp1": 0,
+      "ours_flips_vs_dp1": 0,
+      "stock_sha256": "ba4dd1cdae360fc883bfb2fe4651a4a5736ead5451c454c2c3c9b9d279209908",
+      "ours_sha256": "6c313b597492a0fe02c6bebea1707ee5af49f6b5278a7d0f6c811c9a90e1422e"
+    },
     "multinode_tp_hierarchical_bfly": {
       "stock_nccl_flips_vs_1gpu": 262510,
       "ours_hier_flips_vs_1gpu": 0,
@@ -217,8 +225,32 @@
       "exact_sha256_match_vs_1gpu": true
     },
     "multinode_pp": {
+      "stock_flips_vs_pp1": 0,
       "ours_flips_vs_pp1": 0,
-      "ours_sha256": "1749248314992ac489f090576df6dd95e4976afda216245306ead16c79cd3e8b"
+      "ours_sha256": "1749248314992ac489f090576df6dd95e4976afda216245306ead16c79cd3e8b",
+      "microbatch_sweep": [
+        {
+          "microbatch": 8,
+          "stock_flips_vs_pp1_mb128": 0,
+          "ours_flips_vs_pp1_mb128": 0,
+          "stock_sha256": "1749248314992ac489f090576df6dd95e4976afda216245306ead16c79cd3e8b",
+          "ours_sha256": "1749248314992ac489f090576df6dd95e4976afda216245306ead16c79cd3e8b"
+        },
+        {
+          "microbatch": 32,
+          "stock_flips_vs_pp1_mb128": 0,
+          "ours_flips_vs_pp1_mb128": 0,
+          "stock_sha256": "1749248314992ac489f090576df6dd95e4976afda216245306ead16c79cd3e8b",
+          "ours_sha256": "1749248314992ac489f090576df6dd95e4976afda216245306ead16c79cd3e8b"
+        },
+        {
+          "microbatch": 128,
+          "stock_flips_vs_pp1_mb128": 0,
+          "ours_flips_vs_pp1_mb128": 0,
+          "stock_sha256": "1749248314992ac489f090576df6dd95e4976afda216245306ead16c79cd3e8b",
+          "ours_sha256": "1749248314992ac489f090576df6dd95e4976afda216245306ead16c79cd3e8b"
+        }
+      ]
     },
     "multinode_cp": {
       "stock_ring_flips_vs_cp1": 23,
@@ -301,10 +333,12 @@
           "modal_cloud_provider": "CLOUD_PROVIDER_GCP"
         }
       }
-    ]
+    ],
+    "dp_pp_2x2_fill_wall_seconds": 128.63
   },
   "cross_topology_sha256_identical": {
     "dp_fsdp_1gpu_eq_1x4": true,
+    "dp_fsdp_1gpu_eq_1x4_eq_2x2": true,
     "pp_1gpu_eq_1x4_eq_2x2": true,
     "cp_1gpu_eq_1x4_eq_2x2": true,
     "tp_1gpu_eq_1x4_eq_2x2": true,
