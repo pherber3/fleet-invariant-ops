@@ -85,24 +85,26 @@ In the `vLLM` benchmark (`qwen3_8b_serving_and_rl_results.json`), 100 identical 
 
 ### 3. 300-Step (76,800-Rollout) Disaggregated Cross-Fleet RLVR (`Qwen/Qwen3-8B`, `2x H100 TP=2` $\longleftrightarrow$ `1x B200 TP=1`)
 
-Each arm runs 300 GRPO steps × 64 rollouts/step (19,200 rollouts = 2,457,600 generated tokens/arm) on verifiable multi-step math problems, decoding on `2x H100` (`TP = 2`) and updating rank-16 LoRA adapters (layers 24–35) on `1x B200` (`TP = 1`) (`crossfleet_rlvr_300steps_qwen3_8b.json`).
+Each arm runs 300 GRPO steps × 64 rollouts/step (19,200 rollouts = 2,457,600 generated tokens/arm, `max_new_tokens = 128`) on a deterministic 160-problem procedural integer math suite (128 train / 32 held-out eval across modular arithmetic, 2×2 linear systems, difference-of-squares minus arithmetic progressions, and 3-prime inclusion–exclusion with `\boxed{N}` verification), decoding on `2x H100` (`TP = 2`) and updating rank-16 LoRA adapters (layers 24–35) on `1x B200` (`TP = 1`) (`crossfleet_rlvr_300steps_qwen3_8b.json`).
 
 | RLVR Arm | Peak Held-Out `pass@1` (from 25%–31% Base) | Chosen-Token Flips (of 2,457,600) | Mean / Max Sampler–Learner `KL` | Mean / Max Sequence `|IS - 1|` Error | 300-Step Wall Clock |
 | --- | --- | --- | --- | --- | --- |
-| **`ours_true_onpolicy`** (`CUDAGraph TP=2` + `unmerged_exact` FP32 LoRA) | **87.5%** (steps 100 & 150; 81.2% w/ folded `BF16` LoRA*) | **0 (0.0%)** | **0.0 / 0.0** | **0.0% / 0.0%** | **1,206.0 s (1.48× faster than Stock, 3.47× `TML`)** |
-| `stock_no_is` (Stock `cuBLAS + NCCL`, naive on-policy) | 78.1% (68.8% at step 300) | 642,318 (26.1%) | 2.02e-4 / 2.63e-2 | 8.19% / 3,011% | 1,789.8 s |
-| `stock_tis` (Stock + `C = 2.0` Truncated Importance Sampling) | 68.8% (50.0% at step 300) | 565,616 (23.0%) | 9.54e-4 / 6.56e-1 | 16.20% / 1,112% | 2,703.0 s |
-| `tml_no_is` (Upstream `TML` + stock `TP = 2` `NCCL`) | 62.5% (53.1% at step 300) | 438,450 (17.8%) | 9.92e-5 / 1.49e-2 | 11.38% / 1,649% | 4,189.6 s |
+| **`ours_true_onpolicy`** (`CUDAGraph TP=2` + `unmerged_exact` FP32 LoRA) | **87.5%** (steps 100 & 150; 81.2% w/ folded `BF16` LoRA*) | **0 (0.0%)** | **0.0 / 0.0** | **0.0% / 0.0%** | **1,206.0 s** (0.90× decode / 0.83× sampler vs. Stock `CUDAGraph`†) |
+| `stock_no_is` (Stock `cuBLAS + NCCL`, naive on-policy) | 78.1% (68.8% at step 300) | 642,318 (26.1%) | 2.02e-4 / 2.63e-2 | 8.19% / 3,011% | 1,789.8 s (eager sampler†) |
+| `stock_tis` (Stock + `C = 2.0` Truncated Importance Sampling) | 68.8% (50.0% at step 300) | 565,616 (23.0%) | 9.54e-4 / 6.56e-1 | 16.20% / 1,112% | 2,703.0 s (eager sampler†) |
+| `tml_no_is` (Upstream `TML` + stock `TP = 2` `NCCL`) | 62.5% (53.1% at step 300) | 438,450 (17.8%) | 9.92e-5 / 1.49e-2 | 11.38% / 1,649% | 4,189.6 s (eager sampler†) |
 
 *\*With exact unmerged FP32 LoRA (`lora_mode="unmerged_exact"`), policy updates never stall inside `BF16` weight-folding quantization dead-zones, reaching 87.5% held-out `pass@1` by step 100 (75.0% at step 225, before late unregularized over-optimization to 59.4% at step 300 on the 128-problem train set at constant `lr = 2.5e-4, beta_kl = 0.0`; the prior folded-`BF16` `ours` run reached 81.2% peak / 78.1% step-300 in 2,816.3 s).*
+
+*†The 300-step `stock_no_is`, `stock_tis`, and `tml_no_is` arms used the eager `TP = 2` sampler (`1,789.8`–`4,189.6 s`), whereas `ours_true_onpolicy` used `CUDAGraphTPQwen3Engine`. On the apples-to-apples `stock_cudagraph_reference` inside `crossfleet_rlvr_300steps_qwen3_8b.json` (`CUDA Graph`s enabled on both `TP = 2` samplers), our sampler runs at **9.64 ms/tok vs. 8.66 ms/tok** (**0.90×** Stock `CUDAGraph` decode speed; **0.83×** total sampler speed including prefill, `1.47 s` vs. `1.22 s`) while reducing cross-fleet chosen-token flips from **49.4% (4,045 / 8,192)** to **0% (0 / 8,192)**.*
 
 ### 4. Complete 5D Parallelism (`DP/FSDP`, `PP`, `CP`, `TP`, `EP`) & 2-Node Inter-Node Parity
 
 - **Exact Cross-Topology `SHA-256` Identity (`1 GPU == 1x4 Intra-Node == 2x2 Multi-Node`):** Verified `true` across all five parallelism axes (`parallelism_5d_and_multinode_rdma_results.json` and `h100_4gpu_tp_oneshot_results.json`):
-  - **`DP / FSDP`:** 0 flips across `DP = 1, 2, 4` with `FSDP` `AllGather` (`6c313b59...`).
-  - **`PP`:** 0 flips across `PP` in `{1, 2, 4}` × microbatch in `{8, 32, 128}` + `2x2` multi-node `PP = 4` (`17492483...`, 2.68× pipeline speedup at microbatch 8).
+  - **`DP / FSDP`:** 0 flips across `DP = 1, 2, 4` intra-node and `2x2` multi-node with `FSDP` `AllGather` (`6c313b59...`).
+  - **`PP`:** 0 flips across `PP` in `{1, 2, 4}` × microbatch in `{8, 32, 128}` intra-node and `2x2` multi-node `PP = 4` (`17492483...`, 2.68× pipeline speedup at microbatch 8).
   - **`CP`:** `ContextParallelPageLSE` eliminates Ring-Attention flips (25 at `CP = 2`, 23 at `CP = 4` and `2x2` multi-node) with 0 flips (`864f0b3b...`) at 96.0% of Stock Ring Attention speed.
-  - **`TP`:** `NVLinkOneShotButterfly` achieves 24/24 bit-exact `TP` in `{1, 2, 4}` × `B` in `[1..2048]` (`6e620890...`, `max_is_err = 0.0` vs. 8/24 for `TML` and 4/24 for Stock), and `HierarchicalNodeRDMAButterfly` eliminates 262,510 multi-node `NCCL` flips (`ce7bfb54...`) while cutting inter-node FP32 traffic by the intra-node GPU factor.
+  - **`TP`:** `NVLinkOneShotButterfly` achieves 24/24 bit-exact `TP` in `{1, 2, 4}` × `B` in `[1..2048]` (`6e620890...`, `max_is_err = 0.0` vs. 8/24 for `TML` and 4/24 for Stock), and `HierarchicalNodeRDMAButterfly` eliminates 262,510 multi-node `NCCL` flips (`ce7bfb54...`) while sharding inter-node FP32 exchanges across the `gpus_per_node` rails (`1 / gpus_per_node` per GPU, matching hierarchical Reduce-Scatter rather than a flat inter-node butterfly).
   - **`EP`:** `ExpertParallelCanonicalCombine` eliminates rank-grouped `All-to-All` combine flips across 128-expert Top-8 MoE (`EP = 1, 2, 4` intra-node and `2x2` multi-node, `601d9339...`) with 3.94× `EP = 4` speedup.
 
 ---
