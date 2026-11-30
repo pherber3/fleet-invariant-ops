@@ -909,8 +909,7 @@ def batch_invariant_gated_deltanet(
     initial_state: torch.Tensor | None = None,
     output_final_state: bool = False,
     use_qk_l2norm_in_kernel: bool = False,
-    return_compiled_kernel: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor | None] | tuple[torch.Tensor, torch.Tensor | None, Any]:
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     """
     Canonical head-parallel `GatedDeltaNet` recurrent/prefill operator (`[BLOCK_K=128, BLOCK_V=32]`).
 
@@ -961,13 +960,12 @@ def batch_invariant_gated_deltanet(
             else torch.empty((B, 0, H_v, V), device=query.device, dtype=query.dtype)
         )
         final_ag = state if output_final_state else None
-        return (out_ag, final_ag, None) if return_compiled_kernel else (out_ag, final_ag)
+        return out_ag, final_ag
 
     if not query.is_cuda or not HAS_TRITON:
-        out, final_s = _cpu_canonical_gated_deltanet(
+        return _cpu_canonical_gated_deltanet(
             query, key, value, g, beta, initial_state, output_final_state, use_qk_l2norm_in_kernel
         )
-        return (out, final_s, None) if return_compiled_kernel else (out, final_s)
 
     q_c = query if query.is_contiguous() else query.contiguous()
     k_c = key if key.is_contiguous() else key.contiguous()
@@ -1002,7 +1000,6 @@ def batch_invariant_gated_deltanet(
     block_v = _GDN_BLOCK_V
     q_scale = float(K**-0.5)
 
-    ck = None
     if B > 0 and H_v > 0 and V > 0:
         g0 = B * H_v
         g1 = (V + block_v - 1) // block_v
@@ -1038,9 +1035,7 @@ def batch_invariant_gated_deltanet(
             os0, os1, os2, os3,
             use_qk_l2norm_in_kernel, block_k, block_v,
         )
-        if return_compiled_kernel or not _try_fast_launch(
-            _HYB_CK_CACHE, ck_key, g0, g1, 1, stream_id, aligned, args
-        ):
+        if not _try_fast_launch(_HYB_CK_CACHE, ck_key, g0, g1, 1, stream_id, aligned, args):
             ck = _canonical_gated_deltanet_kernel[(g0, g1)](
                 q_c, k_c, v_c, g_c, b_c, init_c, final_c, out,
                 B, T, H_k, H_v, K, V, q_scale, has_init, save_final,
@@ -1055,8 +1050,6 @@ def batch_invariant_gated_deltanet(
             _cache_fast_launcher(_HYB_CK_CACHE, ck_key, ck, capturing, aligned=aligned)
 
     final_ret = final_c if output_final_state else None
-    if return_compiled_kernel:
-        return out, final_ret, ck
     return out, final_ret
 
 
@@ -1359,15 +1352,6 @@ def batch_invariant_hf_attention_forward(
     return attn_output, attn_weights
 
 
-def batch_invariant_rmsnorm_fast(
-    x: torch.Tensor,
-    weight: torch.Tensor | None = None,
-    eps: float = 1e-6,
-) -> torch.Tensor:
-    """Single-CTA-per-row canonical `.rn` RMSNorm (`sizePerThread == 1`) via unified `reductions.py`."""
-    return batch_invariant_rmsnorm(x, (x.shape[-1],), weight, eps)
-
-
 def batch_invariant_attn_res(
     block_states: torch.Tensor,
     partial_block_states: torch.Tensor,
@@ -1600,7 +1584,7 @@ def _bi_short_conv_forward(
 
 def _bi_rmsnorm_1arg_forward(self_mod: nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
     w = self_mod.weight if self_mod._fio_has_weight else None
-    return batch_invariant_rmsnorm_fast(hidden_states, w, self_mod._fio_eps)
+    return batch_invariant_rmsnorm(hidden_states, (hidden_states.shape[-1],), w, self_mod._fio_eps)
 
 
 def _bi_msg_attn_res_forward(
@@ -1784,7 +1768,9 @@ def patch_hf_hybrid_modules(model: nn.Module) -> dict[str, int]:
     """
     Patch hybrid sequence modules & attention interfaces on a HuggingFace model in-place:
       - `Inkling-2-Mini`: `Inkling2LoopShortConvolution` / `Inkling2ShortConvolution` (`sconv`),
-        `Inkling2LoopDynamicShortConvolution` / `Inkling2DynamicShortConvolution`
+        `Inkling2LoopDynamicShortConvolution` / `Inkling2DynamicShortConvolution`,
+        `Inkling2*RMSNorm` (weighted & unweighted), and `Inkling2*AttentionResidual`
+        (block & message attention residuals)
       - `Qwen/Qwen3.5-9B`: `Qwen3_5GatedDeltaNet` / `Qwen3_5MoeGatedDeltaNet` (canonical `conv1d`
         + unified `GatedDeltaNet` chain)
       - Attention: registers `"fleet_invariant"` (`BI-FlashDecode` + hooked eager fallback) in
@@ -1878,7 +1864,6 @@ __all__ = [
     "batch_invariant_causal_conv1d",
     "batch_invariant_gated_deltanet",
     "batch_invariant_hf_attention_forward",
-    "batch_invariant_rmsnorm_fast",
     "patch_hf_hybrid_modules",
     "unpatch_hf_hybrid_modules",
 ]

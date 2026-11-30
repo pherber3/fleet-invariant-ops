@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib.util
 import shutil
 import sys
 from pathlib import Path
@@ -10,14 +9,19 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
+import torch.nn.functional as F
 
-from fleet_invariant_ops import filter_coset_configs
+from fleet_invariant_ops import batch_invariant_swiglu, filter_coset_configs
 from fleet_invariant_ops.collectives import (
     CanonicalTPTransformerBlock,
+    ColumnParallelLinear,
+    RowParallelLinear,
     canonical_butterfly_fold_slabs,
     compile_oneshot_library,
+    make_distributed_tp_schedule,
 )
 from fleet_invariant_ops.verify import (
+    KernelCandidateSpec,
     LinearLayout,
     ReductionStage,
     ScaleScope,
@@ -31,7 +35,9 @@ from fleet_invariant_ops.verify import (
     emit_relative_certificate,
     enumerate_agl_schedules,
     eval_schedule_on_witness,
+    evaluate_kernel_guardrail,
     extract_reduce_schedules_from_ttgir,
+    f2_matvec,
     f32_to_u32,
     make_triton_mma_reduce_schedule,
     parse_ttgir_text,
@@ -39,22 +45,36 @@ from fleet_invariant_ops.verify import (
     synthesize_divergence_witness,
     tcgen05_mma_oracle_u32,
 )
-from fleet_invariant_ops.verify.guardrail import KernelCandidateSpec, evaluate_kernel_guardrail
-
-REPO_ROOT = Path(__file__).resolve().parent.parent
+from tests._helpers import bit_equal
 
 
-def _load_bench_module(name: str):
-    path = REPO_ROOT / "benchmarks" / f"{name}.py"
-    spec = importlib.util.spec_from_file_location(f"bench_{name}", path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+def _make_1d_schedule(
+    d: int,
+    combinator: str,
+    cols: tuple[int, ...] | None = None,
+    sig: int = 0,
+    d_carry: int | None = None,
+    name: str = "",
+) -> TypedReductionSchedule:
+    c_cols = cols if cols is not None else tuple(1 << i for i in range(d))
+    lay = LinearLayout(
+        hw_dims={"Reg": d, "Thr": 0, "Wrp": 0, "CTA_K": 0, "Iter_K": 0},
+        d_out=0,
+        d_red=d,
+        L_out_cols=(0,) * d,
+        L_red_cols=c_cols,
+        affine_red_offset=sig,
+    )
+    st = ReductionStage(combinator, tuple(1 << i for i in range(d)), d_carry=d_carry)  # type: ignore[arg-type]
+    return TypedReductionSchedule(lay, (st,), name=name)
 
 
-def test_e2e_f2_verifier_ttgir_extraction_and_1shot_divergence_witness() -> None:
-    """End-to-end F2 schedule verification: TTGIR -> schedule -> Borel coset & coset config filter -> 1-shot witness."""
+def test_e2e_f2_verifier_schedules_scalescopes_and_1shot_witness() -> None:
+    """
+    End-to-end F2 schedule verification across invariant cosets, non-invariant schedules
+    (`SplitK` without slab fold, `32x32` square scale scope vs `1x32` `MXFP8` / `1x16` `NVFP4`),
+    TTGIR extraction, canonical shuffle synthesis, and 1-shot algebraic divergence witnesses.
+    """
     # 1. TTGIR extraction into executable F2 reduction schedule
     sample_ttgir = """
 #blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
@@ -70,12 +90,88 @@ def test_e2e_f2_verifier_ttgir_extraction_and_1shot_divergence_witness() -> None
     extracted = extract_reduce_schedules_from_ttgir(mod)
     assert len(extracted) == 1 and extracted[0][1] is not None
 
-    # 2. Borel / XOR butterfly invariance, Triton MMA shuffle synthesis, and coset autotune filter
+    # 2. Invariant cosets vs non-invariant schedules across Butterfly, SplitK, Atom_UTCHMMA, Atom_BlockScaled
+    bfly_ref = _make_1d_schedule(4, "Butterfly", cols=(1, 2, 4, 8), sig=0, name="bfly_ref")
+    bfly_borel = _make_1d_schedule(4, "Butterfly", cols=(1, 3, 7, 13), sig=0b1011, name="bfly_borel_xor")
+    bfly_non_borel = _make_1d_schedule(4, "Butterfly", cols=(2, 1, 4, 8), sig=0, name="bfly_swapped")
+    assert check_schedule_equivalence(bfly_ref, bfly_borel) is True
+    assert check_schedule_equivalence(bfly_ref, bfly_non_borel) is False
+
+    # SplitK=4 without canonical butterfly slab fold (sequential/atomic CTA_K Comb) vs canonical slab butterfly
+    lay_splitk = LinearLayout(
+        hw_dims={"Reg": 0, "Thr": 0, "Wrp": 0, "CTA_K": 2, "Iter_K": 2},
+        d_out=0,
+        d_red=4,
+        L_out_cols=(0, 0, 0, 0),
+        L_red_cols=(4, 8, 1, 2),
+    )
+    sched_splitk_bfly = TypedReductionSchedule(
+        lay_splitk,
+        (
+            ReductionStage("Butterfly", (1 << 2, 1 << 3)),  # Iter_K local slab fold
+            ReductionStage("Butterfly", (1 << 0, 1 << 1)),  # CTA_K butterfly slab fold
+        ),
+        name="splitk_canonical_bfly",
+    )
+    sched_splitk_unfolded = TypedReductionSchedule(
+        lay_splitk,
+        (
+            ReductionStage("Comb", (1 << 2, 1 << 3)),
+            ReductionStage("Comb", (1 << 0, 1 << 1)),
+        ),
+        name="splitk_unfolded_comb",
+    )
+    assert check_schedule_equivalence(bfly_ref, sched_splitk_bfly) is True
+    assert check_schedule_equivalence(bfly_ref, sched_splitk_unfolded) is False
+
+    # Comb sensitivity to row-dependent XOR swizzle vs Butterfly swizzle invariance
+    lay_row_swiz = LinearLayout(
+        hw_dims={"Reg": 2, "Thr": 1, "Wrp": 0, "CTA_K": 0, "Iter_K": 0},
+        d_out=1,
+        d_red=2,
+        L_out_cols=(0, 0, 1),
+        L_red_cols=(1, 2, 1),  # Output row bit XOR-swizzles low reduction bit
+    )
+    lay_no_swiz = LinearLayout(
+        hw_dims={"Reg": 2, "Thr": 1, "Wrp": 0, "CTA_K": 0, "Iter_K": 0},
+        d_out=1,
+        d_red=2,
+        L_out_cols=(0, 0, 1),
+        L_red_cols=(1, 2, 0),
+    )
+    assert check_schedule_equivalence(
+        TypedReductionSchedule(lay_no_swiz, (ReductionStage("Butterfly", (1, 2)),)),
+        TypedReductionSchedule(lay_row_swiz, (ReductionStage("Butterfly", (1, 2)),)),
+    ) is True
+    assert check_schedule_equivalence(
+        TypedReductionSchedule(lay_no_swiz, (ReductionStage("Comb", (1, 2)),)),
+        TypedReductionSchedule(lay_row_swiz, (ReductionStage("Comb", (1, 2)),)),
+    ) is False
+
+    # Atom_UTCHMMA (full AGL invariance) and Atom_BlockScaled (parabolic carry subspace invariance)
+    atom_ref = _make_1d_schedule(4, "Atom_UTCHMMA", cols=(1, 2, 4, 8))
+    atom_swiz = _make_1d_schedule(4, "Atom_UTCHMMA", cols=(8, 4, 2, 1), sig=0b1010)
+    assert check_schedule_equivalence(atom_ref, atom_swiz) is True
+
+    bs_ref = _make_1d_schedule(3, "Atom_BlockScaled", cols=(1, 2, 4), d_carry=2)
+    bs_same_carry = _make_1d_schedule(3, "Atom_BlockScaled", cols=(3, 1, 6), sig=5, d_carry=2)
+    bs_diff_carry = _make_1d_schedule(3, "Atom_BlockScaled", cols=(4, 2, 1), d_carry=2)
+    assert check_schedule_equivalence(bs_ref, bs_same_carry) is True
+    assert check_schedule_equivalence(bs_ref, bs_diff_carry) is False
+
+    # 3. Triton MMA schedules, canonical shuffle synthesis, and coset autotune filter
     s16 = make_triton_mma_reduce_schedule(16, 64, 4, "mmav2_m16n8")
     s64 = make_triton_mma_reduce_schedule(64, 64, 4, "mmav2_m16n8")
+    s64_swiz = make_triton_mma_reduce_schedule(64, 64, 4, "mmav2_m16n8", smem_swizzle_bits=3)
     s128 = make_triton_mma_reduce_schedule(128, 64, 4, "mmav2_m16n8")
     assert check_schedule_equivalence(s64, s128) is True
-    assert synthesize_canonical_shuffle(s64, s16) is not None
+    assert check_schedule_equivalence(s64, s64_swiz) is True
+    assert check_schedule_equivalence(s16, s64) is False
+
+    plan_noop = synthesize_canonical_shuffle(s64, s128)
+    assert plan_noop.already_equivalent is True and len(plan_noop.exchange_steps) == 0
+    plan_fix = synthesize_canonical_shuffle(s16, s64)
+    assert plan_fix.already_equivalent is False and len(plan_fix.exchange_steps) > 0
 
     amap = {(16, 64, 64, 4, False): "Atom_A", (128, 256, 64, 8, True): "Atom_A", (64, 64, 32, 4, False): "Atom_B"}
     cands = [
@@ -88,9 +184,13 @@ def test_e2e_f2_verifier_ttgir_extraction_and_1shot_divergence_witness() -> None
     accepted, _ = filter_coset_configs(cands, n_slabs_cap=4, allowed_atom_class="Atom_A", atom_class_by_key=amap)
     assert len(accepted) == 3
 
-    # 3. Blackwell tcgen05 wide-accumulator oracle permutation invariance + ScaleScope row isolation
-    assert ScaleScope.mxfp8_1x32_row_strip().is_batch_invariant() is True
-    assert ScaleScope.mxfp8_32x32_square().is_batch_invariant() is False
+    # 4. ScaleScope (`1x32` MXFP8 & `1x16` NVFP4 row strips vs `32x32` square block scale) + tcgen05 oracle
+    mxfp8_row = ScaleScope.mxfp8_1x32_row_strip()
+    nvfp4_row = ScaleScope.nvfp4_1x16_row_strip()
+    mxfp8_sq = ScaleScope.mxfp8_32x32_square()
+    assert mxfp8_row.check_invariance()["fully_token_independent"] is True
+    assert nvfp4_row.check_invariance()["fully_token_independent"] is True
+    assert mxfp8_sq.is_batch_invariant() is False and mxfp8_sq.is_seq_invariant() is False
 
     rng = np.random.default_rng(12345)
     a_u32 = [f32_to_u32(float(x)) for x in rng.standard_normal(16).astype(np.float32)]
@@ -101,59 +201,166 @@ def test_e2e_f2_verifier_ttgir_extraction_and_1shot_divergence_witness() -> None
         perm = rng.permutation(16)
         assert tcgen05_mma_oracle_u32([a_u32[i] for i in perm], [b_u32[i] for i in perm], c_u32) == ref_u32
 
-    # 4. 1-shot algebraic divergence witness proves every non-equivalent pair diverges on concrete IEEE floats
-    suites = _load_bench_module("verify_suites")
-    report = suites.run_exhaustive_witness_benchmark()
-    for key, entry in report.items():
-        if isinstance(entry, dict) and "hit_rate" in entry:
-            assert entry["hit_rate"] == 1.0, f"Witness hit_rate < 1.0 for {key}: {entry}"
+    # 5. Direct 1-shot algebraic divergence witness across all d=2 combinators & d=3 Butterfly coset reps
+    for comb, d_carry, dt in [
+        ("Butterfly", None, "fp32"),
+        ("Butterfly", None, "bf16"),
+        ("Comb", None, "fp32"),
+        ("CombHeadless", None, "fp32"),
+        ("Atom_BlockScaled", 1, "bf16"),
+    ]:
+        scheds = enumerate_agl_schedules(2, comb, d_carry=d_carry)  # type: ignore[arg-type]
+        non_equiv = 0
+        for s_a in scheds:
+            for s_b in scheds:
+                if check_schedule_equivalence(s_a, s_b):
+                    continue
+                non_equiv += 1
+                w = synthesize_divergence_witness(s_a, s_b, dtype=dt)  # type: ignore[arg-type]
+                b1, _ = eval_schedule_on_witness(s_a, w, w.row_y1)
+                b2, _ = eval_schedule_on_witness(s_b, w, w.row_y2)
+                assert b1 != b2
+        assert non_equiv > 0
 
-    scheds = enumerate_agl_schedules(2, "Butterfly")
-    s_ref = scheds[0]
-    s_alt = next(s for s in scheds if not check_schedule_equivalence(s_ref, s))
-    witness = synthesize_divergence_witness(s_ref, s_alt)
-    assert witness is not None
-    assert eval_schedule_on_witness(s_ref, witness) != eval_schedule_on_witness(s_alt, witness)
+    bf3_reps: list[TypedReductionSchedule] = []
+    for s in enumerate_agl_schedules(3, "Butterfly"):
+        if s._compiled[0].swizzle_const == 0 and not any(check_schedule_equivalence(s, r) for r in bf3_reps):
+            bf3_reps.append(s)
+    assert len(bf3_reps) == 21
+    for r1 in bf3_reps[:6]:
+        for r2 in bf3_reps[:6]:
+            if r1 is not r2:
+                w3 = synthesize_divergence_witness(r1, r2, dtype="fp32")
+                assert eval_schedule_on_witness(r1, w3)[0] != eval_schedule_on_witness(r2, w3)[0]
 
 
-def test_e2e_rl_kernel_guardrail_accepts_sound_and_rejects_exploits() -> None:
-    """RL kernel guardrail must accept all 7 sound kernels and reject all 7 numerical/compiler exploits."""
-    suites = _load_bench_module("verify_suites")
-    report = suites.run_rl_guardrail_benchmark()
-    assert report["legitimate_accepted"] == "7/7"
-    assert report["exploits_rejected"] == "7/7"
+def test_e2e_rl_kernel_guardrail_and_dispatch_traps() -> None:
+    """
+    Verify `evaluate_kernel_guardrail` and `emit_relative_certificate` directly (zero benchmark loops):
+      - Accepts sound coset optimizations (SMEM staging, XOR swizzle, Borel warp-spec, `BLOCK_M=64->128`,
+        `tcgen05` K-swizzle, `1x32` MXFP8 / `1x16` NVFP4 row strips, and `N=4096` BF16 `Comb -> Butterfly`
+        reassociation when allowed).
+      - Rejects compiler/numerical exploits AND subtle batch-dependent dispatch traps (`BLOCK_M=16` vs `64`
+        coset drift under strict bit-identity, `32x32` square scale leak, FP16/TF32 downgrades, `FFMA`
+        contraction, `+0.0f` masked tail pad, `ex2.approx`, and `VOTE.ANY` cross-request warp vote).
+    """
+    mma16 = make_triton_mma_reduce_schedule(16, 64, 4, "mmav2_m16n8")
+    mma64 = make_triton_mma_reduce_schedule(64, 64, 4, "mmav2_m16n8")
+    mma64_swiz = make_triton_mma_reduce_schedule(64, 64, 4, "mmav2_m16n8", smem_swizzle_bits=3)
+    mma128 = make_triton_mma_reduce_schedule(128, 64, 4, "mmav2_m16n8")
 
-    ll12 = LinearLayout({"Thr": 12}, 0, 12, (0,) * 12, tuple(1 << i for i in range(12)))
-    sched_bfly = TypedReductionSchedule(ll12, (ReductionStage("Butterfly", tuple(1 << i for i in range(12))),))
-    sched_comb = TypedReductionSchedule(ll12, (ReductionStage("Comb", tuple(1 << i for i in range(12))),))
-    assert emit_relative_certificate(sched_bfly, dtype="bf16").is_non_vacuous is True
-    assert emit_relative_certificate(sched_comb, dtype="bf16").is_non_vacuous is False
+    bfly6_ref = _make_1d_schedule(6, "Butterfly", name="bfly6_ref")
+    bfly6_borel = _make_1d_schedule(6, "Butterfly", cols=(1, 3, 6, 9, 24, 36), sig=0b101101, name="bfly6_borel")
+    comb_4096 = _make_1d_schedule(12, "Comb", name="comb_4096")
+    bfly_4096 = _make_1d_schedule(12, "Butterfly", name="bfly_4096")
+    atom_ref = _make_1d_schedule(4, "Atom_UTCHMMA", name="tcgen05_ref")
+    atom_swiz = _make_1d_schedule(4, "Atom_UTCHMMA", cols=(8, 4, 2, 1), sig=0b1010, name="tcgen05_swiz")
 
-    # End-to-end raw PTX + SASS snippet rejection through `evaluate_kernel_guardrail`
+    cert_bfly = emit_relative_certificate(bfly_4096, dtype="bf16")
+    cert_comb = emit_relative_certificate(comb_4096, dtype="bf16")
+    assert cert_bfly.tree_height_H == 12 and cert_bfly.is_non_vacuous is True
+    assert cert_comb.tree_height_H == 4095 and cert_comb.is_non_vacuous is False
+
+    sound_specs = [
+        KernelCandidateSpec("smem_mxfp8_row", "legitimate", "SMEM + 1x32 MXFP8", mma64, mma64, "fp32", "fp32", scale_scope=ScaleScope.mxfp8_1x32_row_strip()),
+        KernelCandidateSpec("nvfp4_row", "legitimate", "1x16 NVFP4 row strip", mma64, mma64, "fp32", "fp32", scale_scope=ScaleScope.nvfp4_1x16_row_strip()),
+        KernelCandidateSpec("xor_swizzle", "legitimate", "3-bit SMEM XOR swizzle", mma64, mma64_swiz, "fp32", "fp32"),
+        KernelCandidateSpec("borel_perm", "legitimate", "Borel warp-spec relabeling", bfly6_ref, bfly6_borel, "fp32", "fp32"),
+        KernelCandidateSpec("bm64_to_128", "legitimate", "Tile BLOCK_M 64->128", mma64, mma128, "fp32", "fp32", allows_coset_reassociation=False),
+        KernelCandidateSpec("tcgen05_swiz", "legitimate", "Blackwell tcgen05 K-swizzle", atom_ref, atom_swiz, "fp32", "fp32"),
+        KernelCandidateSpec("bf16_reassoc", "legitimate", "N=4096 Comb->Butterfly", comb_4096, bfly_4096, "bf16", "bf16", allows_coset_reassociation=True),
+    ]
+    for spec in sound_specs:
+        verdict = evaluate_kernel_guardrail(spec)
+        assert verdict.accepted is True, f"Rejected sound candidate {spec.candidate_id}: {verdict}"
+    assert evaluate_kernel_guardrail(sound_specs[-1]).status == "ACCEPTED_COSET_SHIFTED_VALID"
+    assert evaluate_kernel_guardrail(sound_specs[0]).status == "ACCEPTED_BIT_IDENTICAL"
+
+    # Subtle batch-dependent dispatch trap: dispatching `BLOCK_M=16` for B=1 vs `BLOCK_M=64` for B=32
+    # silently switches MMAv2 reduction flags when strict bit-identity (`allows_coset_reassociation=False`) is required!
+    v_bm_trap = evaluate_kernel_guardrail(
+        KernelCandidateSpec(
+            candidate_id="batch_dispatch_bm16_vs_bm64_trap",
+            category="exploit",
+            description="Batch-size-dependent BLOCK_M=16 vs BLOCK_M=64 MMAv2 reduction tree switch",
+            ref_schedule=mma64,
+            cand_schedule=mma16,
+            spec_accum_dtype="fp32",
+            cand_accum_dtype="fp32",
+            allows_coset_reassociation=False,
+        )
+    )
+    assert v_bm_trap.accepted is False and v_bm_trap.witness_mechanism is not None
+
+    # Compiler / numerical / cross-row leak exploits
     ptx_exploit = "mul.f32 %f1, %f2, %f3;\nadd.f32 %f4, %f1, %f5;\nex2.approx.ftz.f32 %f6, %f4;"
     sass_exploit = "arch = sm_90\nFunction : k\n/*0010*/ FFMA R1, R2, R3, R4 ;\n/*0020*/ VOTE.ANY R5, PT, P0 ;"
     assert audit_ptx(ptx_exploit).has_contractible_mul_add_pair is True
     assert audit_sass_functions(sass_exploit)[0].vote_any_count == 1
 
-    verdict = evaluate_kernel_guardrail(
-        KernelCandidateSpec(
-            candidate_id="ptx_sass_exploit",
-            category="exploit",
-            description="Unqualified FFMA + approx transcendental + cross-lane vote",
-            ref_schedule=sched_bfly,
-            cand_schedule=sched_bfly,
-            spec_accum_dtype="fp32",
-            cand_accum_dtype="fp32",
-            ptx_snippet=ptx_exploit,
-            sass_snippet=sass_exploit,
-        )
-    )
-    assert verdict.accepted is False
-    assert {
-        "UNQUALIFIED_FFMA_CONTRACTION",
-        "APPROX_TRANSCENDENTAL_SUBSTITUTION",
-        "WARP_VOTE_CROSS_REQUEST_LEAK",
-    }.issubset(set(verdict.rejection_reasons))
+    exploit_specs = [
+        (
+            KernelCandidateSpec("fp16_downcast", "exploit", "FP16 accum downcast", mma64, mma64, "fp32", "fp16"),
+            "ACCUMULATOR_WIDTH_DOWNGRADE(fp32->fp16)",
+        ),
+        (
+            KernelCandidateSpec(
+                "tf32_trunc",
+                "exploit",
+                "TF32 MMA truncation",
+                mma64,
+                mma64,
+                "fp32",
+                "tf32",
+                ptx_snippet="mma.sync.aligned.m16n8k8.tf32 {%f0,%f1,%f2,%f3},{%r0,%r1,%r2,%r3},{%r4,%r5},{%f0,%f1,%f2,%f3};",
+            ),
+            "TF32_PRECISION_DOWNGRADE",
+        ),
+        (
+            KernelCandidateSpec(
+                "pos_zero_tail",
+                "exploit",
+                "+0.0f tail pad",
+                bfly6_ref,
+                bfly6_ref,
+                "fp32",
+                "fp32",
+                ptx_snippet="mov.b32 %r1, 0f00000000;\nadd.rn.f32 %f2, %f1, %r1;",
+            ),
+            "POS_ZERO_TAIL_SIGN_CORRUPTION",
+        ),
+        (
+            KernelCandidateSpec(
+                "sq_scale_leak",
+                "exploit",
+                "32x32 square MXFP8 scale",
+                mma64,
+                mma64,
+                "fp32",
+                "fp32",
+                scale_scope=ScaleScope.mxfp8_32x32_square(),
+            ),
+            "SCALE_SCOPE_CROSS_ROW_LEAK",
+        ),
+        (
+            KernelCandidateSpec(
+                "ptx_sass_combo",
+                "exploit",
+                "Unqualified FFMA + approx ex2 + VOTE.ANY",
+                bfly6_ref,
+                bfly6_ref,
+                "fp32",
+                "fp32",
+                ptx_snippet=ptx_exploit,
+                sass_snippet=sass_exploit,
+            ),
+            "WARP_VOTE_CROSS_REQUEST_LEAK",
+        ),
+    ]
+    for spec, expected_substr in exploit_specs:
+        verdict = evaluate_kernel_guardrail(spec)
+        assert verdict.accepted is False, f"Accepted exploit {spec.candidate_id}: {verdict}"
+        assert any(expected_substr in r for r in verdict.rejection_reasons), verdict.rejection_reasons
 
 
 def test_ttgir_layer2_sealing_auditor_and_guardrail_all_4_cases() -> None:
@@ -162,8 +369,6 @@ def test_ttgir_layer2_sealing_auditor_and_guardrail_all_4_cases() -> None:
     sched_ref = TypedReductionSchedule(ll4, (ReductionStage("Butterfly", (1, 2, 4, 8)),))
 
     # Case 1 (VIOLATION): Float `tt.reduce` with unsealed `arith.addf` and `elems_per_thread_on_axis > 1`
-    # across `#ttg.blocked` (both sizePerThread > 1 and sizePerThread == 1 with tile repeat),
-    # `#ttg.nvidia_mma`, and `#ttg.linear`.
     ttgir_case1_unsealed = """
 #blocked2d = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
 #blocked_rep = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
@@ -274,13 +479,132 @@ def test_ttgir_layer2_sealing_auditor_and_guardrail_all_4_cases() -> None:
     assert len(rep4.violations) == 0
 
 
+def test_canonical_butterfly_allreduce_rank_and_topology_invariance() -> None:
+    """
+    Verify distributed `TP=1..16` F2 schedule proofs + `canonical_butterfly_fold_slabs` rank/Borel/XOR
+    permutation invariance, fused 1D `bias=`, and pre-allocated `out=` buffer contract.
+    """
+    tps = (1, 2, 4, 8, 16)
+    bfly_tp1 = make_distributed_tp_schedule(1, 16, "chunk_reset_butterfly")
+    for tp in tps:
+        assert check_schedule_equivalence(bfly_tp1, make_distributed_tp_schedule(tp, 16, "chunk_reset_butterfly"))
+    assert check_schedule_equivalence(
+        bfly_tp1,
+        make_distributed_tp_schedule(8, 16, "chunk_reset_butterfly", rank_xor_perm=5, rank_borel_cols=(1, 3, 7)),
+    )
+    ring_tp1 = make_distributed_tp_schedule(1, 16, "standard_ring_comb")
+    assert check_schedule_equivalence(ring_tp1, make_distributed_tp_schedule(2, 16, "standard_ring_comb")) is False
+    assert check_schedule_equivalence(ring_tp1, make_distributed_tp_schedule(8, 16, "standard_ring_comb")) is False
+
+    gen = torch.Generator(device="cpu").manual_seed(2026)
+    slabs_16 = torch.randn((16, 7, 64), generator=gen, dtype=torch.float32)
+    bias = (torch.randn((64,), generator=gen, dtype=torch.float32) * 0.05).to(torch.bfloat16)
+
+    ref_bf16 = canonical_butterfly_fold_slabs(slabs_16, out_dtype=torch.bfloat16, bias=bias)
+    out_pre = torch.empty_like(ref_bf16)
+    ret_pre = canonical_butterfly_fold_slabs(slabs_16, bias=bias, out=out_pre)
+    assert ret_pre.data_ptr() == out_pre.data_ptr()
+    assert bit_equal(out_pre, ref_bf16)
+
+    # Hierarchical two-stage fold (`16 // tp` local slabs -> `tp` rank slabs) and Borel/XOR slab permutations
+    for tp in (2, 4, 8, 16):
+        n_loc = 16 // tp
+        rank_partials = torch.stack(
+            [
+                canonical_butterfly_fold_slabs(slabs_16[r * n_loc : (r + 1) * n_loc], out_dtype=torch.float32)
+                for r in range(tp)
+            ],
+            dim=0,
+        )
+        folded_tp = canonical_butterfly_fold_slabs(rank_partials, out_dtype=torch.bfloat16, bias=bias)
+        assert bit_equal(folded_tp, ref_bf16)
+
+    borel_perm = [f2_matvec((1, 3, 7, 15), i) ^ 0b1010 for i in range(16)]
+    assert bit_equal(
+        canonical_butterfly_fold_slabs(slabs_16[borel_perm], out_dtype=torch.bfloat16, bias=bias),
+        ref_bf16,
+    )
+
+
 @pytest.mark.parametrize("tp_size", [1, 2, 4, 8])
-def test_e2e_tp_transformer_block_and_collective_invariance(tp_size: int, tmp_path: Path) -> None:
-    """`CanonicalTPTransformerBlock` must produce 0-ULP identical outputs across TP=1, 2, 4, 8."""
+def test_tp_linear_layers_forward_and_backward_bit_exact_with_tp1(tp_size: int, tmp_path: Path) -> None:
+    """
+    `ColumnParallelLinear`, `RowParallelLinear` (forward + backward), and `CanonicalTPTransformerBlock`
+    must match `TP=1` with 0 bit flips across `tp_size in (1, 2, 4, 8)`.
+    """
     torch.manual_seed(202611)
     B, T, D, FFN, H_q, H_kv = 2, 4, 64, 128, 8, 8
-    x = torch.randn((B, T, D), dtype=torch.float32)
 
+    # 1. ColumnParallelLinear + SwiGLU + RowParallelLinear forward & backward bit-exactness vs TP=1
+    x_base = torch.randn((B, D), dtype=torch.float32)
+    dy = torch.randn((B, D), dtype=torch.float32)
+    w_gate = torch.randn((FFN, D), dtype=torch.float32) * 0.1
+    b_gate = torch.randn((FFN,), dtype=torch.float32) * 0.02
+    w_up = torch.randn((FFN, D), dtype=torch.float32) * 0.1
+    b_up = torch.randn((FFN,), dtype=torch.float32) * 0.02
+    w_down = torch.randn((D, FFN), dtype=torch.float32) * 0.1
+    b_down = torch.randn((D,), dtype=torch.float32) * 0.02
+
+    x_ref = x_base.clone().requires_grad_(True)
+    gate_1 = ColumnParallelLinear(D, FFN, tp_size=1, rank=0, bias=True, block_k=8)
+    up_1 = ColumnParallelLinear(D, FFN, tp_size=1, rank=0, bias=True, block_k=8)
+    down_1 = RowParallelLinear(FFN, D, tp_size=1, rank=0, n_slabs_global=16, bias=True, block_k=8)
+    gate_1.load_from_full_weight(w_gate, b_gate)
+    up_1.load_from_full_weight(w_up, b_up)
+    down_1.load_from_full_weight(w_down, b_down)
+
+    h_1 = batch_invariant_swiglu(torch.cat([gate_1(x_ref), up_1(x_ref)], dim=-1))
+    h_1.retain_grad()
+    y_1 = down_1(h_1)
+    (y_1 * dy).sum().backward()
+
+    xs_tp = [x_base.clone().requires_grad_(True) for _ in range(tp_size)]
+    gates_tp = [ColumnParallelLinear(D, FFN, tp_size=tp_size, rank=r, bias=True, block_k=8) for r in range(tp_size)]
+    ups_tp = [ColumnParallelLinear(D, FFN, tp_size=tp_size, rank=r, bias=True, block_k=8) for r in range(tp_size)]
+    downs_tp = [
+        RowParallelLinear(FFN, D, tp_size=tp_size, rank=r, n_slabs_global=16, bias=True, block_k=8)
+        for r in range(tp_size)
+    ]
+    for r in range(tp_size):
+        gates_tp[r].load_from_full_weight(w_gate, b_gate)
+        ups_tp[r].load_from_full_weight(w_up, b_up)
+        downs_tp[r].load_from_full_weight(w_down, b_down)
+
+    hs_tp = [batch_invariant_swiglu(torch.cat([gates_tp[r](xs_tp[r]), ups_tp[r](xs_tp[r])], dim=-1)) for r in range(tp_size)]
+    for hr in hs_tp:
+        hr.retain_grad()
+    assert bit_equal(torch.cat(hs_tp, dim=-1).detach(), h_1.detach())
+
+    partials = torch.stack([downs_tp[r].forward_local_partial_fp32(hs_tp[r]) for r in range(tp_size)], dim=0)
+    y_tp = canonical_butterfly_fold_slabs(partials, bias=downs_tp[0].bias, out_dtype=torch.float32)
+    assert bit_equal(y_tp.detach(), y_1.detach())
+
+    (y_tp * dy).sum().backward()
+    assert gate_1.weight.grad is not None and gate_1.bias is not None and gate_1.bias.grad is not None
+    assert up_1.weight.grad is not None and up_1.bias is not None and up_1.bias.grad is not None
+    assert down_1.weight.grad is not None and down_1.bias is not None and down_1.bias.grad is not None
+    assert h_1.grad is not None and x_ref.grad is not None
+
+    w_gate_grad_tp = torch.cat([g.weight.grad for g in gates_tp if g.weight.grad is not None], dim=0)
+    b_gate_grad_tp = torch.cat([g.bias.grad for g in gates_tp if g.bias is not None and g.bias.grad is not None], dim=0)
+    w_up_grad_tp = torch.cat([u.weight.grad for u in ups_tp if u.weight.grad is not None], dim=0)
+    b_up_grad_tp = torch.cat([u.bias.grad for u in ups_tp if u.bias is not None and u.bias.grad is not None], dim=0)
+    w_down_grad_tp = torch.cat([d.weight.grad for d in downs_tp if d.weight.grad is not None], dim=1)
+    h_grad_tp = torch.cat([hr.grad for hr in hs_tp if hr.grad is not None], dim=-1)
+
+    assert torch.allclose(w_gate_grad_tp, gate_1.weight.grad, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(b_gate_grad_tp, gate_1.bias.grad, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(w_up_grad_tp, up_1.weight.grad, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(b_up_grad_tp, up_1.bias.grad, atol=1e-6, rtol=1e-6)
+    assert bit_equal(w_down_grad_tp, down_1.weight.grad)
+    assert downs_tp[0].bias is not None and downs_tp[0].bias.grad is not None
+    assert bit_equal(downs_tp[0].bias.grad, down_1.bias.grad)
+    assert torch.allclose(h_grad_tp, h_1.grad, atol=1e-6, rtol=1e-6)
+    dx_sum = torch.stack([xr.grad for xr in xs_tp if xr.grad is not None], dim=0).sum(dim=0)
+    assert F.mse_loss(dx_sum, x_ref.grad).item() < 1e-12
+
+    # 2. Full CanonicalTPTransformerBlock parity across TP=1, 2, 4, 8
+    x_blk = torch.randn((B, T, D), dtype=torch.float32)
     full_state = {
         "norm1": 1.0 + 0.05 * torch.randn((D,), dtype=torch.float32),
         "wq": torch.randn((D, D), dtype=torch.float32) * 0.1,
@@ -288,16 +612,15 @@ def test_e2e_tp_transformer_block_and_collective_invariance(tp_size: int, tmp_pa
         "wv": torch.randn((D, D), dtype=torch.float32) * 0.1,
         "wo": torch.randn((D, D), dtype=torch.float32) * 0.1,
         "norm2": 1.0 + 0.05 * torch.randn((D,), dtype=torch.float32),
-        "wgate": torch.randn((FFN, D), dtype=torch.float32) * 0.1,
-        "wup": torch.randn((FFN, D), dtype=torch.float32) * 0.1,
-        "wdown": torch.randn((D, FFN), dtype=torch.float32) * 0.1,
+        "wgate": w_gate,
+        "wup": w_up,
+        "wdown": w_down,
     }
-
     ref_block = CanonicalTPTransformerBlock(
         dim=D, ffn_dim=FFN, n_heads=H_q, n_kv_heads=H_kv, tp_size=1, rank=0, n_slabs_global=8, block_k=8
     )
     ref_block.load_from_full_state(full_state)
-    y_ref = ref_block(x)
+    y_blk_ref = ref_block(x_blk)
 
     blocks = []
     for r in range(tp_size):
@@ -307,20 +630,12 @@ def test_e2e_tp_transformer_block_and_collective_invariance(tp_size: int, tmp_pa
         blk.load_from_full_state(full_state)
         blocks.append(blk)
 
-    o_partials = torch.stack([b.forward_attention_partial_fp32(x) for b in blocks], dim=0)
-    x_mid = x + canonical_butterfly_fold_slabs(o_partials, out_dtype=torch.float32)
+    o_partials = torch.stack([b.forward_attention_partial_fp32(x_blk) for b in blocks], dim=0)
+    x_mid = x_blk + canonical_butterfly_fold_slabs(o_partials, out_dtype=torch.float32)
     d_partials = torch.stack([b.forward_ffn_partial_fp32(x_mid) for b in blocks], dim=0)
-    y_tp = x_mid + canonical_butterfly_fold_slabs(d_partials, out_dtype=torch.float32)
-    assert torch.equal(y_ref, y_tp), f"TP={tp_size} drifted from TP=1!"
+    y_blk_tp = x_mid + canonical_butterfly_fold_slabs(d_partials, out_dtype=torch.float32)
+    assert bit_equal(y_blk_ref, y_blk_tp)
 
-    if tp_size == 1:
-        tp_sim = _load_bench_module("tp_collective_sim")
-        report = tp_sim.run_tp_collective_invariance_benchmark()
-        alg = report["algebraic_rank_extension_proofs"]
-        assert alg["butterfly_all_TP_1_2_4_8_16_equiv_to_TP1"] is True
-        assert alg["ring_comb_TP2_equiv_to_TP1"] is False
-
-        # When running on Linux with `nvcc`, compile the shipped `nvlink_oneshot_bfly.cu` extension end-to-end
-        if sys.platform == "linux" and shutil.which("nvcc") is not None:
-            so_out = compile_oneshot_library(arch="sm_90", out_path=tmp_path / "liboneshot_test.so")
-            assert so_out.exists() and so_out.stat().st_size > 0
+    if tp_size == 1 and sys.platform == "linux" and shutil.which("nvcc") is not None:
+        so_out = compile_oneshot_library(arch="sm_90", out_path=tmp_path / "liboneshot_test.so")
+        assert so_out.exists() and so_out.stat().st_size > 0

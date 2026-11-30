@@ -15,10 +15,10 @@ Provides:
       arbitrary KV cache `block_size` (`16`, `32`, `64`, ...) with a single-block fast
       path at `block_size == 64`, full `CUDA Graph` capture safety, and an exact CPU
       reference fallback.
-  - `batch_invariant_fused_add_rmsnorm(...)`:
-      Single-pass IEEE `.rn` fused residual-add + RMSNorm Triton kernel (plus exact
-      row-independent CPU fallback) matching `res_new = bf16(x + res); rmsnorm(res_new)`
-      bit-for-bit across all batch sizes and across `H100 == B200`.
+  - `fleet_vllm_linear(...)` & `torch.library.custom_op` wrappers:
+      CUDAGraph-safe linear dispatch plus zero-graph-break `torch.compile` custom ops
+      delegating `RMSNorm`, fused residual-add + `RMSNorm` (`batch_invariant_fused_add_rmsnorm`),
+      and `SiluAndMul` (`batch_invariant_swiglu`) directly to `reductions.py`.
   - `warmup_vllm_gemm_cache(...)` & `warmup_vllm_gemm_cache_from_model(...)`:
       Pre-populates `gemm.py`'s `_FAST_TUNER_BEST`, `_TMA_BEST_CACHE`, and
       `_LARGE_NARROW_BEST` before `vLLM` captures its `CUDA Graph` buckets so captured
@@ -420,23 +420,6 @@ if HAS_TRITON:
 # ==============================================================================
 
 
-def batch_invariant_vllm_rmsnorm(
-    x: torch.Tensor,
-    weight: torch.Tensor | None = None,
-    eps: float = 1e-6,
-) -> torch.Tensor:
-    """Batch- and cross-chip fleet-invariant RMSNorm delegating to unified `reductions.py`."""
-    return batch_invariant_rmsnorm(x, (x.shape[-1],), weight, eps)
-
-
-def batch_invariant_silu_and_mul(
-    x: torch.Tensor,
-    out: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Batch- and cross-chip fleet-invariant `silu(x[..., :d]) * x[..., d:]` delegating to `reductions.py`."""
-    return batch_invariant_swiglu(x, out=out)
-
-
 def fleet_packed_paged_attention_forward(
     q: torch.Tensor,
     key_cache: torch.Tensor,
@@ -651,7 +634,7 @@ def _ensure_custom_ops() -> None:
         def _op_vllm_rmsnorm(
             x: torch.Tensor, weight: torch.Tensor | None, eps: float
         ) -> torch.Tensor:
-            return batch_invariant_vllm_rmsnorm(x, weight, float(eps))
+            return batch_invariant_rmsnorm(x, (x.shape[-1],), weight, float(eps))
 
         @_op_vllm_rmsnorm.register_fake
         def _fake_vllm_rmsnorm(
@@ -679,7 +662,7 @@ def _ensure_custom_ops() -> None:
 
         @torch.library.custom_op("fleet_invariant_ops::vllm_silu_and_mul", mutates_args=())
         def _op_vllm_silu_and_mul(x: torch.Tensor) -> torch.Tensor:
-            return batch_invariant_silu_and_mul(x)
+            return batch_invariant_swiglu(x)
 
         @_op_vllm_silu_and_mul.register_fake
         def _fake_vllm_silu_and_mul(x: torch.Tensor) -> torch.Tensor:
@@ -1504,9 +1487,6 @@ def vllm_fleet_invariant_mode(
 
 __all__ = [
     "DEFAULT_WARMUP_M_BUCKETS",
-    "batch_invariant_fused_add_rmsnorm",
-    "batch_invariant_silu_and_mul",
-    "batch_invariant_vllm_rmsnorm",
     "disable_vllm_fleet_invariant_mode",
     "enable_vllm_fleet_invariant_mode",
     "fleet_packed_paged_attention_forward",

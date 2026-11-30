@@ -3,35 +3,34 @@
 from __future__ import annotations
 
 import enum
+import math
 import os
 import sys
 import types
+from dataclasses import dataclass
+from typing import Any
 
 import pytest
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
-from fleet_invariant_ops.attention import (
+from fleet_invariant_ops import (
     CANONICAL_ATTENTION_BLOCK_SIZE,
     BatchInvariantFlashDecodeWorkspace,
-    flashdecode_gqa_bi_forward,
-)
-from fleet_invariant_ops.hybrid import batch_invariant_rmsnorm_fast
-from fleet_invariant_ops.ops import (
-    batch_invariant_rmsnorm,
-    is_batch_invariant_mode_enabled,
-    set_batch_invariant_mode,
-)
-from fleet_invariant_ops.vllm_backend import (
     batch_invariant_fused_add_rmsnorm,
-    batch_invariant_vllm_rmsnorm,
     disable_vllm_fleet_invariant_mode,
     enable_vllm_fleet_invariant_mode,
+    flashdecode_gqa_bi_forward,
     fleet_packed_paged_attention_forward,
-    fleet_vllm_linear,
-    is_vllm_fleet_invariant_mode_enabled,
+    is_batch_invariant_mode_enabled,
+    set_batch_invariant_mode,
     vllm_fleet_invariant_mode,
     warmup_vllm_gemm_cache,
+)
+from fleet_invariant_ops.vllm_backend import (
+    fleet_vllm_linear,
+    is_vllm_fleet_invariant_mode_enabled,
 )
 from tests._helpers import bit_equal as _bit_equal
 from tests._helpers import get_test_device as _device
@@ -55,8 +54,10 @@ def _scatter_kv_to_paged_cache(
         value_cache[pb, bo] = v_seq[i]
 
 
-def test_vllm_mode_lifecycle_and_context_manager() -> None:
+def test_vllm_mode_lifecycle_and_context_manager(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify enable/disable idempotency, exception recovery, outer `set_batch_invariant_mode` preservation, and env restore."""
     assert not is_vllm_fleet_invariant_mode_enabled()
+    assert not is_batch_invariant_mode_enabled()
 
     info = enable_vllm_fleet_invariant_mode()
     assert not info["already_enabled"]
@@ -66,6 +67,7 @@ def test_vllm_mode_lifecycle_and_context_manager() -> None:
     assert info2["already_enabled"]
     disable_vllm_fleet_invariant_mode()
     assert not is_vllm_fleet_invariant_mode_enabled()
+    assert not is_batch_invariant_mode_enabled()
 
     with vllm_fleet_invariant_mode(True):
         assert is_vllm_fleet_invariant_mode_enabled()
@@ -79,39 +81,43 @@ def test_vllm_mode_lifecycle_and_context_manager() -> None:
         raise RuntimeError("recover")
     assert not is_vllm_fleet_invariant_mode_enabled()
 
+    # Outer `set_batch_invariant_mode(True)` scope and pre-set environment variables must be preserved and restored
+    monkeypatch.setenv("VLLM_ATTENTION_BACKEND", "FLASHINFER")
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
+    monkeypatch.setenv("VLLM_USE_FLASHINFER_SAMPLER", "1")
+    monkeypatch.setenv("VLLM_USE_AOT_COMPILE", "1")
 
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-@pytest.mark.parametrize("D", [128, 512])
-def test_fused_add_rmsnorm_batch_invariance_and_step_equivalence(dtype: torch.dtype, D: int) -> None:
-    """Fused add + RMSNorm must be 0-bit batch-invariant across B=1,3,17,64 and match unfused add+rmsnorm."""
-    dev = _device()
-    torch.manual_seed(2026)
-    B_max = 64
-    x = torch.randn((B_max, D), dtype=dtype, device=dev) * 0.5
-    res = torch.randn((B_max, D), dtype=dtype, device=dev) * 0.5
-    w = (torch.ones((D,), dtype=dtype, device=dev) + 0.1 * torch.randn((D,), dtype=dtype, device=dev)).contiguous()
-    eps = 1e-6
+    with set_batch_invariant_mode(True):
+        assert is_batch_invariant_mode_enabled()
+        with vllm_fleet_invariant_mode(True):
+            assert is_vllm_fleet_invariant_mode_enabled()
+            assert is_batch_invariant_mode_enabled()
+            assert os.environ.get("VLLM_ATTENTION_BACKEND") == "TRITON_ATTN"
+            assert os.environ.get("VLLM_ENABLE_V1_MULTIPROCESSING") == "0"
+            assert os.environ.get("VLLM_USE_FLASHINFER_SAMPLER") == "0"
+            assert os.environ.get("VLLM_USE_AOT_COMPILE") == "0"
 
-    out_64, res_64 = batch_invariant_fused_add_rmsnorm(x, res, w, eps=eps)
-    assert out_64.shape == x.shape and res_64.shape == res.shape
-    assert out_64.dtype == dtype and res_64.dtype == dtype
+            with vllm_fleet_invariant_mode(False):
+                assert not is_vllm_fleet_invariant_mode_enabled()
+                assert is_batch_invariant_mode_enabled()
+                assert os.environ.get("VLLM_ATTENTION_BACKEND") == "FLASHINFER"
 
-    for b in (1, 3, 17, 33):
-        out_b, res_b = batch_invariant_fused_add_rmsnorm(x[:b], res[:b], w, eps=eps)
-        assert _bit_equal(out_b[:1], out_64[:1]), f"fused_add_rmsnorm out mismatch at B={b}, D={D}, dtype={dtype}"
-        assert _bit_equal(res_b[:1], res_64[:1]), f"fused_add_rmsnorm res mismatch at B={b}, D={D}, dtype={dtype}"
+            assert is_vllm_fleet_invariant_mode_enabled()
+            assert is_batch_invariant_mode_enabled()
+            assert os.environ.get("VLLM_ATTENTION_BACKEND") == "TRITON_ATTN"
 
-    # Verify exact match with separate FP32 add -> cast -> batch_invariant_vllm_rmsnorm
-    res_expected = (x[:1].float() + res[:1].float()).to(dtype)
-    out_expected = batch_invariant_vllm_rmsnorm(res_expected, w, eps=eps)
-    assert _bit_equal(res_64[:1], res_expected)
-    assert _bit_equal(out_64[:1], out_expected)
+        assert not is_vllm_fleet_invariant_mode_enabled()
+        assert is_batch_invariant_mode_enabled(), "Outer set_batch_invariant_mode(True) was clobbered"
+        assert os.environ.get("VLLM_ATTENTION_BACKEND") == "FLASHINFER"
+        assert os.environ.get("VLLM_ENABLE_V1_MULTIPROCESSING") == "1"
+        assert os.environ.get("VLLM_USE_FLASHINFER_SAMPLER") == "1"
+        assert os.environ.get("VLLM_USE_AOT_COMPILE") == "1"
 
-    # Also test weightless (weight=None) and 3D shape
-    out_nw_64, res_nw_64 = batch_invariant_fused_add_rmsnorm(x.view(8, 8, D), res.view(8, 8, D), None, eps=eps)
-    out_nw_1, res_nw_1 = batch_invariant_fused_add_rmsnorm(x[:1].view(1, 1, D), res[:1].view(1, 1, D), None, eps=eps)
-    assert _bit_equal(out_nw_64[0, 0], out_nw_1[0, 0])
-    assert _bit_equal(res_nw_64[0, 0], res_nw_1[0, 0])
+        with pytest.raises(ValueError, match="inner_err"), vllm_fleet_invariant_mode(True):
+            raise ValueError("inner_err")
+        assert is_batch_invariant_mode_enabled()
+
+    assert not is_batch_invariant_mode_enabled()
 
 
 @pytest.mark.parametrize("kv_block_size", [64, 16])
@@ -138,13 +144,12 @@ def test_packed_prefill_chunked_prefill_decode_and_bi_flashdecode_bit_exact(
     k_seq = (torch.randn((L, H_kv, D_h), dtype=dtype, device=dev) * 0.25).contiguous()
     v_seq = (torch.randn((L, H_kv, D_h), dtype=dtype, device=dev) * 0.25).contiguous()
 
-    # Allocate paged KV cache with NaN poison in unused slots to verify strict bounds masking!
+    # Allocate paged KV cache with NaN poison in unused slots to verify strict bounds masking
     blocks_per_seq = (T_cap + kv_block_size - 1) // kv_block_size
     num_total_blocks = blocks_per_seq * 5 + 7
     key_cache = torch.full((num_total_blocks, kv_block_size, H_kv, D_h), float("nan"), dtype=dtype, device=dev)
     value_cache = torch.full((num_total_blocks, kv_block_size, H_kv, D_h), float("nan"), dtype=dtype, device=dev)
 
-    # Scrambled non-contiguous physical block IDs for target sequence
     perm = torch.randperm(num_total_blocks, generator=torch.Generator().manual_seed(42)).tolist()
     target_blocks = perm[:blocks_per_seq]
     _scatter_kv_to_paged_cache(k_seq, v_seq, key_cache, value_cache, target_blocks, start_pos=0)
@@ -201,7 +206,6 @@ def test_packed_prefill_chunked_prefill_decode_and_bi_flashdecode_bit_exact(
     other_blocks2 = perm[2 * blocks_per_seq : 3 * blocks_per_seq]
     _scatter_kv_to_paged_cache(other_k2, other_v2, key_cache, value_cache, other_blocks2, start_pos=0)
 
-    # Pack: [other_prefill(73), target_chunk(37..87), other_decode(1), empty_pad(0)]
     target_slice = q_seq[37:87]
     q_mixed = torch.cat([other_q1, target_slice, other_q2], dim=0)
     cu_mixed = torch.tensor([0, 73, 73 + 50, 73 + 50 + 1, 73 + 50 + 1], dtype=torch.int32, device=dev)
@@ -218,14 +222,14 @@ def test_packed_prefill_chunked_prefill_decode_and_bi_flashdecode_bit_exact(
         f"Mixed prefill+decode != full prefill (kv_block_size={kv_block_size}, gqa={gqa_cfg})"
     )
 
-    # 5. Compare against `attention.py`'s `flashdecode_gqa_bi_forward(..., n_splits=1)`!
+    # 5. Compare against `attention.py`'s `flashdecode_gqa_bi_forward(..., n_splits=1)`
     k_pad = torch.zeros((1, H_kv, T_cap, D_h), dtype=dtype, device=dev)
     v_pad = torch.zeros((1, H_kv, T_cap, D_h), dtype=dtype, device=dev)
     k_pad[0, :, :L, :] = k_seq.transpose(0, 1)
     v_pad[0, :, :L, :] = v_seq.transpose(0, 1)
 
-    q_probe = q_seq[probe_positions]  # [S, H_q, D_h]
-    q_4d = q_probe.transpose(0, 1).unsqueeze(0).contiguous()  # [1, H_q, S, D_h]
+    q_probe = q_seq[probe_positions]
+    q_4d = q_probe.transpose(0, 1).unsqueeze(0).contiguous()
     q_pos_t = torch.tensor(probe_positions, dtype=torch.int64, device=dev)
     ws = BatchInvariantFlashDecodeWorkspace(
         H_kv=H_kv,
@@ -238,9 +242,7 @@ def test_packed_prefill_chunked_prefill_decode_and_bi_flashdecode_bit_exact(
         alloc_page_lse=False,
     )
     out_bi_4d, _ = flashdecode_gqa_bi_forward(q_4d, k_pad, v_pad, q_pos_t, ws, export_pagelse=False)
-    out_bi = out_bi_4d[0].transpose(0, 1).contiguous()  # [S, H_q, D_h]
-    # Both `vllm_backend` and `attention.py` now share exact Layer-2 `.rn` + `_exp_f32` +
-    # `_reduce_sum_axis1_rn` page-64 arithmetic (`max_ulp == 0`!).
+    out_bi = out_bi_4d[0].transpose(0, 1).contiguous()
     u_bi = out_bi.contiguous().view(torch.uint16).to(torch.int32)
     u_full = out_full[probe_positions].contiguous().view(torch.uint16).to(torch.int32)
     max_ulp = int((u_bi - u_full).abs().max().item())
@@ -268,7 +270,6 @@ def test_vllm_linear_batch_invariance_and_optional_cuda_graph() -> None:
     if not torch.cuda.is_available():
         return
 
-    # CUDA Graph capture & replay check for linear + fused_add_rmsnorm + paged attention
     warmup_vllm_gemm_cache([(K, N, dtype, True)], m_buckets=(1, 16, 32), device=dev)
     x_s = x[:16].clone()
     res_s = torch.randn_like(x_s) * 0.2
@@ -277,7 +278,6 @@ def test_vllm_linear_batch_invariance_and_optional_cuda_graph() -> None:
     eager_norm, eager_res = batch_invariant_fused_add_rmsnorm(x_s, res_s, rw, eps=1e-6)
     eager_lin = fleet_vllm_linear(eager_norm, w, b)
 
-    # Warmup stream before capture
     s = torch.cuda.Stream(device=dev)
     s.wait_stream(torch.cuda.current_stream(dev))
     with torch.cuda.stream(s):
@@ -298,72 +298,123 @@ def test_vllm_linear_batch_invariance_and_optional_cuda_graph() -> None:
     assert _bit_equal(cap_lin, eager_lin)
 
 
-def test_vllm_mode_preserves_outer_batch_invariant_scope_and_forces_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """
-    `HIGH-9` & `CRITICAL-1`:
-      1. `vllm_fleet_invariant_mode` must NEVER clobber an outer `set_batch_invariant_mode(True)` scope.
-      2. `enable_vllm_fleet_invariant_mode()` must force `VLLM_ATTENTION_BACKEND="TRITON_ATTN"`
-         (and multiprocessing/flashinfer/aot flags) even when `"FLASHINFER"` was pre-set in
-         `os.environ`, and restore the previous env values on `disable_vllm_fleet_invariant_mode()`.
-    """
-    monkeypatch.setenv("VLLM_ATTENTION_BACKEND", "FLASHINFER")
-    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
-    monkeypatch.setenv("VLLM_USE_FLASHINFER_SAMPLER", "1")
-    monkeypatch.setenv("VLLM_USE_AOT_COMPILE", "1")
-
-    assert not is_batch_invariant_mode_enabled()
-    assert not is_vllm_fleet_invariant_mode_enabled()
-
-    with set_batch_invariant_mode(True):
-        assert is_batch_invariant_mode_enabled()
-        with vllm_fleet_invariant_mode(True):
-            assert is_vllm_fleet_invariant_mode_enabled()
-            assert is_batch_invariant_mode_enabled()
-            assert os.environ.get("VLLM_ATTENTION_BACKEND") == "TRITON_ATTN"
-            assert os.environ.get("VLLM_ENABLE_V1_MULTIPROCESSING") == "0"
-            assert os.environ.get("VLLM_USE_FLASHINFER_SAMPLER") == "0"
-            assert os.environ.get("VLLM_USE_AOT_COMPILE") == "0"
-
-            with vllm_fleet_invariant_mode(False):
-                assert not is_vllm_fleet_invariant_mode_enabled()
-                # Outer `set_batch_invariant_mode(True)` MUST still be active!
-                assert is_batch_invariant_mode_enabled()
-                assert os.environ.get("VLLM_ATTENTION_BACKEND") == "FLASHINFER"
-
-            assert is_vllm_fleet_invariant_mode_enabled()
-            assert is_batch_invariant_mode_enabled()
-            assert os.environ.get("VLLM_ATTENTION_BACKEND") == "TRITON_ATTN"
-
-        # After exiting `vllm_fleet_invariant_mode`, outer `set_batch_invariant_mode(True)` MUST stay active!
-        assert not is_vllm_fleet_invariant_mode_enabled()
-        assert is_batch_invariant_mode_enabled(), "Outer set_batch_invariant_mode(True) was clobbered!"
-        assert os.environ.get("VLLM_ATTENTION_BACKEND") == "FLASHINFER"
-        assert os.environ.get("VLLM_ENABLE_V1_MULTIPROCESSING") == "1"
-        assert os.environ.get("VLLM_USE_FLASHINFER_SAMPLER") == "1"
-        assert os.environ.get("VLLM_USE_AOT_COMPILE") == "1"
-
-        with pytest.raises(ValueError, match="inner_err"), vllm_fleet_invariant_mode(True):
-            raise ValueError("inner_err")
-        assert is_batch_invariant_mode_enabled()
-
-    assert not is_batch_invariant_mode_enabled()
-
-
 def test_vllm_selector_rope_f64_and_capture_model_verification(monkeypatch: pytest.MonkeyPatch) -> None:
     """
-    Verify mock `vLLM` integration hooks:
-      - `vllm.v1.attention.selector.get_attn_backend` selects `TritonAttentionBackend` automatically
+    End-to-end behavioral test on a fake-`vllm` module hierarchy:
+      - `get_attn_backend` selects `TritonAttentionBackend` automatically for BF16/FP16 decoder attention
       - `AttentionConfig()` defaults `backend` to `TRITON_ATTN`
-      - `RotaryEmbedding._compute_cos_sin_cache` evaluates `cos`/`sin` in `float64` on CPU
+      - `RotaryEmbedding._compute_cos_sin_cache` evaluates `cos`/`sin` in `float64` on CPU and redirects `forward_native` -> `forward_cuda`
       - `GPUModelRunner.capture_model` verifies decoder layers use `TritonAttentionImpl`
+      - 1-layer fake-`vllm` decoder block (`UnquantizedEmbeddingMethod`, `RMSNorm`, `UnquantizedLinearMethod`,
+        `RotaryEmbedding`, `TritonAttentionImpl`, `SiluAndMul`) executes patched ops under `vllm_fleet_invariant_mode(True)`
+        with 0-bit parity between `B=1` solo and `B=4` mixed prefill+decode, and cleanly restores all unpatched methods on exit.
     """
+    dev = _device()
+    torch.manual_seed(20261130)
+
     class _MockAttnType(enum.Enum):
         DECODER = "decoder"
         ENCODER = "encoder"
 
+    @dataclass
+    class _MockAttnMetadata:
+        num_actual_tokens: int
+        query_start_loc: torch.Tensor
+        seq_lens: torch.Tensor
+        block_table: torch.Tensor
+        max_query_len: int
+        causal: bool = True
+
+    unpatched_counts = {
+        "linear": 0,
+        "emb_linear": 0,
+        "rmsnorm": 0,
+        "attn": 0,
+        "silu": 0,
+        "rope_native": 0,
+        "rope_cuda": 0,
+    }
+
+    class _MockUnquantizedLinearMethod:
+        def apply(self, layer: nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
+            unpatched_counts["linear"] += 1
+            return F.linear(x, layer.weight, bias)
+
+    class _MockUnquantizedEmbeddingMethod:
+        def apply(self, layer: nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
+            if x.is_floating_point():
+                unpatched_counts["emb_linear"] += 1
+                return F.linear(x, layer.weight, bias)
+            return F.embedding(x, layer.weight)
+
+    class _MockRMSNorm(nn.Module):
+        def __init__(self, hidden_size: int, eps: float = 1e-6) -> None:
+            super().__init__()
+            self.weight = nn.Parameter(
+                torch.ones(hidden_size, dtype=torch.bfloat16, device=dev)
+                + 0.05 * torch.randn(hidden_size, dtype=torch.bfloat16, device=dev)
+            )
+            self.variance_epsilon = eps
+            self.has_weight = True
+            self.variance_size_override = None
+
+        def _stock_forward(
+            self, x: torch.Tensor, residual: torch.Tensor | None = None
+        ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+            unpatched_counts["rmsnorm"] += 1
+            if residual is not None:
+                residual = (x.float() + residual.float()).to(x.dtype)
+                x = residual
+            xf = x.float()
+            out = (xf * torch.rsqrt((xf * xf).mean(dim=-1, keepdim=True) + self.variance_epsilon) * self.weight.float()).to(x.dtype)
+            return (out, residual) if residual is not None else out
+
+        def forward_cuda(self, x: torch.Tensor, residual: torch.Tensor | None = None):
+            return self._stock_forward(x, residual)
+
+        def forward_native(self, x: torch.Tensor, residual: torch.Tensor | None = None):
+            return self._stock_forward(x, residual)
+
+        def forward(self, x: torch.Tensor, residual: torch.Tensor | None = None):
+            return self.forward_native(x, residual)
+
+    class _MockSiluAndMul(nn.Module):
+        def _stock_forward(self, x: torch.Tensor) -> torch.Tensor:
+            unpatched_counts["silu"] += 1
+            d = x.shape[-1] // 2
+            return (F.silu(x[..., :d].float()) * x[..., d:].float()).to(x.dtype)
+
+        def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
+            return self._stock_forward(x)
+
+        def forward_native(self, x: torch.Tensor) -> torch.Tensor:
+            return self._stock_forward(x)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.forward_native(x)
+
     class _MockTritonAttentionImpl:
-        def forward(self, *args, **kwargs):
-            return kwargs.get("output")
+        def __init__(self, head_size: int = 64) -> None:
+            self.attn_type = _MockAttnType.DECODER
+            self.kv_cache_dtype = "auto"
+            self.head_size = head_size
+            self.scale = 1.0 / math.sqrt(head_size)
+
+        def forward(
+            self,
+            layer: nn.Module,
+            query: torch.Tensor,
+            key: torch.Tensor,
+            value: torch.Tensor,
+            kv_cache: torch.Tensor,
+            attn_metadata: _MockAttnMetadata | None,
+            output: torch.Tensor,
+            output_scale: torch.Tensor | None = None,
+            output_block_scale: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            unpatched_counts["attn"] += 1
+            output.copy_(query)
+            return output
 
     class _MockFlashInferImpl:
         pass
@@ -395,14 +446,14 @@ def test_vllm_selector_rope_f64_and_capture_model_verification(monkeypatch: pyte
             self.backend = backend
 
     class _MockRotaryEmbedding(nn.Module):
-        def __init__(self, rotary_dim: int = 16, max_pos: int = 32, base: float = 10000.0) -> None:
+        def __init__(self, rotary_dim: int = 64, max_pos: int = 128, base: float = 500000.0) -> None:
             super().__init__()
             self.rotary_dim = rotary_dim
             self.max_position_embeddings = max_pos
             self.base = base
+            self.register_buffer("cos_sin_cache", self._compute_cos_sin_cache(), persistent=False)
 
         def _compute_inv_freq(self, base: float) -> torch.Tensor:
-            # Stock vLLM uses float32 here; our hook upgrades this to float64 on CPU!
             return 1.0 / (base ** (torch.arange(0, self.rotary_dim, 2, dtype=torch.float32) / self.rotary_dim))
 
         def _compute_cos_sin_cache(self) -> torch.Tensor:
@@ -411,11 +462,29 @@ def test_vllm_selector_rope_f64_and_capture_model_verification(monkeypatch: pyte
             freqs = torch.outer(t, inv_freq)
             return torch.cat((freqs.cos(), freqs.sin()), dim=-1)
 
+        def _apply_rotary(
+            self, positions: torch.Tensor, query: torch.Tensor, key: torch.Tensor | None = None
+        ) -> tuple[torch.Tensor, torch.Tensor | None]:
+            cs = self.cos_sin_cache.to(device=query.device, dtype=torch.float32)[positions]
+            half = self.rotary_dim // 2
+            cos = cs[:, None, :half]
+            sin = cs[:, None, half:]
+
+            def _rot(t: torch.Tensor) -> torch.Tensor:
+                tf = t.float()
+                x1, x2 = tf[..., :half], tf[..., half : self.rotary_dim]
+                r = torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1)
+                return r.to(t.dtype)
+
+            return _rot(query), (_rot(key) if key is not None else None)
+
         def forward_cuda(self, positions: torch.Tensor, query: torch.Tensor, key: torch.Tensor | None = None):
-            return query, key
+            unpatched_counts["rope_cuda"] += 1
+            return self._apply_rotary(positions, query, key)
 
         def forward_native(self, positions: torch.Tensor, query: torch.Tensor, key: torch.Tensor | None = None):
-            raise AssertionError("forward_native should redirect to forward_cuda")
+            unpatched_counts["rope_native"] += 1
+            return self._apply_rotary(positions, query, key)
 
     class _MockGPUModelRunner:
         def __init__(self, model: nn.Module) -> None:
@@ -427,7 +496,6 @@ def test_vllm_selector_rope_f64_and_capture_model_verification(monkeypatch: pyte
             self.captured = True
             return "ok"
 
-    # Build lightweight mock vllm module hierarchy in sys.modules
     mod_names = [
         "vllm",
         "vllm.config",
@@ -443,8 +511,12 @@ def test_vllm_selector_rope_f64_and_capture_model_verification(monkeypatch: pyte
         "vllm.v1.worker.gpu.model_runner",
         "vllm.model_executor",
         "vllm.model_executor.layers",
+        "vllm.model_executor.layers.activation",
+        "vllm.model_executor.layers.layernorm",
+        "vllm.model_executor.layers.linear",
         "vllm.model_executor.layers.rotary_embedding",
         "vllm.model_executor.layers.rotary_embedding.base",
+        "vllm.model_executor.layers.vocab_parallel_embedding",
     ]
     mods: dict[str, types.ModuleType] = {}
     for name in mod_names:
@@ -460,8 +532,111 @@ def test_vllm_selector_rope_f64_and_capture_model_verification(monkeypatch: pyte
     mods["vllm.v1.attention.backends.triton_attn"].TritonAttentionBackend = _MockTritonAttentionBackend  # type: ignore[attr-defined]
     mods["vllm.v1.attention.selector"].get_attn_backend = _orig_get_attn_backend  # type: ignore[attr-defined]
     mods["vllm.config.attention"].AttentionConfig = _MockAttentionConfig  # type: ignore[attr-defined]
+    mods["vllm.model_executor.layers.activation"].SiluAndMul = _MockSiluAndMul  # type: ignore[attr-defined]
+    mods["vllm.model_executor.layers.layernorm"].RMSNorm = _MockRMSNorm  # type: ignore[attr-defined]
+    mods["vllm.model_executor.layers.linear"].UnquantizedLinearMethod = _MockUnquantizedLinearMethod  # type: ignore[attr-defined]
+    mods["vllm.model_executor.layers.vocab_parallel_embedding"].UnquantizedEmbeddingMethod = _MockUnquantizedEmbeddingMethod  # type: ignore[attr-defined]
     mods["vllm.model_executor.layers.rotary_embedding.base"].RotaryEmbedding = _MockRotaryEmbedding  # type: ignore[attr-defined]
     mods["vllm.v1.worker.gpu.model_runner"].GPUModelRunner = _MockGPUModelRunner  # type: ignore[attr-defined]
+
+    class _MockVLLMLinear(nn.Module):
+        def __init__(self, in_features: int, out_features: int, *, bias: bool = False) -> None:
+            super().__init__()
+            self.weight = nn.Parameter(
+                torch.randn((out_features, in_features), dtype=torch.bfloat16, device=dev) * 0.1
+            )
+            self.bias = (
+                nn.Parameter(torch.randn((out_features,), dtype=torch.bfloat16, device=dev) * 0.02)
+                if bias
+                else None
+            )
+            self.quant_method = _MockUnquantizedLinearMethod()
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.quant_method.apply(self, x, self.bias)
+
+    class _MockVocabEmbedding(nn.Module):
+        def __init__(self, num_embeddings: int, embedding_dim: int) -> None:
+            super().__init__()
+            self.weight = nn.Parameter(
+                torch.randn((num_embeddings, embedding_dim), dtype=torch.bfloat16, device=dev) * 0.1
+            )
+            self.quant_method = _MockUnquantizedEmbeddingMethod()
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.quant_method.apply(self, x, None)
+
+    class _MockAttnLayer(nn.Module):
+        def __init__(self, impl: Any) -> None:
+            super().__init__()
+            self.attn_type = _MockAttnType.DECODER
+            self.kv_cache_dtype = "auto"
+            self.impl = impl
+
+    class _FakeVLLMDecoderModel(nn.Module):
+        def __init__(self, vocab_size: int = 96, hidden_size: int = 256, inter_size: int = 192, h_q: int = 4, h_kv: int = 2, d_h: int = 64) -> None:
+            super().__init__()
+            self.h_q = h_q
+            self.h_kv = h_kv
+            self.d_h = d_h
+            self.embed_tokens = _MockVocabEmbedding(vocab_size, hidden_size)
+            self.input_layernorm = _MockRMSNorm(hidden_size)
+            self.qkv_proj = _MockVLLMLinear(hidden_size, (h_q + 2 * h_kv) * d_h, bias=True)
+            self.rotary_emb = _MockRotaryEmbedding(rotary_dim=d_h, max_pos=128, base=500000.0)
+            self.attn = _MockAttnLayer(_MockTritonAttentionImpl(head_size=d_h))
+            self.o_proj = _MockVLLMLinear(h_q * d_h, hidden_size, bias=False)
+            self.post_attention_layernorm = _MockRMSNorm(hidden_size)
+            self.gate_up_proj = _MockVLLMLinear(hidden_size, 2 * inter_size, bias=False)
+            self.act_fn = _MockSiluAndMul()
+            self.down_proj = _MockVLLMLinear(inter_size, hidden_size, bias=False)
+            self.norm = _MockRMSNorm(hidden_size)
+            self.lm_head = _MockVocabEmbedding(vocab_size, hidden_size)
+
+        def forward(
+            self,
+            token_ids: torch.Tensor,
+            positions: torch.Tensor,
+            kv_cache: torch.Tensor,
+            attn_metadata: _MockAttnMetadata,
+        ) -> torch.Tensor:
+            n_tok = token_ids.shape[0]
+            h = self.embed_tokens(token_ids)
+            residual = h
+            h = self.input_layernorm(h)
+
+            qkv = self.qkv_proj(h)
+            q_dim = self.h_q * self.d_h
+            kv_dim = self.h_kv * self.d_h
+            q = qkv[:, :q_dim].view(n_tok, self.h_q, self.d_h)
+            k = qkv[:, q_dim : q_dim + kv_dim].view(n_tok, self.h_kv, self.d_h)
+            v = qkv[:, q_dim + kv_dim :].view(n_tok, self.h_kv, self.d_h)
+            q, k = self.rotary_emb.forward_native(positions, q, k)
+            assert k is not None
+
+            # Scatter current tokens' K/V into vLLM's `[num_blocks, H_kv, block_size, 2 * D_h]` paged cache
+            block_size = kv_cache.shape[2]
+            cu = attn_metadata.query_start_loc.tolist()
+            sl = attn_metadata.seq_lens.tolist()
+            bt = attn_metadata.block_table.tolist()
+            for seq_idx in range(len(sl)):
+                q_s, q_e = cu[seq_idx], cu[seq_idx + 1]
+                q_len = q_e - q_s
+                start_pos = sl[seq_idx] - q_len
+                for ti in range(q_len):
+                    p = start_pos + ti
+                    blk = bt[seq_idx][p // block_size]
+                    off = p % block_size
+                    kv_cache[blk, :, off, : self.d_h] = k[q_s + ti]
+                    kv_cache[blk, :, off, self.d_h :] = v[q_s + ti]
+
+            attn_out = torch.empty_like(q)
+            self.attn.impl.forward(self.attn, q, k, v, kv_cache, attn_metadata, attn_out)
+            h = self.o_proj(attn_out.reshape(n_tok, q_dim))
+
+            h, residual = self.post_attention_layernorm(h, residual)
+            h = self.down_proj(self.act_fn(self.gate_up_proj(h)))
+            h, _ = self.norm(h, residual)
+            return self.lm_head(h)
 
     with vllm_fleet_invariant_mode(True, prewarm_before_cudagraph_capture=False):
         # 1. Selector automatically picks TritonAttentionBackend for BF16/FP16 decoder attention
@@ -469,58 +644,125 @@ def test_vllm_selector_rope_f64_and_capture_model_verification(monkeypatch: pyte
             128, torch.bfloat16, "auto", 16, use_mla=False, attn_type=_MockAttnType.DECODER
         )
         assert sel_cls is _MockTritonAttentionBackend
-        # MLA falls back cleanly to original selector
         mla_cls = mods["vllm.v1.attention.selector"].get_attn_backend(
             128, torch.bfloat16, "auto", 16, use_mla=True, attn_type=_MockAttnType.DECODER
         )
         assert mla_cls is _MockFlashInferBackend
 
         # 2. AttentionConfig() defaults backend to TRITON_ATTN when omitted
-        cfg_default = _MockAttentionConfig()
-        assert cfg_default.backend == "TRITON_ATTN"
-        cfg_explicit = _MockAttentionConfig(backend="CUSTOM")
-        assert cfg_explicit.backend == "CUSTOM"
+        assert _MockAttentionConfig().backend == "TRITON_ATTN"
+        assert _MockAttentionConfig(backend="CUSTOM").backend == "CUSTOM"
 
-        # 3. RotaryEmbedding._compute_cos_sin_cache matches exact float64 CPU reference to 0 bits!
-        rope = _MockRotaryEmbedding(rotary_dim=16, max_pos=64, base=500000.0)
-        cache = rope._compute_cos_sin_cache()
-        inv_f64 = 1.0 / (500000.0 ** (torch.arange(0, 16, 2, dtype=torch.float64) / 16.0))
-        freqs_f64 = torch.outer(torch.arange(64, dtype=torch.float64), inv_f64)
+        # 3. RotaryEmbedding._compute_cos_sin_cache matches exact float64 CPU reference to 0 bits
+        model = _FakeVLLMDecoderModel()
+        inv_f64 = 1.0 / (500000.0 ** (torch.arange(0, 64, 2, dtype=torch.float64) / 64.0))
+        freqs_f64 = torch.outer(torch.arange(128, dtype=torch.float64), inv_f64)
         expected_cache = torch.cat((freqs_f64.cos(), freqs_f64.sin()), dim=-1).to(torch.float32)
-        assert _bit_equal(cache.cpu(), expected_cache)
+        assert _bit_equal(model.rotary_emb.cos_sin_cache.cpu(), expected_cache)
 
-        # 4. GPUModelRunner.capture_model passes on TritonAttentionImpl and rejects FlashInferImpl
-        class _AttnLayer(nn.Module):
-            def __init__(self, impl) -> None:
-                super().__init__()
-                self.attn_type = _MockAttnType.DECODER
-                self.kv_cache_dtype = "auto"
-                self.impl = impl
-
-        good_runner = _MockGPUModelRunner(nn.Sequential(_AttnLayer(_MockTritonAttentionImpl())))
+        # 4. GPUModelRunner.capture_model passes on the fake decoder model and rejects FlashInferImpl
+        good_runner = _MockGPUModelRunner(model)
         assert good_runner.capture_model() == "ok" and good_runner.captured
 
-        bad_runner = _MockGPUModelRunner(nn.Sequential(_AttnLayer(_MockFlashInferImpl())))
+        bad_runner = _MockGPUModelRunner(nn.Sequential(_MockAttnLayer(_MockFlashInferImpl())))
         with pytest.raises(RuntimeError, match="TritonAttentionImpl"):
             bad_runner.capture_model()
 
+        # 5. E2E 1-layer fake-vLLM decoder block: B=4 mixed prefill+decode vs B=1 solo 0-bit parity
+        block_size = 16
+        num_blocks = 32
+        kv_base = torch.full((num_blocks, 2, block_size, 128), float("nan"), dtype=torch.bfloat16, device=dev)
 
-@pytest.mark.parametrize("D", [64, 128, 256, 512, 33000])
-def test_unified_rmsnorm_tree_across_d_including_gt_32768(D: int) -> None:
-    """
-    `vllm_backend` RMSNorm (`D <= 256` single-pass `CHUNK_W = next_pow2(D, 32)` & `D > 256` `CHUNK_W = 256`,
-    including `D = 33000 > 32768`) must match `hybrid.batch_invariant_rmsnorm_fast` and `B=1 == B=4` to 0 bits.
-    """
-    dev = _device()
-    torch.manual_seed(31415 + D)
-    x = (torch.randn((4, D), dtype=torch.bfloat16, device=dev) * 0.4).contiguous()
-    w = (torch.ones((D,), dtype=torch.bfloat16, device=dev) * 0.9).contiguous()
+        # Requests:
+        #   req 0: full prefill (start=0, q_len=19, seq_len=19)
+        #   req 1: chunked prefill crossing page 64 (start=58, q_len=11, seq_len=69)
+        #   req 2: 1-token decode in page 2 (start=72, q_len=1, seq_len=73)
+        #   req 3: 1-token decode in page 1 (start=13, q_len=1, seq_len=14)
+        req_specs = [
+            (0, 19, [2, 11, 5, 19, 0, 7]),
+            (58, 11, [14, 3, 22, 8, 17, 29]),
+            (72, 1, [6, 25, 12, 30, 4, 21]),
+            (13, 1, [9, 16, 1, 27, 13, 24]),
+        ]
+        # Pre-populate prior KV history for requests with start_pos > 0
+        for start_p, _q_l, blks in req_specs:
+            for p in range(start_p):
+                kv_base[blks[p // block_size], :, p % block_size, :] = (
+                    torch.randn((2, 128), dtype=torch.bfloat16, device=dev) * 0.2
+                )
 
-    y_vllm_4 = batch_invariant_vllm_rmsnorm(x, w, eps=1e-6)
-    y_vllm_1 = batch_invariant_vllm_rmsnorm(x[:1], w, eps=1e-6)
-    y_hyb_4 = batch_invariant_rmsnorm_fast(x, w, eps=1e-6)
-    y_red_4 = batch_invariant_rmsnorm(x, (D,), w, 1e-6)
-    assert _bit_equal(y_vllm_4[:1], y_vllm_1)
-    assert _bit_equal(y_vllm_4, y_hyb_4)
-    assert _bit_equal(y_vllm_4, y_red_4)
+        req_tokens = [torch.randint(0, 96, (q_l,), dtype=torch.long, device=dev) for _s, q_l, _b in req_specs]
+        req_positions = [
+            torch.arange(s_p, s_p + q_l, dtype=torch.long, device=dev) for s_p, q_l, _b in req_specs
+        ]
 
+        # Run B=4 co-batched mixed prefill + decode
+        for k_cnt in unpatched_counts:
+            unpatched_counts[k_cnt] = 0
+        kv_b4 = kv_base.clone()
+        cu_list = [0]
+        for _s, q_l, _b in req_specs:
+            cu_list.append(cu_list[-1] + q_l)
+        meta_b4 = _MockAttnMetadata(
+            num_actual_tokens=cu_list[-1],
+            query_start_loc=torch.tensor(cu_list, dtype=torch.int32, device=dev),
+            seq_lens=torch.tensor([s_p + q_l for s_p, q_l, _b in req_specs], dtype=torch.int32, device=dev),
+            block_table=torch.tensor([blks for _s, _q, blks in req_specs], dtype=torch.int32, device=dev),
+            max_query_len=max(q_l for _s, q_l, _b in req_specs),
+        )
+        logits_b4 = model(
+            torch.cat(req_tokens, dim=0),
+            torch.cat(req_positions, dim=0),
+            kv_b4,
+            meta_b4,
+        )
+        assert not torch.isnan(logits_b4).any()
+
+        # Verify every patched hook intercepted execution (zero unpatched fallthroughs)
+        assert unpatched_counts["linear"] == 0
+        assert unpatched_counts["emb_linear"] == 0
+        assert unpatched_counts["rmsnorm"] == 0
+        assert unpatched_counts["attn"] == 0
+        assert unpatched_counts["silu"] == 0
+        assert unpatched_counts["rope_native"] == 0
+        assert unpatched_counts["rope_cuda"] == 1
+
+        # Compare each request's B=1 solo execution against its slice in `logits_b4` (0-bit parity!)
+        for idx, (s_p, q_l, blks) in enumerate(req_specs):
+            kv_solo = kv_base.clone()
+            meta_solo = _MockAttnMetadata(
+                num_actual_tokens=q_l,
+                query_start_loc=torch.tensor([0, q_l], dtype=torch.int32, device=dev),
+                seq_lens=torch.tensor([s_p + q_l], dtype=torch.int32, device=dev),
+                block_table=torch.tensor([blks], dtype=torch.int32, device=dev),
+                max_query_len=q_l,
+            )
+            logits_solo = model(req_tokens[idx], req_positions[idx], kv_solo, meta_solo)
+            assert _bit_equal(logits_solo, logits_b4[cu_list[idx] : cu_list[idx + 1]]), (
+                f"Request {idx} (start={s_p}, q_len={q_l}) diverged between B=1 solo and B=4 mixed batch"
+            )
+
+    # 6. Verify clean restoration of all original unpatched methods after exiting `vllm_fleet_invariant_mode`
+    assert mods["vllm.v1.attention.selector"].get_attn_backend(
+        128, torch.bfloat16, "auto", 16, use_mla=False, attn_type=_MockAttnType.DECODER
+    ) is _MockFlashInferBackend
+    assert _MockAttentionConfig().backend is None
+
+    for k_cnt in unpatched_counts:
+        unpatched_counts[k_cnt] = 0
+    kv_restored = kv_base.clone()
+    meta_1 = _MockAttnMetadata(
+        num_actual_tokens=1,
+        query_start_loc=torch.tensor([0, 1], dtype=torch.int32, device=dev),
+        seq_lens=torch.tensor([14], dtype=torch.int32, device=dev),
+        block_table=torch.tensor([req_specs[3][2]], dtype=torch.int32, device=dev),
+        max_query_len=1,
+    )
+    _ = model(req_tokens[3], req_positions[3], kv_restored, meta_1)
+    assert unpatched_counts["linear"] == 4
+    assert unpatched_counts["emb_linear"] == 1
+    assert unpatched_counts["rmsnorm"] == 3
+    assert unpatched_counts["attn"] == 1
+    assert unpatched_counts["silu"] == 1
+    assert unpatched_counts["rope_native"] == 1
+    assert unpatched_counts["rope_cuda"] == 0

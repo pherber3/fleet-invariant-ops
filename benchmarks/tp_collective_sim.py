@@ -1,85 +1,43 @@
+#!/usr/bin/env python3
 """
 Multi-Rank TP Collective Invariance Simulation & Verification Benchmark
 =======================================================================
 
-Simulates RowParallel + ColumnParallel MLP forward passes across ``TP in {1, 2, 4, 8, 16}``
+Executes real :class:`ColumnParallelLinear`, :func:`batch_invariant_swiglu`, and
+:class:`RowParallelLinear` forward passes across ``TP in {1, 2, 4, 8, 16}``
 (FP32 & BF16, ``K in {4096, 14336}``) plus Borel/XOR rank permutations, verifying
 algebraic equivalence via :func:`fleet_invariant_ops.collectives.make_distributed_tp_schedule`
 and empirical ``0.0 ULP`` bit-identity vs standard Ring/Comb collectives.
+
+Usage:
+    python benchmarks/tp_collective_sim.py --quick
+    python benchmarks/tp_collective_sim.py --out tp_sim_results.json
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 
-from fleet_invariant_ops.collectives import make_distributed_tp_schedule
+from fleet_invariant_ops import batch_invariant_swiglu
+from fleet_invariant_ops.collectives import (
+    ColumnParallelLinear,
+    RowParallelLinear,
+    canonical_butterfly_fold_slabs,
+    make_distributed_tp_schedule,
+)
 from fleet_invariant_ops.verify import (
     check_schedule_equivalence,
     f2_matvec,
     max_ulp_diff_f32,
 )
 from fleet_invariant_ops.verify.f2_flag_algebra import raw_bits_tensor
-
-
-def _canonical_slab_gemm(
-    x_shard: torch.Tensor,     # [B, K_shard] (fp32 or bf16)
-    w_shard: torch.Tensor,     # [K_shard, N] (fp32 or bf16)
-    num_local_slabs: int,
-    tile_k: int = 64,
-    collective_dtype: torch.dtype = torch.float32,
-) -> torch.Tensor:
-    """
-    Chunk-Reset local slab GEMM:
-      Splits `x_shard, w_shard` into `num_local_slabs` exact logical slabs, computing each
-      slab independently with identical inner-K tile loop (`tile_k = 64`, reset to `-0.0f`
-      at each slab boundary!), casting each canonical slab to `collective_dtype` (fp32 or
-      production NVLink bf16), and reducing local slabs with a canonical binary butterfly tree.
-    """
-    B, K_shard = x_shard.shape
-    N = w_shard.shape[1]
-    assert K_shard % num_local_slabs == 0
-    slab_k = K_shard // num_local_slabs
-    assert slab_k % tile_k == 0
-
-    slab_outputs: list[torch.Tensor] = []
-    for s in range(num_local_slabs):
-        s_lo = s * slab_k
-        # Reset FP32 accumulator cleanly to -0.0f at each slab boundary
-        acc = torch.full((B, N), -0.0, dtype=torch.float32)
-        for k0 in range(s_lo, s_lo + slab_k, tile_k):
-            # Identical fixed-tile K-slice matmul independent of TP degree
-            xt = x_shard[:, k0 : k0 + tile_k].float()
-            wt = w_shard[k0 : k0 + tile_k, :].float()
-            acc = acc + torch.matmul(xt, wt)
-        slab_outputs.append(acc.to(collective_dtype))
-
-    # Canonical depth-log2(num_local_slabs) binary butterfly tree over local slabs
-    cur = slab_outputs
-    while len(cur) > 1:
-        cur = [cur[i] + cur[i + 1] for i in range(0, len(cur), 2)]
-    return cur[0]
-
-
-def _butterfly_allreduce(
-    rank_partials: Sequence[torch.Tensor],
-    rank_perm: Sequence[int] | None = None,
-) -> torch.Tensor:
-    """
-    Canonical Butterfly / Rabenseifner / NVLS Tree AllReduce across `TP = 2^r` ranks.
-    When `rank_perm` is any Borel/XOR permutation (e.g. `r ^ sigma`), every tree level pairs
-    identical cosets in commutative FP32 `a + b == b + a`!
-    """
-    ordered = [rank_partials[r] for r in rank_perm] if rank_perm is not None else list(rank_partials)
-    cur = ordered
-    while len(cur) > 1:
-        cur = [cur[i] + cur[i + 1] for i in range(0, len(cur), 2)]
-    return cur[0]
 
 
 def _ring_comb_allreduce(
@@ -94,10 +52,11 @@ def _ring_comb_allreduce(
     return acc
 
 
+@torch.no_grad()
 def simulate_tp_mlp_forward(
     x_in: torch.Tensor,          # [B, D_in]
-    w_col: torch.Tensor,         # [D_in, K]  (ColumnParallelLinear weight)
-    w_row: torch.Tensor,         # [K, D_out] (RowParallelLinear weight)
+    w_col: torch.Tensor,         # [2 * K, D_in] (stacked gate_proj & up_proj weights)
+    w_row: torch.Tensor,         # [D_out, K]    (down_proj weight)
     tp: int,
     mode: Literal["chunk_reset_butterfly", "standard_ring_comb"],
     n_slabs: int = 16,
@@ -105,58 +64,51 @@ def simulate_tp_mlp_forward(
     out_dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
     """
-    Exact multi-rank simulation of `TP_ColumnLinear -> SiLU -> TP_RowLinear + AllReduce`:
-      1. Each rank `r in 0..TP-1` slices its exact column shard `w_col[:, r*K_s : (r+1)*K_s]`
-         and computes `h_r = SiLU(x_in @ w_col_r)` (100% shard-local, identical per feature!).
-      2. Each rank `r` computes its `TP_RowLinear` partial sum against `w_row[r*K_s : (r+1)*K_s, :]`:
-         - `standard_ring_comb`: contiguous `torch.matmul(h_r.float(), w_row_r.float())`
-           followed by sequential Ring AllReduce across ranks.
-         - `chunk_reset_butterfly`: `_canonical_slab_gemm` over `n_slabs // tp` fixed slabs
-           followed by canonical Butterfly Tree AllReduce across ranks.
+    Multi-rank execution of `ColumnParallelLinear (gate, up) -> batch_invariant_swiglu -> RowParallelLinear`:
+      1. Each rank `r in 0..TP-1` instantiates `ColumnParallelLinear` for `gate_proj` and `up_proj`
+         and evaluates `h_r = batch_invariant_swiglu(cat([gate_r, up_r]))`.
+      2. Each rank `r` instantiates `RowParallelLinear`:
+         - `chunk_reset_butterfly`: `n_slabs_global=n_slabs` (`n_slabs // tp` local slabs)
+           folded across ranks via `canonical_butterfly_fold_slabs`.
+         - `standard_ring_comb`: `n_slabs_global=tp` (`1` contiguous local shard per rank)
+           reduced sequentially across ranks via Ring `Comb`.
     """
-    K = w_col.shape[1]
+    D_in = x_in.shape[1]
+    assert w_col.shape[1] == D_in and w_col.shape[0] % 2 == 0
+    K = w_col.shape[0] // 2
+    D_out = w_row.shape[0]
+    assert w_row.shape == (D_out, K)
     assert K % tp == 0 and K % n_slabs == 0 and n_slabs % tp == 0
-    k_shard = K // tp
 
-    # ColumnParallelLinear: compute per-shard hidden activations with fixed 64-col blocks
-    # so even ColumnParallelLinear is bit-identical across all TP!
+    w_gate = w_col[:K]
+    w_up = w_col[K:]
+    eff_slabs_global = n_slabs if mode == "chunk_reset_butterfly" else tp
+
     rank_partials: list[torch.Tensor] = []
     for r in range(tp):
-        lo = r * k_shard
-        hi = lo + k_shard
-        # Tile column-parallel matmul in exact 64-feature blocks so h[:, lo:hi] is TP-invariant
-        h_blocks = []
-        for c0 in range(lo, hi, 64):
-            h_blk = F.silu(torch.matmul(x_in.float(), w_col[:, c0 : c0 + 64].float()))
-            if x_in.dtype == torch.bfloat16:
-                h_blk = h_blk.to(torch.bfloat16)
-            h_blocks.append(h_blk)
-        h_r = torch.cat(h_blocks, dim=1)
-        w_row_r = w_row[lo:hi, :]
+        gate_proj = ColumnParallelLinear(D_in, K, tp_size=tp, rank=r, bias=False, dtype=x_in.dtype).to(x_in.device)
+        up_proj = ColumnParallelLinear(D_in, K, tp_size=tp, rank=r, bias=False, dtype=x_in.dtype).to(x_in.device)
+        down_proj = RowParallelLinear(
+            K, D_out, tp_size=tp, rank=r, n_slabs_global=eff_slabs_global, bias=False, dtype=x_in.dtype
+        ).to(x_in.device)
+        gate_proj.load_from_full_weight(w_gate)
+        up_proj.load_from_full_weight(w_up)
+        down_proj.load_from_full_weight(w_row)
 
+        h_r = batch_invariant_swiglu(torch.cat([gate_proj(x_in), up_proj(x_in)], dim=-1))
         if mode == "chunk_reset_butterfly":
-            partial_r = _canonical_slab_gemm(
-                h_r, w_row_r, num_local_slabs=n_slabs // tp, tile_k=64, collective_dtype=out_dtype
-            )
+            if tp == 1 and rank_perm is None and out_dtype == x_in.dtype:
+                return down_proj(h_r)
+            rank_partials.append(down_proj.forward_local_partial_fp32(h_r))
         elif mode == "standard_ring_comb":
-            # Standard tiled sequential accumulation over K/TP inside each rank, cast to
-            # collective wire dtype (fp32 or production NVLink bf16) before Ring AllReduce
-            B_sz, _ = h_r.shape
-            N_sz = w_row_r.shape[1]
-            acc = torch.zeros((B_sz, N_sz), dtype=torch.float32)
-            for k0 in range(0, k_shard, 64):
-                acc = acc + torch.matmul(h_r[:, k0 : k0 + 64].float(), w_row_r[k0 : k0 + 64, :].float())
-            partial_r = acc.to(out_dtype)
+            rank_partials.append(down_proj.forward_local_partial_fp32(h_r).to(out_dtype))
         else:
-            raise ValueError(mode)
-        rank_partials.append(partial_r)
+            raise ValueError(f"Unknown mode: {mode!r}")
 
     if mode == "chunk_reset_butterfly":
-        y_out = _butterfly_allreduce(rank_partials, rank_perm=rank_perm)
-    else:
-        y_out = _ring_comb_allreduce(rank_partials, ring_order=rank_perm)
-
-    return y_out
+        ordered = [rank_partials[r] for r in rank_perm] if rank_perm is not None else rank_partials
+        return canonical_butterfly_fold_slabs(torch.stack(ordered, dim=0), out_dtype=out_dtype)
+    return _ring_comb_allreduce(rank_partials, ring_order=rank_perm)
 
 
 def _compare_raw_bits(a: torch.Tensor, b: torch.Tensor) -> dict[str, Any]:
@@ -168,7 +120,6 @@ def _compare_raw_bits(a: torch.Tensor, b: torch.Tensor) -> dict[str, Any]:
     if a.dtype == torch.float32:
         max_ulp = max_ulp_diff_f32(ba, bb)
     else:
-        # BF16 ULP via sign-magnitude int32
         ia = ba.astype(np.int32)
         ib = bb.astype(np.int32)
         la = np.where((ia & 0x8000) != 0, -1 - (ia & 0x7FFF), ia & 0x7FFF)
@@ -184,17 +135,15 @@ def _compare_raw_bits(a: torch.Tensor, b: torch.Tensor) -> dict[str, Any]:
     }
 
 
-def run_tp_collective_invariance_benchmark() -> dict[str, Any]:
+def run_tp_collective_invariance_benchmark(*, quick: bool = False) -> dict[str, Any]:
     """
     1. Algebraic verification across `TP in {1, 2, 4, 8, 16}` + rank permutations using
        `DistributedLinearLayout` + `check_schedule_equivalence`.
-    2. Empirical PyTorch verification on `TP_ColumnLinear -> SiLU -> TP_RowLinear + AllReduce`
-       for `K in {4096, 14336}` in both `float32` and `bfloat16` across `TP in {1, 2, 4, 8, 16}`
-       plus rank permutations (XOR shift `r ^ 3`, Borel swap, cyclic shift).
+    2. Empirical PyTorch verification on `ColumnParallelLinear -> batch_invariant_swiglu -> RowParallelLinear`
+       across `TP in {1, 2, 4, 8, 16}` plus rank permutations (XOR shift `r ^ 5`, Borel swap, cyclic shift).
     """
     tps = (1, 2, 4, 8, 16)
 
-    # 1. Algebraic proofs via `f2_flag_algebra.check_schedule_equivalence`
     bfly_scheds = {tp: make_distributed_tp_schedule(tp, 16, "chunk_reset_butterfly") for tp in tps}
     ring_scheds = {tp: make_distributed_tp_schedule(tp, 16, "standard_ring_comb") for tp in tps}
 
@@ -221,16 +170,16 @@ def run_tp_collective_invariance_benchmark() -> dict[str, Any]:
     assert alg_report["ring_comb_TP8_equiv_to_TP1"] is False
     assert alg_report["ring_comb_TP8_xor1_equiv_to_TP8"] is False
 
-    # 2. Empirical PyTorch multi-rank shard verification across K in {4096, 14336} & {fp32, bf16}
     empirical: dict[str, Any] = {}
-    B, D_in, D_out = 8, 64, 64
+    B, D_in, D_out = (4, 32, 32) if quick else (8, 64, 64)
+    k_sizes = (256,) if quick else (4096, 14336)
 
-    for K in (4096, 14336):
+    for K in k_sizes:
         for dt_name, dt in (("fp32", torch.float32), ("bf16", torch.bfloat16)):
             g = torch.Generator().manual_seed(2026 + K + (0 if dt_name == "fp32" else 1))
             x_in = torch.randn((B, D_in), generator=g, dtype=dt)
-            w_col = torch.randn((D_in, K), generator=g, dtype=dt) * (1.0 / np.sqrt(D_in))
-            w_row = torch.randn((K, D_out), generator=g, dtype=dt) * (1.0 / np.sqrt(K))
+            w_col = torch.randn((2 * K, D_in), generator=g, dtype=dt) * (1.0 / np.sqrt(D_in))
+            w_row = torch.randn((D_out, K), generator=g, dtype=dt) * (1.0 / np.sqrt(K))
 
             ref_bfly = simulate_tp_mlp_forward(x_in, w_col, w_row, tp=1, mode="chunk_reset_butterfly", out_dtype=dt)
             ref_ring = simulate_tp_mlp_forward(x_in, w_col, w_row, tp=1, mode="standard_ring_comb", out_dtype=dt)
@@ -247,19 +196,23 @@ def run_tp_collective_invariance_benchmark() -> dict[str, Any]:
                 bfly_vs_tp1[f"TP{tp}"] = cmp_b
                 ring_vs_tp1[f"TP{tp}"] = cmp_r
 
-            # Rank permutation tests at TP=8:
-            # XOR permutation r -> r ^ 5 (stabilizer of Butterfly, breaks Ring Comb!)
             xor5_perm = [r ^ 5 for r in range(8)]
-            # Borel upper-triangular permutation in U_3(F2) |x F2^3: M = (1, 3, 7), sig = 3
             borel_perm = [f2_matvec((1, 3, 7), r) ^ 3 for r in range(8)]
-            # Cyclic shift [1,2,3,4,5,6,7,0] (breaks Ring Comb!)
             cyclic_perm = [(r + 1) % 8 for r in range(8)]
 
-            y_b_xor5 = simulate_tp_mlp_forward(x_in, w_col, w_row, tp=8, mode="chunk_reset_butterfly", rank_perm=xor5_perm, out_dtype=dt)
-            y_b_borel = simulate_tp_mlp_forward(x_in, w_col, w_row, tp=8, mode="chunk_reset_butterfly", rank_perm=borel_perm, out_dtype=dt)
+            y_b_xor5 = simulate_tp_mlp_forward(
+                x_in, w_col, w_row, tp=8, mode="chunk_reset_butterfly", rank_perm=xor5_perm, out_dtype=dt
+            )
+            y_b_borel = simulate_tp_mlp_forward(
+                x_in, w_col, w_row, tp=8, mode="chunk_reset_butterfly", rank_perm=borel_perm, out_dtype=dt
+            )
             y_r_tp8 = simulate_tp_mlp_forward(x_in, w_col, w_row, tp=8, mode="standard_ring_comb", out_dtype=dt)
-            y_r_xor5 = simulate_tp_mlp_forward(x_in, w_col, w_row, tp=8, mode="standard_ring_comb", rank_perm=xor5_perm, out_dtype=dt)
-            y_r_cyc = simulate_tp_mlp_forward(x_in, w_col, w_row, tp=8, mode="standard_ring_comb", rank_perm=cyclic_perm, out_dtype=dt)
+            y_r_xor5 = simulate_tp_mlp_forward(
+                x_in, w_col, w_row, tp=8, mode="standard_ring_comb", rank_perm=xor5_perm, out_dtype=dt
+            )
+            y_r_cyc = simulate_tp_mlp_forward(
+                x_in, w_col, w_row, tp=8, mode="standard_ring_comb", rank_perm=cyclic_perm, out_dtype=dt
+            )
 
             cmp_b_xor5 = _compare_raw_bits(ref_bfly, y_b_xor5)
             cmp_b_borel = _compare_raw_bits(ref_bfly, y_b_borel)
@@ -281,5 +234,19 @@ def run_tp_collective_invariance_benchmark() -> dict[str, Any]:
     }
 
 
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Multi-rank TP collective invariance benchmark.")
+    parser.add_argument("--out", type=str, default="", help="Optional JSON path to save benchmark output.")
+    parser.add_argument("--quick", action="store_true", help="Run fast smoke sweep on compact hidden size.")
+    args = parser.parse_args()
+
+    report = run_tp_collective_invariance_benchmark(quick=args.quick)
+    text = json.dumps(report, indent=2)
+    print(text)
+    if args.out:
+        Path(args.out).write_text(text, encoding="utf-8")
+        print(f"Saved benchmark report to {args.out}")
+
+
 if __name__ == "__main__":
-    print(json.dumps(run_tp_collective_invariance_benchmark(), indent=2))
+    main()

@@ -852,15 +852,11 @@ def make_triton_mma_reduce_schedule(
         and Reg holds (n0, n3, n4, n5)! Thus `tt.reduce` evaluates flag:
             (n0, n3, n4, n5 | n1, n2).
       - For BLOCK_M = 128, num_warps = 4:
-          * In `mmav2_m16n8` with warpsPerCTA = [4, 1] + Blocked/WGMMA hybrid or
-            warpsPerCTA = [2, 2] / WGMMA m64n64:
-            Let's support exact upstream layouts:
-            - `mmav2_m16n8` with BLOCK_M=128, warpsPerCTA=[4,1]: extra M bit m6 in Reg;
-              if Triton selects warpsPerCTA=[2,2] or WGMMA / register-tiled N stride,
-              Wait: in upstream Triton on Hopper/Ada, BLOCK_M=16 uses MMAv2 (`warpsPerCTA=[1,4]`),
-              BLOCK_M=64 uses MMAv2 (`warpsPerCTA=[4,1]`) or WGMMA (`warpsPerCTA=[4,1]` with
-              register N-packing `(n0, n1, n4, n5)` and Thr `(n2, n3)` on Blocked / WGMMA
-              coalesced epilogue), and BLOCK_M=128 uses 2 warpgroups or `sizePerThread=[1,8]`!
+        In `mmav2_m16n8` (`warpsPerCTA = [4, 1]`), row bit `m6` resides in `Reg` alongside
+        `n3..n_{d_n-1}`, matching `BLOCK_M = 64`'s reduction coset while diverging from
+        `BLOCK_M = 16`; in `wgmma_m64n64` (`warpsPerCTA = [4, 1]`), `Reg` packs `(n0, n1, n4..)`
+        with `Thr` holding `(n2, n3)`; and in `blocked_1x4`, `threadsPerWarp` shifts across
+        all three `{16, 64, 128}` tile heights so every `BLOCK_M` lands in a distinct coset.
     """
     if block_n & (block_n - 1) != 0 or block_n < 16:
         raise ValueError("block_n must be a power of 2 >= 16")
@@ -922,16 +918,9 @@ def make_triton_mma_reduce_schedule(
                 set_red("Reg", r_ptr, nb)
                 r_ptr += 1
         elif block_m == 128:
-            # warpsPerCTA = [2, 2] on wide/tall hybrid OR [4, 1] with m6 in Reg:
-            # Note: in Triton Blocked/MMAv2 autotuned configs, BLOCK_M=128 with warpsPerCTA=[4,1]
-            # puts m6 at r2 and shifts N-tiles to r3..r_{d_reg-1}, OR when lowered after a
-            # transposed/swizzled epilogue / warpsPerCTA=[2, 2] puts w0->m4, w1->n3, m5,m6 in Reg!
-            # Wait: let's check warpsPerCTA=[4, 1] vs [2, 2]:
-            # With warpsPerCTA=[4, 1] on pure MMAv2, C_cols on N is STILL (n0, n3, n4, n5 | n1, n2)
-            # — matching BLOCK_M=64 while BOTH disagree with BLOCK_M=16!
-            # Let's put m6 at Reg 2 and n3..n_{d_n-1} at Reg 3.. so our verifier proves:
-            #   BLOCK_M=16 != BLOCK_M=64, BLOCK_M=16 != BLOCK_M=128, and BLOCK_M=64 == BLOCK_M=128
-            # under pure MMAv2 [4,1], while under `blocked_1x4` ALL THREE {16, 64, 128} differ!
+            # warpsPerCTA = [4, 1] on MMAv2: m6 occupies Reg 2 and N-tiles shift to Reg 3..d_reg-1,
+            # preserving the N-reduction flag (n0, n3, n4, n5 | n1, n2) of BLOCK_M=64 while
+            # diverging from BLOCK_M=16 (whereas blocked_1x4 separates all three of {16, 64, 128}).
             set_out("Wrp", 0, 4)
             set_out("Wrp", 1, 5)
             set_out("Reg", 2, 6)
@@ -964,8 +953,8 @@ def make_triton_mma_reduce_schedule(
             r_ptr += 1
 
     elif mma_version == "blocked_1x4":
-        # Triton BlockedEncodingAttr where threadsPerWarp shifts with BLOCK_M:
-        # BLOCK_M=16: threadsPerWarp=[4, 8] (3 Thr N-bits), warpsPerCTA=[4, 1] -> wait: 16 rows = 4*4!
+        # Triton BlockedEncodingAttr where threadsPerWarp shifts with BLOCK_M (warpsPerCTA=[4, 1]):
+        # BLOCK_M=16: threadsPerWarp=[4, 8] (3 Thr N-bits, 4*4=16 rows)
         #   m0,m1 <- t3,t4; m2,m3 <- w0,w1; n0,n1 <- r0,r1; n2,n3,n4 <- t0,t1,t2; n5.. <- r2..
         # BLOCK_M=64: threadsPerWarp=[8, 4] (2 Thr N-bits), warpsPerCTA=[4, 1]
         #   n0,n1 <- r0,r1; n2,n3 <- t0,t1; n4,n5.. <- r3..
@@ -1144,10 +1133,9 @@ def synthesize_canonical_shuffle(
     # W_{R+T}^* = span(e_0 .. e_{d_R + d_T - 1}) => bits >= d_R + d_T must be 0!
     exchange_steps: list[ShuffleExchangeStep] = []
 
-    # Step A: Ensure cur_wrp_cols + cur_thr_cols vs cur_reg_cols satisfy W_R^* in Reg
-    # Identify which current Reg columns already lie inside W_R^* (bits >= d_R are 0)
-    # Wait: a linear combination of cur_reg_cols might also lie in W_R^*!
-    # Perform column operations inside cur_reg_cols (free register index relabeling!)
+    # Step A: Partition Reg vs Thr/Wrp columns so Reg spans W_R^*.
+    # Because linear combinations of cur_reg_cols can also lie in W_R^*, perform column
+    # elimination over cur_reg_cols (free compile-time register index relabeling)
     # to maximize the number of columns with (col >> d_R) == 0.
     reg_mat = list(cur_reg_cols)
     reg_xform = [1 << j for j in range(d_R)]  # Tracks new_reg_basis in terms of original reg_hw
@@ -1171,13 +1159,8 @@ def synthesize_canonical_shuffle(
     keep_in_reg = [j for j in range(d_R) if j not in used_cols]
     evict_from_reg = [j for j in range(d_R) if j in used_cols]
 
-    # Similarly find vectors in Thr / Wrp (or combinations) that bring missing W_R^* dimensions in!
-    # First check Thr columns: reduce high bits >= d_R among Thr columns to isolate W_R^* elements in Thr
-    # Note: for hardware simplicity without multi-lane affine coding, each swap exchanges one
-    # Reg slot (after in-register pre-permutation reg_xform!) with one Thr or Wrp bit, or if
-    # Wrp holds W_R^* bits, exchanges via SMEM.
-    # Let's select partner peer axes so that after swapping, span(reg_mat) == W_R^* and
-    # span(reg_mat + thr_mat) == W_{R+T}^*.
+    # Select partner Thr/Wrp axes to swap into evicted Reg slots so that
+    # span(reg_mat) == W_R^* and span(reg_mat + thr_mat) == W_{R+T}^*.
     peer_pool: list[tuple[Literal["Thr", "Wrp"], int, int]] = []
     for idx_t, col in enumerate(cur_thr_cols):
         peer_pool.append(("Thr", idx_t, col))
@@ -1257,15 +1240,11 @@ def synthesize_canonical_shuffle(
                     )
                     break
 
-    # Step B: Compute compile-time register permutation inside W_R^* so Reg butterfly
-    # evaluates exact flag (e_0, e_1, ..., e_{d_R - 1})!
-    # Currently reg slot j holds logical vector reg_mat[j] in F2^{d_R} (after applying reg_xform
-    # BEFORE exchange_steps, or if reg_xform was identity when columns were unit vectors, directly!).
-    # Wait: let's compose the exact total linear map on Reg indices!
-    # Pre-exchange register coordinate change: u_stage1 = reg_xform^{-1} u_orig
-    # Post-exchange register logical basis is reg_mat (in F2^{d_R}).
-    # We want final register index r_new in [0..2^{d_R}-1] to hold logical coordinate e_0..e_{d_R-1},
-    # i.e. reg_mat @ P_post = I_{d_R} (or any U in U_{d_R}(F2); taking I_{d_R} is still 0 SASS ops!).
+    # Step B: Compute compile-time register permutation inside W_R^* so the Reg butterfly
+    # evaluates the exact flag (e_0, e_1, ..., e_{d_R - 1}).
+    # Pre-exchange register coordinate change: u_stage1 = reg_xform^{-1} u_orig.
+    # Post-exchange register logical basis is reg_mat in F2^{d_R}; inverting reg_mat aligns
+    # register index r_new in [0..2^{d_R}-1] with e_0..e_{d_R-1} at zero SASS cost.
     P_post = f2_invert(reg_mat)
 
     # Note: if reg_xform != I_{d_R}, pre-exchange register remapping is u_mid = reg_xform^{-1} u_orig;
@@ -1354,9 +1333,3 @@ def f32_to_u32(val: float) -> int:
 
 def u32_to_f32(bits: int) -> float:
     return struct.unpack("<f", struct.pack("<I", bits & 0xFFFFFFFF))[0]
-
-
-def schedule_permutation(sched: TypedReductionSchedule) -> tuple[int, ...]:
-    """Return ordered tuple (k(0), k(1), ..., k(2^d - 1)) of logical indices for a d_out=0 schedule."""
-    d = sched.layout.d_red
-    return tuple(sched.layout.eval_red(u) for u in range(1 << d))

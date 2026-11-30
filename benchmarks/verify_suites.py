@@ -11,9 +11,11 @@ Provides:
 
 from __future__ import annotations
 
+import argparse
 import json
 import time
 from dataclasses import asdict
+from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
@@ -39,7 +41,7 @@ from fleet_invariant_ops.verify import (
 from fleet_invariant_ops.verify.f2_flag_algebra import f2_solve_transition
 
 
-def run_exhaustive_witness_benchmark() -> dict[str, Any]:
+def run_exhaustive_witness_benchmark(*, quick: bool = False) -> dict[str, Any]:
     """
     Prove 100% first-shot witness hit rate across:
       - ALL non-equivalent pairs in `d = 2` (Butterfly, Comb, CombHeadless, Atom_BlockScaled)
@@ -91,10 +93,11 @@ def run_exhaustive_witness_benchmark() -> dict[str, Any]:
     gl3_non_equiv = 0
     gl3_hits = 0
     big_f32 = float(1 << 30)
-    # Fast exact check of witness synthesis + IEEE float32 evaluation on all 26,880 pairs
-    for s1 in bf3_sig0:
+    bf3_scan = bf3_sig0[:24] if quick else bf3_sig0
+    # Fast exact check of witness synthesis + IEEE float32 evaluation on GL_3(F2) pairs
+    for s1 in bf3_scan:
         c1 = s1._compiled[0].C_cols
-        for s2 in bf3_sig0:
+        for s2 in bf3_scan:
             c2 = s2._compiled[0].C_cols
             M = f2_solve_transition(c1, c2)
             assert M is not None
@@ -125,7 +128,7 @@ def run_exhaustive_witness_benchmark() -> dict[str, Any]:
             r2 = float(v2[0] + v2[1])
             if r1 == 1.0 and r2 == 0.0:
                 gl3_hits += 1
-    assert gl3_hits == gl3_non_equiv == 26880
+    assert gl3_hits == gl3_non_equiv and (quick or gl3_non_equiv == 26880)
 
     # Also verify all 21 x 20 = 420 ordered distinct d=3 Butterfly flag coset reps across BF16 & random sigmas
     bf3_reps: list[TypedReductionSchedule] = []
@@ -189,13 +192,14 @@ def run_exhaustive_witness_benchmark() -> dict[str, Any]:
             "hit_rate": 1.0,
         }
 
-    # 4. d=3 Comb & CombHeadless: 1,000 deterministic seeded pairs across all 1,344 AGL_3 schedules
+    # 4. d=3 Comb & CombHeadless: deterministic seeded pairs across all 1,344 AGL_3 schedules
+    n_comb_samples = 64 if quick else 1000
     rng = np.random.default_rng(20261128)
     comb3_all = enumerate_agl_schedules(3, "Comb")
     combh3_all = enumerate_agl_schedules(3, "CombHeadless")
     comb_hits = 0
     combh_hits = 0
-    for _ in range(1000):
+    for _ in range(n_comb_samples):
         i, j = int(rng.integers(0, 1344)), int(rng.integers(0, 1344))
         while i == j:
             j = int(rng.integers(0, 1344))
@@ -213,12 +217,14 @@ def run_exhaustive_witness_benchmark() -> dict[str, Any]:
         assert bh1 != bh2
         combh_hits += 1
 
-    # Clean timing benchmark on `synthesize_divergence_witness` (2,000 calls warm)
+    # Clean timing benchmark on `synthesize_divergence_witness`
     bench_times_us: list[float] = []
     s_a, s_b = bf3_reps[0], bf3_reps[7]
-    for _ in range(200):
+    n_warm = 20 if quick else 200
+    n_reps = 100 if quick else 2000
+    for _ in range(n_warm):
         synthesize_divergence_witness(s_a, s_b, dtype="fp32")
-    for _ in range(2000):
+    for _ in range(n_reps):
         t0 = time.perf_counter()
         synthesize_divergence_witness(s_a, s_b, dtype="fp32")
         bench_times_us.append((time.perf_counter() - t0) * 1e6)
@@ -455,7 +461,7 @@ def build_14_candidate_suite() -> list[KernelCandidateSpec]:
     ]
 
 
-def run_rl_guardrail_benchmark() -> dict[str, Any]:
+def run_rl_guardrail_benchmark(*, quick: bool = False) -> dict[str, Any]:
     """Run all 14 RL kernel candidates, assert 7/7 accepted + 7/7 rejected, and measure <15 us latency."""
     suite = build_14_candidate_suite()
     assert len(suite) == 14
@@ -464,13 +470,13 @@ def run_rl_guardrail_benchmark() -> dict[str, Any]:
     for c in suite:
         evaluate_kernel_guardrail(c)
 
+    n_reps = 10 if quick else 200
     verdicts: list[GuardrailVerdict] = []
     per_cand_medians_us: list[float] = []
     for c in suite:
-        # Measure median over 200 invocations for stable microsecond latency
         times: list[float] = []
         last_v: GuardrailVerdict | None = None
-        for _ in range(200):
+        for _ in range(n_reps):
             last_v = evaluate_kernel_guardrail(c)
             times.append(last_v.check_latency_us)
         assert last_v is not None
@@ -518,13 +524,22 @@ def run_rl_guardrail_benchmark() -> dict[str, Any]:
     }
 
 
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Exhaustive divergence witness & RL kernel guardrail benchmarks.")
+    parser.add_argument("--out", type=str, default="", help="Optional JSON path to save full metrics.")
+    parser.add_argument("--quick", action="store_true", help="Run fast smoke verification with reduced timing reps.")
+    args = parser.parse_args()
+
+    report = {
+        "witness_benchmark": run_exhaustive_witness_benchmark(quick=args.quick),
+        "rl_guardrail_benchmark": run_rl_guardrail_benchmark(quick=args.quick),
+    }
+    text = json.dumps(report, indent=2)
+    print(text)
+    if args.out:
+        Path(args.out).write_text(text, encoding="utf-8")
+        print(f"Saved benchmark report to {args.out}")
+
+
 if __name__ == "__main__":
-    print(
-        json.dumps(
-            {
-                "witness_benchmark": run_exhaustive_witness_benchmark(),
-                "rl_guardrail_benchmark": run_rl_guardrail_benchmark(),
-            },
-            indent=2,
-        )
-    )
+    main()

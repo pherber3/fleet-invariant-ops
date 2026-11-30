@@ -2071,15 +2071,6 @@ def _unified_gemm_dispatch(
 __all__ = [
     "HAS_HOST_TMA",
     "HAS_TRITON",
-    "_ATOM_CACHE",
-    "_autotune_cached",
-    "_cache_fast_launcher",
-    "_cpu_canonical_gemm",
-    "_get_dev_meta",
-    "_get_slab_plan",
-    "_int_spec",
-    "_try_fast_launch",
-    "_unified_gemm_dispatch",
     "discover_silicon_atom_cosets",
     "init_fleet_invariant_ops",
 ]

@@ -16,21 +16,18 @@ from fleet_invariant_ops import (
     BatchInvariantFlashDecodeWorkspace,
     batch_invariant_addmm,
     batch_invariant_bmm,
+    batch_invariant_fused_add_rmsnorm,
     batch_invariant_linear,
     batch_invariant_mm,
     batch_invariant_rmsnorm,
     batch_invariant_softmax,
+    batch_invariant_swiglu,
     disable_batch_invariant_mode,
     enable_batch_invariant_mode,
     flashdecode_gqa_bi_forward,
     get_batch_invariant_attention_block_size,
     is_batch_invariant_mode_enabled,
     set_batch_invariant_mode,
-)
-from fleet_invariant_ops.reductions import (
-    _cpu_rmsnorm_chunk_bfly_sum,
-    batch_invariant_fused_add_rmsnorm,
-    batch_invariant_swiglu,
 )
 from tests._helpers import bit_equal as _bit_equal
 from tests._helpers import get_test_device as _device
@@ -112,7 +109,7 @@ def test_mode_lifecycle_nested_scoping_and_exception_recovery() -> None:
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 def test_e2e_transformer_forward_and_backward_batch_invariance(dtype: torch.dtype) -> None:
-    """End-to-end Transformer block forward + backward must be 0-bit identical across B=1, 3, 17, 64."""
+    """End-to-end Transformer block forward + backward and boundary GEMM/mean cases must be 0-bit invariant."""
     dev = _device()
     torch.manual_seed(2026)
     B_max, T, D, FFN, H, V = 64, 4, 136, 200, 4, 96
@@ -159,6 +156,51 @@ def test_e2e_transformer_forward_and_backward_batch_invariance(dtype: torch.dtyp
         tol = 5e-2 if dtype in (torch.bfloat16, torch.float16) else 1e-4
         assert torch.allclose(y_lin.float(), ref_f32, atol=tol, rtol=tol)
 
+        # Scalar `x.mean()` (ATen `dim=[]`) returns a true 0D scalar under mode
+        m_scalar = torch.arange(32, dtype=dtype, device=dev).mean()
+        assert m_scalar.ndim == 0
+        assert abs(float(m_scalar.item()) - 15.5) < (1e-6 if dtype == torch.float32 else 1e-2)
+
+    # Boundary K=0 GEMM (+0.0 & bias broadcast) and mixed FP32 bias on reduced-precision GEMMs
+    a_k0 = torch.empty((5, 0), dtype=dtype, device=dev)
+    b_k0 = torch.empty((0, 12), dtype=dtype, device=dev)
+    w_k0 = torch.empty((12, 0), dtype=dtype, device=dev)
+    bias_same = torch.randn((12,), dtype=dtype, device=dev)
+    bias_f32 = torch.randn((12,), dtype=torch.float32, device=dev)
+
+    assert _bit_equal(batch_invariant_mm(a_k0, b_k0), torch.zeros((5, 12), dtype=dtype, device=dev))
+    assert _bit_equal(batch_invariant_mm(a_k0, b_k0, bias=bias_same), bias_same.unsqueeze(0).expand(5, 12).contiguous())
+    assert _bit_equal(batch_invariant_addmm(bias_same, a_k0, b_k0), bias_same.unsqueeze(0).expand(5, 12).contiguous())
+    assert _bit_equal(
+        batch_invariant_mm(a_k0, b_k0, bias=bias_f32),
+        bias_f32.to(dtype).unsqueeze(0).expand(5, 12).contiguous(),
+    )
+    assert _bit_equal(
+        batch_invariant_bmm(torch.empty((3, 4, 0), dtype=dtype, device=dev), torch.empty((3, 0, 7), dtype=dtype, device=dev)),
+        torch.zeros((3, 4, 7), dtype=dtype, device=dev),
+    )
+    with set_batch_invariant_mode(True):
+        assert _bit_equal(torch.mm(a_k0, b_k0), torch.zeros((5, 12), dtype=dtype, device=dev))
+        assert _bit_equal(F.linear(a_k0, w_k0, bias_same), bias_same.unsqueeze(0).expand(5, 12).contiguous())
+        assert _bit_equal(torch.addmm(bias_same, a_k0, b_k0), bias_same.unsqueeze(0).expand(5, 12).contiguous())
+
+    x_mix = torch.randn((19, 256), dtype=dtype, device=dev) * 0.2
+    w_mix = torch.randn((128, 256), dtype=dtype, device=dev) * 0.2
+    b_same_mix = torch.randn((128,), dtype=dtype, device=dev) * 0.5
+    b_fp32_mix = torch.randn((128,), dtype=torch.float32, device=dev) * 1.5
+
+    # Warm same-dtype fused-bias path first, then verify mixed FP32 bias preserves 0-bit parity
+    _ = batch_invariant_linear(x_mix, w_mix, b_same_mix)
+    _ = batch_invariant_linear(x_mix, w_mix, b_same_mix)
+    y_mixed_19 = batch_invariant_linear(x_mix, w_mix, b_fp32_mix)
+    y_mixed_1 = batch_invariant_linear(x_mix[:1], w_mix, b_fp32_mix)
+    assert y_mixed_19.dtype == dtype
+    assert _bit_equal(y_mixed_1, y_mixed_19[:1])
+    assert _bit_equal(batch_invariant_mm(x_mix, w_mix.t(), bias=b_fp32_mix), y_mixed_19)
+    ref_mixed = (x_mix.float() @ w_mix.float().t() + b_fp32_mix).to(dtype)
+    mix_tol = 3e-2 if dtype in (torch.bfloat16, torch.float16) else 1e-4
+    assert torch.allclose(y_mixed_19.float(), ref_mixed.float(), atol=mix_tol, rtol=mix_tol)
+
 
 @pytest.mark.parametrize(
     ("h_kv", "g_group", "d_h", "n_splits"),
@@ -171,11 +213,12 @@ def test_e2e_transformer_forward_and_backward_batch_invariance(dtype: torch.dtyp
 def test_e2e_flashdecode_gqa_s1_vs_s6_and_numerical_reference(
     h_kv: int, g_group: int, d_h: int, n_splits: int
 ) -> None:
-    """`flashdecode_gqa_bi_forward` must match S=1 == S=6 to 0 ULP (outputs + Page-LSE) and match exact SDPA."""
+    """`flashdecode_gqa_bi_forward` must match S=1 == S=6, unpadded T_cap, strided `out=`, and exact SDPA."""
     dev = _device()
     torch.manual_seed(55)
+    h_q = h_kv * g_group
     t_cap = 384  # 6 pages of 64
-    q_s6 = torch.randn((1, h_kv * g_group, 6, d_h), dtype=torch.bfloat16, device=dev) * 0.3
+    q_s6 = torch.randn((1, h_q, 6, d_h), dtype=torch.bfloat16, device=dev) * 0.3
     k = torch.randn((1, h_kv, t_cap, d_h), dtype=torch.bfloat16, device=dev) * 0.3
     v = torch.randn((1, h_kv, t_cap, d_h), dtype=torch.bfloat16, device=dev) * 0.3
     q_pos_s6 = torch.arange(320, 326, dtype=torch.int64, device=dev)
@@ -191,7 +234,7 @@ def test_e2e_flashdecode_gqa_s1_vs_s6_and_numerical_reference(
     out6_direct, plse6_none = flashdecode_gqa_bi_forward(q_s6, k, v, q_pos_s6, ws6, export_pagelse=False)
     assert plse6_none is None
     assert _bit_equal(out6_direct, out6)
-    assert out6.shape == (1, h_kv * g_group, 6, d_h)
+    assert out6.shape == (1, h_q, 6, d_h)
     assert plse6 is not None and plse6.shape == (6, 4)
 
     for s in range(6):
@@ -215,10 +258,42 @@ def test_e2e_flashdecode_gqa_s1_vs_s6_and_numerical_reference(
         ref_out = (torch.softmax(scores, dim=-1)[:, :, None] * v_exp).sum(dim=1)
         assert torch.allclose(out6[0, :, s, :].float(), ref_out, atol=2e-2, rtol=2e-2)
 
+    # Unpadded T_cap = 145 (non-multiple of 64) vs zero-padded T_cap = 192 + non-contiguous `out=` view
+    t_unpadded, t_padded, s_view = 145, 192, 5
+    q_unp = (torch.randn((1, h_q, s_view, d_h), dtype=torch.bfloat16, device=dev) * 0.3).contiguous()
+    k_145 = (torch.randn((1, h_kv, t_unpadded, d_h), dtype=torch.bfloat16, device=dev) * 0.3).contiguous()
+    v_145 = (torch.randn((1, h_kv, t_unpadded, d_h), dtype=torch.bfloat16, device=dev) * 0.3).contiguous()
+    k_192 = torch.zeros((1, h_kv, t_padded, d_h), dtype=torch.bfloat16, device=dev)
+    v_192 = torch.zeros((1, h_kv, t_padded, d_h), dtype=torch.bfloat16, device=dev)
+    k_192[:, :, :t_unpadded, :] = k_145
+    v_192[:, :, :t_unpadded, :] = v_145
+    q_pos_unp = torch.tensor([0, 63, 64, 128, 144], dtype=torch.int64, device=dev)
+    ws_unp = BatchInvariantFlashDecodeWorkspace(
+        h_kv, g_group, s_view, d_h, n_splits=n_splits, n_pages_pref=3, device=dev, alloc_page_lse=True
+    )
+    ws_slim = BatchInvariantFlashDecodeWorkspace(
+        h_kv, g_group, s_view, d_h, n_splits=n_splits, n_pages_pref=1, device=dev, alloc_page_lse=False
+    )
+
+    out_145, plse_145 = flashdecode_gqa_bi_forward(q_unp, k_145, v_145, q_pos_unp, ws_unp, export_pagelse=True)
+    out_192, plse_192 = flashdecode_gqa_bi_forward(q_unp, k_192, v_192, q_pos_unp, ws_unp, export_pagelse=True)
+    assert torch.equal(out_145.contiguous().view(torch.uint16), out_192.contiguous().view(torch.uint16))
+    assert plse_145 is not None and plse_192 is not None and _bit_equal(plse_145, plse_192)
+
+    attn_out = torch.empty((1, s_view, h_q, d_h), dtype=torch.bfloat16, device=dev)
+    out_view = attn_out.transpose(1, 2)
+    assert not out_view.is_contiguous()
+    ret_view, plse_none2 = flashdecode_gqa_bi_forward(
+        q_unp, k_145, v_145, q_pos_unp, ws_slim, export_pagelse=False, out=out_view
+    )
+    assert plse_none2 is None
+    assert ret_view.data_ptr() == attn_out.data_ptr()
+    assert torch.equal(attn_out.view(torch.uint16), out_192.transpose(1, 2).contiguous().view(torch.uint16))
+
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for CUDAGraph & multi-stream E2E test")
 def test_e2e_cuda_graph_cold_capture_and_multistream_isolation() -> None:
-    """Cold `CUDAGraph` capture on unseen shapes and concurrent 2-stream execution must preserve 0-bit parity."""
+    """Cold & warmed `CUDAGraph` capture and concurrent 2-stream execution must preserve 0-bit parity."""
     dev = torch.device(f"cuda:{torch.cuda.current_device()}")
     torch.manual_seed(314)
     x_wide = torch.randn((96, 1024), dtype=torch.bfloat16, device=dev)
@@ -244,7 +319,24 @@ def test_e2e_cuda_graph_cold_capture_and_multistream_isolation() -> None:
         assert _bit_equal(y_wide[:1], F.linear(x_wide[:1], w_wide))
         assert _bit_equal(y_nar[:1], F.linear(x_nar_a[:1], w_nar_a))
 
-        # 2. Concurrent 2-stream execution across SplitKSerial and 2-stage TMA shapes
+        # 2. Warmed autotuned GEMM followed by CUDAGraph capture & replay preserves 0-bit parity
+        x_warm = torch.randn((1, 2304), dtype=torch.bfloat16, device=dev)
+        w_warm = torch.randn((2304, 2304), dtype=torch.bfloat16, device=dev)
+        y_warm_ref = F.linear(x_warm, w_warm)
+        torch.cuda.synchronize(dev)
+
+        warm_stream = torch.cuda.Stream(device=dev)
+        warm_stream.wait_stream(torch.cuda.current_stream(dev))
+        with torch.cuda.stream(warm_stream):
+            warm_graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(warm_graph):
+                y_warm_cg = F.linear(x_warm, w_warm)
+            warm_graph.replay()
+        torch.cuda.current_stream(dev).wait_stream(warm_stream)
+        torch.cuda.synchronize(dev)
+        assert _bit_equal(y_warm_cg, y_warm_ref)
+
+        # 3. Concurrent 2-stream execution across SplitKSerial and 2-stage TMA shapes
         ref_a1 = F.linear(x_nar_a, w_nar_a).clone()
         ref_a2 = F.linear(x_nar_b, w_nar_a).clone()
         ref_b1 = F.linear(x_nar_a, w_nar_b).clone()
@@ -265,100 +357,59 @@ def test_e2e_cuda_graph_cold_capture_and_multistream_isolation() -> None:
             assert _bit_equal(ob1, ref_b1) and _bit_equal(ob2, ref_b2)
 
 
-def test_gemm_k_zero_and_mixed_fp32_bias_on_bf16() -> None:
-    """Verify `K=0` GEMM (+0.0 & bias broadcast) and mixed FP32 `bias` on BF16/FP16 GEMM (`CRITICAL-4`)."""
-    dev = _device()
-    torch.manual_seed(202612)
-
-    for dt in (torch.bfloat16, torch.float16, torch.float32):
-        a_k0 = torch.empty((5, 0), dtype=dt, device=dev)
-        b_k0 = torch.empty((0, 12), dtype=dt, device=dev)
-        w_k0 = torch.empty((12, 0), dtype=dt, device=dev)
-        bias_same = torch.randn((12,), dtype=dt, device=dev)
-        bias_f32 = torch.randn((12,), dtype=torch.float32, device=dev)
-
-        y_mm = batch_invariant_mm(a_k0, b_k0)
-        assert _bit_equal(y_mm, torch.zeros((5, 12), dtype=dt, device=dev))
-
-        y_mm_b = batch_invariant_mm(a_k0, b_k0, bias=bias_same)
-        assert _bit_equal(y_mm_b, bias_same.unsqueeze(0).expand(5, 12).contiguous())
-
-        y_addmm_b = batch_invariant_addmm(bias_same, a_k0, b_k0)
-        assert _bit_equal(y_addmm_b, bias_same.unsqueeze(0).expand(5, 12).contiguous())
-
-        y_mm_f32b = batch_invariant_mm(a_k0, b_k0, bias=bias_f32)
-        expected_f32b = bias_f32.to(dt).unsqueeze(0).expand(5, 12).contiguous()
-        assert _bit_equal(y_mm_f32b, expected_f32b)
-
-        y_bmm = batch_invariant_bmm(
-            torch.empty((3, 4, 0), dtype=dt, device=dev),
-            torch.empty((3, 0, 7), dtype=dt, device=dev),
-        )
-        assert _bit_equal(y_bmm, torch.zeros((3, 4, 7), dtype=dt, device=dev))
-
-        with set_batch_invariant_mode(True):
-            assert _bit_equal(torch.mm(a_k0, b_k0), torch.zeros((5, 12), dtype=dt, device=dev))
-            assert _bit_equal(
-                F.linear(a_k0, w_k0, bias_same),
-                bias_same.unsqueeze(0).expand(5, 12).contiguous(),
-            )
-            assert _bit_equal(
-                torch.addmm(bias_same, a_k0, b_k0),
-                bias_same.unsqueeze(0).expand(5, 12).contiguous(),
-            )
-
-    # Mixed FP32 bias on BF16 GEMM (including after warming BF16 `c_direct` cache)
-    x_bf16 = torch.randn((19, 256), dtype=torch.bfloat16, device=dev) * 0.2
-    w_bf16 = torch.randn((128, 256), dtype=torch.bfloat16, device=dev) * 0.2
-    b_bf16 = torch.randn((128,), dtype=torch.bfloat16, device=dev) * 0.5
-    b_fp32 = torch.randn((128,), dtype=torch.float32, device=dev) * 1.5
-
-    # Warm same-dtype BF16 fused-bias path first
-    _ = batch_invariant_linear(x_bf16, w_bf16, b_bf16)
-    _ = batch_invariant_linear(x_bf16, w_bf16, b_bf16)
-
-    # Now invoke with FP32 bias on BF16 inputs: must route cleanly to `post_bias` without reading BF16 garbage
-    y_mixed_19 = batch_invariant_linear(x_bf16, w_bf16, b_fp32)
-    y_mixed_1 = batch_invariant_linear(x_bf16[:1], w_bf16, b_fp32)
-    assert y_mixed_19.dtype == torch.bfloat16
-    assert _bit_equal(y_mixed_1, y_mixed_19[:1])
-
-    y_mm_mixed = batch_invariant_mm(x_bf16, w_bf16.t(), bias=b_fp32)
-    assert _bit_equal(y_mm_mixed, y_mixed_19)
-
-    ref_mixed = (x_bf16.float() @ w_bf16.float().t() + b_fp32).to(torch.bfloat16)
-    assert torch.allclose(y_mixed_19.float(), ref_mixed.float(), atol=3e-2, rtol=3e-2)
-
-
-def test_unified_rmsnorm_qknorm_tree_fused_add_rmsnorm_and_softmax() -> None:
-    """Verify unified `sizePerThread == 1` `RMSNorm` (including `D=128` QK-norm & `D > 32768`), `batch_invariant_fused_add_rmsnorm`, and fused `softmax`."""
+def test_rmsnorm_invariance_across_hidden_widths() -> None:
+    """Verify `batch_invariant_rmsnorm` & `batch_invariant_fused_add_rmsnorm` forward + backward (`B=1 == B=16`) across `D in (64, 128, 512, 33000)`, plus chunked `softmax`."""
     dev = _device()
     torch.manual_seed(202613)
+    B = 16
 
-    # 1. Exact `D = 128` (`nw = 4`) == `[64] + [64]` (`nw = 2`) binary-butterfly tree unification (0 bits!)
-    x_128 = torch.randn((7, 128), dtype=torch.float32)
-    sq_128 = (x_128 * x_128).numpy()
-    s128 = _cpu_rmsnorm_chunk_bfly_sum(sq_128, 128, 1)
-    s64_lo = _cpu_rmsnorm_chunk_bfly_sum(sq_128[:, :64], 64, 1)
-    s64_hi = _cpu_rmsnorm_chunk_bfly_sum(sq_128[:, 64:], 64, 1)
-    assert _bit_equal(torch.from_numpy(s128), torch.from_numpy(s64_lo + s64_hi))
-
-    # 2. Unified `RMSNorm` + `batch_invariant_fused_add_rmsnorm` across `D <= 256`, `D > 256`, and `D > 32768`
-    for D in (64, 128, 1536, 33024):
-        B = 5 if D > 4096 else 17
+    for D in (64, 128, 512, 33000):
         x = (torch.randn((B, D), dtype=torch.bfloat16, device=dev) * 0.4).contiguous()
         res = (torch.randn((B, D), dtype=torch.bfloat16, device=dev) * 0.4).contiguous()
         w = (1.0 + 0.1 * torch.randn((D,), dtype=torch.bfloat16, device=dev)).contiguous()
+        dy = (torch.randn((B, D), dtype=torch.bfloat16, device=dev) * 0.25).contiguous()
 
-        # Warm and exercise `c_direct` fast launch + CPU 0-ULP parity + B=1 vs B>1 parity
-        y_b = batch_invariant_rmsnorm(x, (D,), w, 1e-6)
-        y_b2 = batch_invariant_rmsnorm(x, (D,), w, 1e-6)
+        # 1. Forward batch invariance (`B=1 == B=16`), warm repeat, unweighted path, CPU parity, and FP32 accuracy
+        y_16 = batch_invariant_rmsnorm(x, (D,), w, 1e-6)
+        y_16_rep = batch_invariant_rmsnorm(x, (D,), w, 1e-6)
         y_1 = batch_invariant_rmsnorm(x[:1], (D,), w, 1e-6)
         y_cpu = batch_invariant_rmsnorm(x.cpu(), (D,), w.cpu(), 1e-6)
-        assert _bit_equal(y_b, y_b2)
-        assert _bit_equal(y_1, y_b[:1])
-        assert _bit_equal(y_b.cpu(), y_cpu)
+        assert _bit_equal(y_16, y_16_rep)
+        assert _bit_equal(y_1, y_16[:1])
+        assert _bit_equal(y_16.cpu(), y_cpu)
 
+        y_uw_16 = batch_invariant_rmsnorm(x, (D,), None, 1e-6)
+        y_uw_1 = batch_invariant_rmsnorm(x[:1], (D,), None, 1e-6)
+        assert _bit_equal(y_uw_1, y_uw_16[:1])
+
+        xf = x.float()
+        ref_y = (xf * torch.rsqrt((xf * xf).mean(dim=-1, keepdim=True) + 1e-6) * w.float()).to(torch.bfloat16)
+        assert torch.allclose(y_16.float(), ref_y.float(), atol=2e-2, rtol=1e-2)
+
+        # 2. Backward batch invariance (`B=1 == B=16`) and analytical FP32 accuracy across all hidden widths
+        x_g16 = x.clone().requires_grad_(True)
+        w_g16 = w.clone().requires_grad_(True)
+        out_g16 = batch_invariant_rmsnorm(x_g16, (D,), w_g16, 1e-6)
+        assert _bit_equal(out_g16.detach(), y_16)
+        (out_g16 * dy).sum().backward()
+        assert x_g16.grad is not None and w_g16.grad is not None
+        assert torch.isfinite(w_g16.grad).all()
+
+        x_g1 = x[:1].clone().requires_grad_(True)
+        w_g1 = w.clone().requires_grad_(True)
+        out_g1 = batch_invariant_rmsnorm(x_g1, (D,), w_g1, 1e-6)
+        (out_g1 * dy[:1]).sum().backward()
+        assert x_g1.grad is not None and _bit_equal(x_g1.grad, x_g16.grad[:1])
+
+        x_ref = x.detach().float().requires_grad_(True)
+        w_ref = w.detach().float().requires_grad_(True)
+        y_ref = x_ref * torch.rsqrt((x_ref * x_ref).mean(dim=-1, keepdim=True) + 1e-6) * w_ref
+        (y_ref * dy.float()).sum().backward()
+        assert x_ref.grad is not None and w_ref.grad is not None
+        assert torch.allclose(x_g16.grad.float(), x_ref.grad, atol=3e-2, rtol=3e-2)
+        assert torch.allclose(w_g16.grad.float(), w_ref.grad, atol=8e-2, rtol=5e-2)
+
+        # 3. Fused residual-add + RMSNorm (`B=1 == B=16`, step equivalence, and 3D unweighted shape)
         fn_out, fn_res = batch_invariant_fused_add_rmsnorm(x, res, w, 1e-6)
         fn_out2, fn_res2 = batch_invariant_fused_add_rmsnorm(x, res, w, 1e-6)
         fn_out_1, fn_res_1 = batch_invariant_fused_add_rmsnorm(x[:1], res[:1], w, 1e-6)
@@ -369,7 +420,15 @@ def test_unified_rmsnorm_qknorm_tree_fused_add_rmsnorm_and_softmax() -> None:
         assert _bit_equal(fn_out, expected_out)
         assert _bit_equal(fn_out_1, fn_out[:1]) and _bit_equal(fn_res_1, fn_res[:1])
 
-    # 3. Autograd backward batch invariance on `batch_invariant_fused_add_rmsnorm`
+    out_nw_16, res_nw_16 = batch_invariant_fused_add_rmsnorm(
+        x[:, :128].view(4, 4, 128), res[:, :128].view(4, 4, 128), None, 1e-6
+    )
+    out_nw_1, res_nw_1 = batch_invariant_fused_add_rmsnorm(
+        x[:1, :128].view(1, 1, 128), res[:1, :128].view(1, 1, 128), None, 1e-6
+    )
+    assert _bit_equal(out_nw_16[0, 0], out_nw_1[0, 0]) and _bit_equal(res_nw_16[0, 0], res_nw_1[0, 0])
+
+    # 4. Autograd backward batch invariance on `batch_invariant_fused_add_rmsnorm`
     D_ag = 256
     x_ag = (torch.randn((11, D_ag), dtype=torch.float32, device=dev) * 0.3).requires_grad_(True)
     r_ag = (torch.randn((11, D_ag), dtype=torch.float32, device=dev) * 0.3).requires_grad_(True)
@@ -390,7 +449,7 @@ def test_unified_rmsnorm_qknorm_tree_fused_add_rmsnorm_and_softmax() -> None:
     assert x_ag1.grad is not None and _bit_equal(x_ag1.grad, x_ag.grad[:1])
     assert r_ag1.grad is not None and _bit_equal(r_ag1.grad, r_ag.grad[:1])
 
-    # 4. Single-writeback `batch_invariant_softmax` (`OUT_EXP=True`, both single-pass and chunked `V > 32768`)
+    # 5. Single-writeback `batch_invariant_softmax` (`half_to_float=True`, single-pass and chunked `V > 32768`)
     for V_sm in (257, 33000):
         logits = torch.randn((5, V_sm), dtype=torch.bfloat16, device=dev)
         p_all = batch_invariant_softmax(logits, dim=-1, half_to_float=True)
@@ -457,55 +516,6 @@ def test_batch_invariant_swiglu_invariance_out_buf_and_autograd(dtype: torch.dty
     assert x_ref.grad is not None
     tol = 3e-2 if dtype in (torch.bfloat16, torch.float16) else 1e-5
     assert torch.allclose(x_17.grad.float(), x_ref.grad, atol=tol, rtol=tol)
-
-
-@pytest.mark.parametrize("n_splits", [1, 3])
-def test_flashdecode_gqa_unpadded_tcap_and_strided_out_view(n_splits: int) -> None:
-    """
-    Verify `flashdecode_gqa_bi_forward`:
-      1. Unpadded `T_cap = 145` (non-multiple of 64) matches zero-padded `T_cap = 192` to 0 raw `uint16` bits.
-      2. Zero-copy non-contiguous `out=attn_out.transpose(1, 2)` view writes directly into `attn_out`
-         with 0 raw `uint16` bit flips.
-    """
-    dev = _device()
-    torch.manual_seed(202615 + n_splits)
-    H_kv, G, S, D_h = 2, 4, 5, 64
-    H_q = H_kv * G
-    t_unpadded = 145
-    t_padded = 192
-
-    q = (torch.randn((1, H_q, S, D_h), dtype=torch.bfloat16, device=dev) * 0.3).contiguous()
-    k_145 = (torch.randn((1, H_kv, t_unpadded, D_h), dtype=torch.bfloat16, device=dev) * 0.3).contiguous()
-    v_145 = (torch.randn((1, H_kv, t_unpadded, D_h), dtype=torch.bfloat16, device=dev) * 0.3).contiguous()
-
-    k_192 = torch.zeros((1, H_kv, t_padded, D_h), dtype=torch.bfloat16, device=dev)
-    v_192 = torch.zeros((1, H_kv, t_padded, D_h), dtype=torch.bfloat16, device=dev)
-    k_192[:, :, :t_unpadded, :] = k_145
-    v_192[:, :, :t_unpadded, :] = v_145
-
-    q_pos = torch.tensor([0, 63, 64, 128, 144], dtype=torch.int64, device=dev)
-    ws = BatchInvariantFlashDecodeWorkspace(
-        H_kv, G, S, D_h, n_splits=n_splits, n_pages_pref=3, device=dev, alloc_page_lse=True
-    )
-    ws_slim = BatchInvariantFlashDecodeWorkspace(
-        H_kv, G, S, D_h, n_splits=n_splits, n_pages_pref=1, device=dev, alloc_page_lse=False
-    )
-
-    out_145, plse_145 = flashdecode_gqa_bi_forward(q, k_145, v_145, q_pos, ws, export_pagelse=True)
-    out_192, plse_192 = flashdecode_gqa_bi_forward(q, k_192, v_192, q_pos, ws, export_pagelse=True)
-    assert torch.equal(out_145.contiguous().view(torch.uint16), out_192.contiguous().view(torch.uint16))
-    assert plse_145 is not None and plse_192 is not None and _bit_equal(plse_145, plse_192)
-
-    # Zero-copy strided `out=attn_out.transpose(1, 2)` view (`[1, S, H_q, D_h].transpose(1, 2)`)
-    attn_out = torch.empty((1, S, H_q, D_h), dtype=torch.bfloat16, device=dev)
-    out_view = attn_out.transpose(1, 2)
-    assert not out_view.is_contiguous()
-    ret_view, plse_none = flashdecode_gqa_bi_forward(
-        q, k_145, v_145, q_pos, ws_slim, export_pagelse=False, out=out_view
-    )
-    assert plse_none is None
-    assert ret_view.data_ptr() == attn_out.data_ptr()
-    assert torch.equal(attn_out.view(torch.uint16), out_192.transpose(1, 2).contiguous().view(torch.uint16))
 
 
 def test_readme_quickstart_executes_verbatim() -> None:

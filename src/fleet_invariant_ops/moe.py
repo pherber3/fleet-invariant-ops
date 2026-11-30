@@ -899,13 +899,6 @@ def _stack_expert_triples(
     return gu, dn
 
 
-def _stack_modulelist_experts(
-    experts: nn.ModuleList, *, detach: bool = True
-) -> tuple[torch.Tensor, torch.Tensor] | None:
-    triples = _extract_expert_triples(experts)
-    return None if triples is None else _stack_expert_triples(triples, detach=detach)
-
-
 def _expert_triples_sig(triples: tuple[tuple[nn.Module, nn.Module, nn.Module], ...]) -> tuple[tuple[int, ...], ...]:
     return tuple(
         (

@@ -6,9 +6,9 @@ Compiles a lightweight `nvcc -O3 -arch=<sm> --shared` CUDA IPC P2P library loade
 via `ctypes.CDLL` (zero `ninja`/`pybind11` overhead, 100% `torch.cuda.CUDAGraph`
 captureable):
 
-- Allocates double-buffered (`2 x 16 MB`) P2P buffers + per-block monotonic epoch
-  flags, exchanged once at init via `cudaIpcGetMemHandle` / `cudaIpcOpenMemHandle`
-  + `cudaDeviceEnablePeerAccess`.
+- Allocates double-buffered (`2 x 64 MB`, `MAX_ONESHOT_BYTES = 64 MB`) P2P buffers
+  + per-block monotonic epoch flags, exchanged once at init via
+  `cudaIpcGetMemHandle` / `cudaIpcOpenMemHandle` + `cudaDeviceEnablePeerAccess`.
 - **Fixed-Grid Lockstep Epoch**:
   Always launches a fixed grid of `MAX_BLOCKS = 128` CTAs on every call so that
   **every** CTA `bid in [0, MAX_BLOCKS)` advances `dev_block_epoch[bid]` in strict
@@ -17,15 +17,18 @@ captureable):
   them! Consequently `dev_block_epoch[0] == ... == dev_block_epoch[MAX_BLOCKS - 1]`
   and `slot = ep & 1u` is provably uniform across the entire grid and all ranks,
   with zero grid-wide cooperative barrier required and full CUDA-Graph compatibility.
-- Executes a single ringless 1-shot kernel over NVLink:
+- Executes ringless 1-shot (`<= 2 MB`) and 2-shot Reduce-Scatter + All-Gather
+  (`> 2 MB`, up to `ONESHOT_CROSSOVER_BYTES = 64 MB`) kernels over NVLink:
     1. Vectorized `float4` copy into `self_data[ep & 1]`
     2. Per-block system-scope `fence.acq_rel.sys` + `st.release.sys` / `ld.acquire.sys`
     3. Direct NVLink P2P `ld.global.cg.v4.f32` loads + exact IEEE `.rn` FP32
        canonical binary butterfly tree (`fadd_rn(v0, v1)` for `TP=2`,
        `fadd_rn(fadd_rn(v0, v1), fadd_rn(v2, v3))` for `TP=4`)
     4. Optional fused `__float2bfloat16_rn` output store in the same kernel.
-- Automatically crosses over to `allgather_bfly` (`8-16 MB`) / `rabenseifner`
-  (`> 16 MB`) with **0 bit flips** across the crossover.
+- Automatically crosses over from 1-shot (`<= 2 MB`) to 2-shot (`> 2 MB` up to
+  `64 MB`), and falls back to `rabenseifner` above `64 MB` (or `allgather_bfly` /
+  `rabenseifner` when P2P is unavailable or `buf_bytes` is smaller) with **0 bit flips**
+  across every crossover.
 """
 
 from __future__ import annotations
@@ -131,8 +134,10 @@ def _get_lib(lib_path: Path | None = None) -> ctypes.CDLL:
 
 class NVLinkOneShotButterfly:
     """
-    Zero-copy intra-node NVLink 1-shot canonical butterfly AllReduce (`TP in {2, 4}`),
-    with automatic bit-exact crossover to `allgather_bfly` / `rabenseifner` above 8 MB.
+    Zero-copy intra-node NVLink CUDA-IPC canonical butterfly AllReduce (`TP in {2, 4}`):
+    1-shot (`<= 2 MB`) and 2-shot (`> 2 MB` up to `ONESHOT_CROSSOVER_BYTES = 64 MB`),
+    with automatic bit-exact fallback to `rabenseifner` above `64 MB` (or `allgather_bfly` /
+    `rabenseifner` when P2P is unavailable or `buf_bytes` is smaller).
     """
 
     def __init__(
@@ -185,9 +190,10 @@ class NVLinkOneShotButterfly:
     ) -> torch.Tensor:
         """
         Bit-exact canonical butterfly AllReduce (`(p0+p1)+(p2+p3)` in IEEE `.rn` FP32):
-          - Uses 1-shot NVLink P2P kernel for `<= ONESHOT_CROSSOVER_BYTES` (or `<= buf_bytes` if forced)
-          - Automatically crosses over to `allgather_bfly` (`<= 16 MB`) / `rabenseifner` (`> 16 MB`)
-            with strictly `0` bit flips across the crossover.
+          - Uses NVLink CUDA-IPC P2P kernel (1-shot `<= 2 MB`, 2-shot `> 2 MB`) up to
+            `min(buf_bytes, ONESHOT_CROSSOVER_BYTES)` (`64 MB` default, or `<= buf_bytes` if forced).
+          - Automatically crosses over to `rabenseifner` above `64 MB` (or `allgather_bfly` /
+            `rabenseifner` if P2P is unavailable or `buf_bytes` is smaller) with strictly `0` bit flips.
         """
         if self.tp_size == 1:
             res = partial_fp32.to(out_dtype) if out_dtype != partial_fp32.dtype else partial_fp32

@@ -3038,6 +3038,9 @@ class CUDAGraphTPQwen3Engine(nn.Module):
         if not _skip_lora_sync:
             self._sync_attached_lora_to_static_buffers()
         self.ensure_kv_cache(batch_size)
+        assert self.k_cache is not None and self.v_cache is not None
+        k0_bak = self.k_cache[:, :batch_size, :, :1, :].clone()
+        v0_bak = self.v_cache[:, :batch_size, :, :1, :].clone()
         self._graph_batch_size = batch_size
         self._graph_return_log_probs = return_log_probs
 
@@ -3088,6 +3091,8 @@ class CUDAGraphTPQwen3Engine(nn.Module):
             assert out_3d is not None
             self._static_output = out_3d[:, 0, :]
 
+        self.k_cache[:, :batch_size, :, :1, :].copy_(k0_bak)
+        self.v_cache[:, :batch_size, :, :1, :].copy_(v0_bak)
         torch.cuda.synchronize(self.device)
         if self.tp_size > 1 and dist.is_initialized():
             dist.barrier(group=self.group)
@@ -3455,7 +3460,5 @@ __all__ = [
     "CUDAGraphTPQwen3Engine",
     "LoRAAdapterParam",
     "Qwen3EngineConfig",
-    "_bfly_gemm",
-    "_lora_fold_weight_inplace",
     "build_canonical_rope_tables",
 ]

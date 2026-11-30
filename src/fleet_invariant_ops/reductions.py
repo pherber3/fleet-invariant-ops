@@ -114,10 +114,20 @@ def _cpu_rmsnorm_chunk_bfly_sum(vals_2d: np.ndarray, chunk_w: int, n_chunks: int
             if valid_len > 0:
                 pad[:, :valid_len] = vals_2d[:, c0:c1]
             acc = np.add(acc, pad, dtype=np.float32)
-    cur = acc
-    while cur.shape[1] > 1:
-        cur = np.add(cur[:, 0::2], cur[:, 1::2], dtype=np.float32)
-    return cur[:, 0]
+    # Match Triton `ReduceOpToLLVM` (`sizePerThread == 1`): intra-warp `shfl.sync.bfly`
+    # halves 32 lanes from stride 16 down to 1, followed by Warp-0 SMEM halving from `nw // 2` down to 1.
+    nw = chunk_w // 32
+    w = acc.reshape(b_rows, nw, 32)
+    half = 16
+    while half >= 1:
+        w = np.add(w[:, :, :half], w[:, :, half:], dtype=np.float32)
+        half >>= 1
+    ws = w[:, :, 0]
+    half = nw >> 1
+    while half >= 1:
+        ws = np.add(ws[:, :half], ws[:, half:], dtype=np.float32)
+        half >>= 1
+    return ws[:, 0]
 
 
 def _cpu_canonical_log_softmax(
@@ -1325,14 +1335,6 @@ def batch_invariant_swiglu(
 
 
 __all__ = [
-    "_BatchInvariantRMSNormFn",
-    "_BatchInvariantSwiGLUFn",
-    "_cpu_canonical_fused_add_rmsnorm",
-    "_cpu_canonical_log_softmax",
-    "_cpu_canonical_mean",
-    "_cpu_canonical_rmsnorm",
-    "_cpu_canonical_rmsnorm_backward",
-    "_cpu_canonical_swiglu",
     "batch_invariant_fused_add_rmsnorm",
     "batch_invariant_log_softmax",
     "batch_invariant_mean",

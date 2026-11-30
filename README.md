@@ -107,6 +107,18 @@ Each arm runs 300 GRPO steps × 64 rollouts/step (19,200 rollouts = 2,457,600 ge
 
 ---
 
+## Supported Precisions, Low-Bit Checkpoints (`Inkling-2-Mini`), & `MXFP8` / `NVFP4` Algebraic Guarantees
+
+- **Runtime GPU Kernels (`gemm.py`, `reductions.py`, `attention.py`, `moe.py`, `hybrid.py`, `vllm_backend.py`, `collectives/`):** Execute natively in `torch.bfloat16`, `torch.float16`, and strict IEEE-754 `.rn` `torch.float32` (with `torch.float64` CPU RoPE table construction in `vllm_backend.py` and FP32 accumulation across all slab folds, recurrent `GatedDeltaNet` states, MoE routers/combines, butterfly collectives, and `unmerged_exact` LoRA). Native low-bit `FP8` / `MXFP8` / `NVFP4` Tensor Core GEMM kernels are not implemented at runtime.
+- **How `thinkingmachines/Inkling-2-Mini` Runs Across `H100` and `B200`:** Although the `Inkling-2-Mini` checkpoint stores routed expert weights in mixed `NVFP4` (layers 0–19) and `MXFP8` (layers 20–23), Hopper (`H100` `sm_90`) has no `MXFP8` or `NVFP4` Tensor Core instructions in silicon (`tcgen05.mma.kind::mxf8f6f4` and `mxf4nvf4` were introduced in Blackwell `sm_100`). Upstream `transformers` (`Inkling2LoopDequantizeExperts`) deterministically unpacks and dequantizes all 24 routed expert layers on load into contiguous 3D `torch.bfloat16` tensors across all three compared stacks (`Stock`, `TML`, and `Ours`), enabling exact `H100 == B200` parity.
+- **What the $\mathbb{F}_2$ Flag & Scale-Scope Algebra (`verify/`) Still Guarantees for Native `MXFP8` and `NVFP4`:**
+  1. **Homogeneous Blackwell (`B200 == B200` / `GB200 == GB300`) Invariance:** Verified in `f2_flag_algebra.py` (`ScaleScope`, `Atom_BlockScaled`) and `oracles.py` (`tcgen05_mma_oracle_u32` with sub-quantum `d_carry` groups). Native block-scaled `MXFP8` and `NVFP4` kernels remain 0-ULP batch-, verify-slot-, `TP`-, and `EP`-invariant across any Blackwell pool whenever:
+     - **Scale-scope disjointness holds ($U \cap (C_{\text{batch}} \oplus C_{\text{seq}}) = \{0\}$):** Activation scales reduce strictly along feature dimension $K$ (`ScaleScope.mxfp8_1x32_row_strip` for `1x32` `UE8M0` scales and `ScaleScope.nvfp4_1x16_row_strip` for `1x16` `E4M3` + per-token `FP32` outer scales — never per-tensor `amax` or $16\times 16$ / $32\times 32$ square tiles across token rows, which couple co-batched sequences).
+     - **Parabolic carry-group coset + canonical slab fold holds:** Tile reduction schedules stay in the parabolic stabilizer $P_{d_s, d_{\text{carry}}}(\mathbb{F}_2)$ (`CANONICAL_BK = 64` is already an exact multiple of both 32-element `MXFP8` and 16-element `NVFP4` scale blocks), and any training-time stochastic rounding or randomized Hadamard combine keys PRNG seeds by logical `(seq_id, tok_pos, layer)` rather than physical batch slot.
+  2. **Cross-Generation (`H100` vs. `B200`) Silicon-Atom Boundary:** Just as Ada `L4` (24-bit accumulation) vs. Hopper/Blackwell (25-bit accumulation) forms a hardware atom boundary for `BF16`, Hopper `sm_90` (13-bit fractional `FP8` `wgmma` `imprecise_acc`, no `MXFP8`/`NVFP4` silicon) vs. Blackwell `sm_100` (`tcgen05` block-scaled fixed-point accumulation) is a physical atom boundary for 8-bit and 4-bit Tensor Core execution: exact `H100 == B200` requires `BF16` / `FP16` / `FP32` execution (or deterministic dequantization to `BF16`).
+
+---
+
 ## Package Layout
 
 ```text

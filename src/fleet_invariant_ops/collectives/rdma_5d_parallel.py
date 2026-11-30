@@ -221,11 +221,6 @@ if HAS_TRITON:
         tl.store(out_ptr + m_idx * stride_om + offs_d, res.to(out_ptr.dtype.element_ty), mask=mask_d)
 
 
-def _exact_swiglu_rn(gu: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
-    """Layer-2 `.rn` sealed SwiGLU (`(g * (1 / (1 + exp(-g)))) * u`) across GPU and CPU."""
-    return batch_invariant_swiglu(gu, out_dtype=out_dtype)
-
-
 # ==============================================================================
 # 1. Multi-Node F2 Flag Algebra Schedule (`Iter_K x NVLink_Rank x RDMA_Node`)
 # ==============================================================================
@@ -734,7 +729,7 @@ class ExpertParallelCanonicalCombine:
                     continue
                 x_e = hidden_states[tok_i]
                 gu = batch_invariant_linear(x_e, local_gate_up_proj[e_loc])
-                act = _exact_swiglu_rn(gu, out_dt)
+                act = batch_invariant_swiglu(gu).to(dtype=out_dt)
                 y_e = batch_invariant_linear(act, local_down_proj[e_loc])
                 slot_buf[tok_i, slot_j] = y_e.float() * canon_wts[tok_i, slot_j, None]
             return self._fold_slots(slot_buf, out_dt)
@@ -771,7 +766,7 @@ class ExpertParallelCanonicalCombine:
             if idx_e.numel() == 0:
                 continue
             gu = batch_invariant_linear(recv_x[idx_e], local_gate_up_proj[e_loc])
-            act = _exact_swiglu_rn(gu, out_dt)
+            act = batch_invariant_swiglu(gu).to(dtype=out_dt)
             recv_y[idx_e] = batch_invariant_linear(act, local_down_proj[e_loc])
 
         # Return expert outputs to origin ranks via inverse All-to-All
@@ -848,7 +843,7 @@ def run_pipeline_parallel_stages(
 
         for w_up, w_down in local_layers:
             gu = batch_invariant_linear(h, w_up)
-            act = _exact_swiglu_rn(gu, dtype)
+            act = batch_invariant_swiglu(gu).to(dtype=dtype)
             h = h + batch_invariant_linear(act, w_down)
 
         if pp_rank < pp_world - 1:
