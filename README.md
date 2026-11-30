@@ -89,7 +89,7 @@ Each arm runs 300 GRPO steps × 64 rollouts/step (19,200 rollouts = 2,457,600 ge
 
 | RLVR Arm | Peak Held-Out `pass@1` (from 25%–31% Base) | Chosen-Token Flips (of 2,457,600) | Mean / Max Sampler–Learner `KL` | Mean / Max Sequence `|IS - 1|` Error | 300-Step Wall Clock |
 | --- | --- | --- | --- | --- | --- |
-| **`ours_true_onpolicy`** (`CUDAGraph TP=2` + `unmerged_exact` FP32 LoRA) | **87.5%** (steps 100 & 150; 81.2% w/ folded `BF16` LoRA*) | **0 (0.0%)** | **0.0 / 0.0** | **0.0% / 0.0%** | **1,206.0 s** (0.90× decode / 0.83× sampler vs. Stock `CUDAGraph`†) |
+| **`ours_true_onpolicy`** (`CUDAGraph TP=2` + `unmerged_exact` FP32 LoRA) | **87.5%** (59.4% at step 300*; 81.2% / 78.1% w/ folded `BF16` LoRA*) | **0 (0.0%)** | **0.0 / 0.0** | **0.0% / 0.0%** | **1,206.0 s** (0.90× decode / 0.83× sampler vs. Stock `CUDAGraph`†) |
 | `stock_no_is` (Stock `cuBLAS + NCCL`, naive on-policy) | 78.1% (68.8% at step 300) | 642,318 (26.1%) | 2.02e-4 / 2.63e-2 | 8.19% / 3,011% | 1,789.8 s (eager sampler†) |
 | `stock_tis` (Stock + `C = 2.0` Truncated Importance Sampling) | 68.8% (50.0% at step 300) | 565,616 (23.0%) | 9.54e-4 / 6.56e-1 | 16.20% / 1,112% | 2,703.0 s (eager sampler†) |
 | `tml_no_is` (Upstream `TML` + stock `TP = 2` `NCCL`) | 62.5% (53.1% at step 300) | 438,450 (17.8%) | 9.92e-5 / 1.49e-2 | 11.38% / 1,649% | 4,189.6 s (eager sampler†) |
