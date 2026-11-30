@@ -14,6 +14,7 @@ KaTeX in the browser), and the author/repo lines at the top.
 
 from __future__ import annotations
 
+import hashlib
 import html
 import re
 from pathlib import Path
@@ -227,7 +228,7 @@ def build() -> None:
         .replace("{{description}}", html.escape(description, quote=True))
         .replace("{{author}}", html.escape(author))
         .replace("{{url}}", html.escape(PAGE_URL))
-        .replace("{{image}}", html.escape(PAGE_URL.split("/writeup/")[0] + "/assets/og-image.png"))
+        .replace("{{image}}", html.escape(og_image_url()))
         .replace("{{byline}}", byline)
         .replace("{{toc}}", "".join(toc_html))
         .replace("{{article}}", article)
@@ -263,6 +264,12 @@ def citation_section(author: str, title: str, url: str) -> str:
         "<p>Or use the BibTeX citation:</p>\n"
         f"{block.format(html.escape(bibtex))}\n</section>\n"
     )
+
+
+def og_image_url() -> str:
+    """Preview image URL with a content hash, so chat apps refetch it whenever the image changes."""
+    digest = hashlib.sha1((ASSETS / "og-image.png").read_bytes()).hexdigest()[:10]
+    return f"{PAGE_URL.split('/writeup/')[0]}/assets/og-image.png?v={digest}"
 
 
 if __name__ == "__main__":
