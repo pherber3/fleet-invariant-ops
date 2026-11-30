@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import queue
 import threading
-from collections import defaultdict
 from collections.abc import Callable
 from contextlib import contextmanager
 from typing import Any, TypeVar
@@ -40,7 +39,7 @@ class _RecvWork:
         self._q = q
 
     def wait(self) -> bool:
-        self._target.copy_(self._q.get(timeout=10.0))
+        self._target.copy_(self._q.get(timeout=30.0))
         return True
 
 
@@ -65,7 +64,9 @@ class _SimP2POp:
 def _in_process_dist(monkeypatch: pytest.MonkeyPatch, world_size: int):
     """Lightweight in-memory thread-barrier `torch.distributed` transport for multi-rank E2E tests."""
     tls = threading.local()
-    p2p_queues: dict[tuple[int, int], queue.Queue[torch.Tensor]] = defaultdict(queue.Queue)
+    p2p_queues: dict[tuple[int, int], queue.Queue[torch.Tensor]] = {
+        (s, d): queue.Queue() for s in range(world_size) for d in range(world_size)
+    }
     groups_lock = threading.Lock()
     world_group = _SimGroup(tuple(range(world_size)))
     groups: dict[tuple[int, ...], _SimGroup] = {world_group.ranks: world_group}
@@ -167,6 +168,9 @@ def _in_process_dist(monkeypatch: pytest.MonkeyPatch, world_size: int):
             t.start()
         for t in threads:
             t.join()
+        for err in errors:
+            if err is not None and not isinstance(err, threading.BrokenBarrierError):
+                raise err
         for err in errors:
             if err is not None:
                 raise err

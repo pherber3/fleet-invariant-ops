@@ -330,6 +330,7 @@ def test_vllm_selector_rope_f64_and_capture_model_verification(monkeypatch: pyte
         "emb_linear": 0,
         "rmsnorm": 0,
         "attn": 0,
+        "kv_update": 0,
         "silu": 0,
         "rope_native": 0,
         "rope_cuda": 0,
@@ -413,8 +414,24 @@ def test_vllm_selector_rope_f64_and_capture_model_verification(monkeypatch: pyte
             output_block_scale: torch.Tensor | None = None,
         ) -> torch.Tensor:
             unpatched_counts["attn"] += 1
-            output.copy_(query)
+            n_a = attn_metadata.num_actual_tokens if attn_metadata is not None else query.shape[0]
+            output[:n_a].copy_(query[:n_a])
             return output
+
+        def do_kv_cache_update(
+            self,
+            layer: nn.Module,
+            key: torch.Tensor,
+            value: torch.Tensor,
+            kv_cache: torch.Tensor,
+            slot_mapping: torch.Tensor,
+        ) -> None:
+            unpatched_counts["kv_update"] += 1
+            blk_sz = kv_cache.shape[2]
+            for ti, s_val in enumerate(slot_mapping.tolist()):
+                if int(s_val) >= 0:
+                    kv_cache[int(s_val) // blk_sz, :, int(s_val) % blk_sz, : self.head_size] = key[ti]
+                    kv_cache[int(s_val) // blk_sz, :, int(s_val) % blk_sz, self.head_size :] = value[ti]
 
     class _MockFlashInferImpl:
         pass
@@ -582,6 +599,8 @@ def test_vllm_selector_rope_f64_and_capture_model_verification(monkeypatch: pyte
             self.embed_tokens = _MockVocabEmbedding(vocab_size, hidden_size)
             self.input_layernorm = _MockRMSNorm(hidden_size)
             self.qkv_proj = _MockVLLMLinear(hidden_size, (h_q + 2 * h_kv) * d_h, bias=True)
+            self.q_norm = _MockRMSNorm(d_h)
+            self.k_norm = _MockRMSNorm(d_h)
             self.rotary_emb = _MockRotaryEmbedding(rotary_dim=d_h, max_pos=128, base=500000.0)
             self.attn = _MockAttnLayer(_MockTritonAttentionImpl(head_size=d_h))
             self.o_proj = _MockVLLMLinear(h_q * d_h, hidden_size, bias=False)
@@ -607,31 +626,44 @@ def test_vllm_selector_rope_f64_and_capture_model_verification(monkeypatch: pyte
             qkv = self.qkv_proj(h)
             q_dim = self.h_q * self.d_h
             kv_dim = self.h_kv * self.d_h
-            q = qkv[:, :q_dim].view(n_tok, self.h_q, self.d_h)
-            k = qkv[:, q_dim : q_dim + kv_dim].view(n_tok, self.h_kv, self.d_h)
-            v = qkv[:, q_dim + kv_dim :].view(n_tok, self.h_kv, self.d_h)
+            q_s, k_s, v_s = qkv.split([q_dim, kv_dim, kv_dim], dim=-1)
+            # Exercise strided 3D QK-norm head views + `.view(n_tok, ...)` just like Qwen3Attention.forward
+            q_normed = self.q_norm(q_s.view(n_tok, self.h_q, self.d_h)).view(n_tok, q_dim)
+            k_normed = self.k_norm(k_s.view(n_tok, self.h_kv, self.d_h)).view(n_tok, kv_dim)
+            q = q_normed.view(n_tok, self.h_q, self.d_h)
+            k = k_normed.view(n_tok, self.h_kv, self.d_h)
+            v = v_s.view(n_tok, self.h_kv, self.d_h)  # non-contiguous strided view into `qkv`!
             q, k = self.rotary_emb.forward_native(positions, q, k)
             assert k is not None
 
-            # Scatter current tokens' K/V into vLLM's `[num_blocks, H_kv, block_size, 2 * D_h]` paged cache
+            # Build `slot_mapping` with 2 trailing `-1` CUDAGraph padding slots and scatter via `do_kv_cache_update`
             block_size = kv_cache.shape[2]
             cu = attn_metadata.query_start_loc.tolist()
             sl = attn_metadata.seq_lens.tolist()
             bt = attn_metadata.block_table.tolist()
+            slots: list[int] = []
             for seq_idx in range(len(sl)):
-                q_s, q_e = cu[seq_idx], cu[seq_idx + 1]
-                q_len = q_e - q_s
+                q_start_i, q_end_i = cu[seq_idx], cu[seq_idx + 1]
+                q_len = q_end_i - q_start_i
                 start_pos = sl[seq_idx] - q_len
                 for ti in range(q_len):
                     p = start_pos + ti
-                    blk = bt[seq_idx][p // block_size]
-                    off = p % block_size
-                    kv_cache[blk, :, off, : self.d_h] = k[q_s + ti]
-                    kv_cache[blk, :, off, self.d_h :] = v[q_s + ti]
+                    slots.append(bt[seq_idx][p // block_size] * block_size + (p % block_size))
+            slots.extend([-1, -1])
+            slot_mapping = torch.tensor(slots, dtype=torch.int64, device=q.device)
 
-            attn_out = torch.empty_like(q)
-            self.attn.impl.forward(self.attn, q, k, v, kv_cache, attn_metadata, attn_out)
-            h = self.o_proj(attn_out.reshape(n_tok, q_dim))
+            pad_k = torch.cat([k, torch.full((2, self.h_kv, self.d_h), float("nan"), dtype=k.dtype, device=k.device)], dim=0)
+            pad_v = torch.cat([v, torch.full((2, self.h_kv, self.d_h), float("nan"), dtype=v.dtype, device=v.device)], dim=0)
+            # When n_tok > 1 and pad_v was copied by cat, also verify strided v slice on the actual tokens first
+            self.attn.impl.do_kv_cache_update(self.attn, k, v, kv_cache, slot_mapping[:n_tok])
+            self.attn.impl.do_kv_cache_update(self.attn, pad_k[n_tok:], pad_v[n_tok:], kv_cache, slot_mapping[n_tok:])
+
+            # Pass padded query & output buffers (`n_tok + 2` rows while `num_actual_tokens == n_tok`)
+            q_pad = torch.cat([q, torch.zeros((2, self.h_q, self.d_h), dtype=q.dtype, device=q.device)], dim=0)
+            attn_out_pad = torch.full_like(q_pad, -7.0)
+            self.attn.impl.forward(self.attn, q_pad, pad_k, pad_v, kv_cache, attn_metadata, attn_out_pad)
+            assert torch.all(attn_out_pad[n_tok:] == -7.0), "Padded output rows beyond num_actual_tokens were overwritten"
+            h = self.o_proj(attn_out_pad[:n_tok].reshape(n_tok, q_dim))
 
             h, residual = self.post_attention_layernorm(h, residual)
             h = self.down_proj(self.act_fn(self.gate_up_proj(h)))
@@ -650,7 +682,8 @@ def test_vllm_selector_rope_f64_and_capture_model_verification(monkeypatch: pyte
         assert mla_cls is _MockFlashInferBackend
 
         # 2. AttentionConfig() defaults backend to TRITON_ATTN when omitted
-        assert _MockAttentionConfig().backend == "TRITON_ATTN"
+        default_b = _MockAttentionConfig().backend
+        assert default_b == "TRITON_ATTN" or getattr(default_b, "name", None) == "TRITON_ATTN"
         assert _MockAttentionConfig(backend="CUSTOM").backend == "CUSTOM"
 
         # 3. RotaryEmbedding._compute_cos_sin_cache matches exact float64 CPU reference to 0 bits
@@ -718,14 +751,25 @@ def test_vllm_selector_rope_f64_and_capture_model_verification(monkeypatch: pyte
         )
         assert not torch.isnan(logits_b4).any()
 
+        # Verify zero-alloc `vllm_fused_add_rmsnorm_inplace` (`no_grad`) matches functional path bit-for-bit
+        with torch.no_grad():
+            logits_b4_nograd = model(
+                torch.cat(req_tokens, dim=0),
+                torch.cat(req_positions, dim=0),
+                kv_base.clone(),
+                meta_b4,
+            )
+        assert _bit_equal(logits_b4_nograd, logits_b4.detach())
+
         # Verify every patched hook intercepted execution (zero unpatched fallthroughs)
         assert unpatched_counts["linear"] == 0
         assert unpatched_counts["emb_linear"] == 0
         assert unpatched_counts["rmsnorm"] == 0
         assert unpatched_counts["attn"] == 0
+        assert unpatched_counts["kv_update"] == 0
         assert unpatched_counts["silu"] == 0
         assert unpatched_counts["rope_native"] == 0
-        assert unpatched_counts["rope_cuda"] == 1
+        assert unpatched_counts["rope_cuda"] == 2
 
         # Compare each request's B=1 solo execution against its slice in `logits_b4` (0-bit parity!)
         for idx, (s_p, q_l, blks) in enumerate(req_specs):
@@ -761,8 +805,9 @@ def test_vllm_selector_rope_f64_and_capture_model_verification(monkeypatch: pyte
     _ = model(req_tokens[3], req_positions[3], kv_restored, meta_1)
     assert unpatched_counts["linear"] == 4
     assert unpatched_counts["emb_linear"] == 1
-    assert unpatched_counts["rmsnorm"] == 3
+    assert unpatched_counts["rmsnorm"] == 5
     assert unpatched_counts["attn"] == 1
+    assert unpatched_counts["kv_update"] == 2
     assert unpatched_counts["silu"] == 1
     assert unpatched_counts["rope_native"] == 1
     assert unpatched_counts["rope_cuda"] == 0

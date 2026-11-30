@@ -1254,6 +1254,7 @@ def init_fleet_invariant_ops(device: torch.device | str = "cuda") -> dict[str, A
 _WS_SCRATCH: dict[tuple[int, int], torch.Tensor] = {}
 _FAST_TUNER_BEST: dict[tuple[Any, ...], tuple[int, int, int, int, int, int, int, int]] = {}
 _SPLITK_CK_CACHE: dict[tuple[Any, ...], tuple[Any, ...]] = {}
+_TMA_CK_CACHE: dict[tuple[Any, ...], tuple[Any, ...]] = {}
 # Ultra-fast single-dict dispatch cache for warmed LDG/SplitK shapes
 _GEMM_FAST_CACHE: dict[tuple[Any, ...], tuple[Any, ...]] = {}
 
@@ -1481,20 +1482,40 @@ def _run_tma_n1(
     if dev_idx is None:
         dev_idx = a.device.index if a.device.index is not None else torch.cuda.current_device()
     key = (_m_bucket(M), N, K, 1, b_transposed, has_bias, int(out_is_fp16), dev_idx)
+    bias_arg = bias if bias is not None else c
+    aligned = ((a.data_ptr() | b_raw.data_ptr() | c.data_ptr() | bias_arg.data_ptr()) & 15) == 0
+    shape_spec = (
+        _int_spec(M), _int_spec(N), _int_spec(K),
+        _int_spec(a.stride(0)), _int_spec(b_raw.stride(0)), _int_spec(c.stride(0)),
+    )
 
     def _exec(cfg: tuple[int, int, int, int, bool, bool]) -> None:
         bm, bn, nw, ns, ws_f, epi = cfg
         ad = TensorDescriptor.from_tensor(a, [bm, CANONICAL_BK])
         bd = TensorDescriptor.from_tensor(b_raw, [bn, CANONICAL_BK] if b_transposed else [CANONICAL_BK, bn])
         cd = TensorDescriptor.from_tensor(c, [bm, bn // 2] if epi else [bm, bn])
-        grid = (min(num_sms, ((M + bm - 1) // bm) * ((N + bn - 1) // bn)),)
-        _persistent_tma_slabfold_kernel[grid](
-            ad, bd, cd, bias if bias is not None else c, M, N, K,
+        g0 = min(num_sms, ((M + bm - 1) // bm) * ((N + bn - 1) // bn))
+        stream_id = _get_raw_stream(dev_idx)
+        ck_key = (
+            "tma_slab", dev_idx, a.dtype, cfg, 1, slab_tiles, num_sms,
+            b_transposed, has_bias, int(out_is_fp16), shape_spec,
+        )
+        args_tuple = (
+            ad, bd, cd, bias_arg,
+            M, N, K,
+            1, slab_tiles, bm, bn, CANONICAL_BK, 8, num_sms,
+            ws_f, ws_f, epi, b_transposed, has_bias, out_is_fp16,
+        )
+        if _try_fast_launch(_TMA_CK_CACHE, ck_key, g0, 1, 1, stream_id, aligned, args_tuple):
+            return
+        ck = _persistent_tma_slabfold_kernel[(g0,)](
+            ad, bd, cd, bias_arg, M, N, K,
             N_SLABS=1, SLAB_TILES=slab_tiles, BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=CANONICAL_BK,
             GROUP_M=8, NUM_SMS=num_sms, FLATTEN=ws_f, WARP_SPECIALIZE=ws_f,
             EPILOGUE_SUBTILE=epi, B_TRANSPOSED=b_transposed, HAS_BIAS=has_bias,
             OUT_IS_FP16=out_is_fp16, num_warps=nw, num_stages=ns,
         )
+        _cache_fast_launcher(_TMA_CK_CACHE, ck_key, ck, _is_stream_capturing(), aligned=aligned)
 
     hit = _TMA_BEST_CACHE.get(key)
     if hit is not None:
@@ -1540,6 +1561,12 @@ def _run_large_narrow_tma(
     if dev_idx is None:
         dev_idx = a.device.index if a.device.index is not None else torch.cuda.current_device()
     key = (_m_bucket(M), N, K, n_slabs, b_transposed, has_bias, int(out_is_fp16), dev_idx)
+    bias_arg = bias if bias is not None else c
+    base_aligned = ((a.data_ptr() | b_raw.data_ptr() | c.data_ptr() | bias_arg.data_ptr()) & 15) == 0
+    shape_spec = (
+        _int_spec(M), _int_spec(N), _int_spec(K),
+        _int_spec(a.stride(0)), _int_spec(b_raw.stride(0)), _int_spec(c.stride(0)),
+    )
 
     def _run_choice(choice: tuple[str, Any]) -> None:
         kind, cfg = choice
@@ -1551,61 +1578,125 @@ def _run_large_narrow_tma(
             ad = TensorDescriptor.from_tensor(a, [bm, CANONICAL_BK])
             bd = TensorDescriptor.from_tensor(b_raw, [bn, CANONICAL_BK] if b_transposed else [CANONICAL_BK, bn])
             cd = TensorDescriptor.from_tensor(c, [bm, bn // 2])
-            grid = (min(num_sms, ((M + bm - 1) // bm) * ((N + bn - 1) // bn)),)
-            _persistent_tma_l2_slabfold_kernel[grid](
-                ad, bd, cd, scratch, bias if bias is not None else c,
-                M, N, K, N_SLABS=n_slabs, SLAB_TILES=slab_tiles,
-                BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=CANONICAL_BK,
-                GROUP_M=8, NUM_SMS=num_sms, WARP_SPECIALIZE=ws_f,
-                B_TRANSPOSED=b_transposed, HAS_BIAS=has_bias,
-                OUT_IS_FP16=out_is_fp16, num_warps=nw, num_stages=ns,
+            g0 = min(num_sms, ((M + bm - 1) // bm) * ((N + bn - 1) // bn))
+            stream_id = _get_raw_stream(dev_idx)
+            aligned = base_aligned and ((scratch.data_ptr() & 15) == 0)
+            ck_key = (
+                "tma_l2", dev_idx, a.dtype, cfg, n_slabs, slab_tiles, num_sms,
+                b_transposed, has_bias, int(out_is_fp16), shape_spec,
             )
+            args_tuple = (
+                ad, bd, cd, scratch, bias_arg,
+                M, N, K,
+                n_slabs, slab_tiles, bm, bn, CANONICAL_BK, 8, num_sms,
+                ws_f, b_transposed, has_bias, out_is_fp16,
+            )
+            if not _try_fast_launch(_TMA_CK_CACHE, ck_key, g0, 1, 1, stream_id, aligned, args_tuple):
+                ck = _persistent_tma_l2_slabfold_kernel[(g0,)](
+                    ad, bd, cd, scratch, bias_arg,
+                    M, N, K, N_SLABS=n_slabs, SLAB_TILES=slab_tiles,
+                    BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=CANONICAL_BK,
+                    GROUP_M=8, NUM_SMS=num_sms, WARP_SPECIALIZE=ws_f,
+                    B_TRANSPOSED=b_transposed, HAS_BIAS=has_bias,
+                    OUT_IS_FP16=out_is_fp16, num_warps=nw, num_stages=ns,
+                )
+                _cache_fast_launcher(_TMA_CK_CACHE, ck_key, ck, _is_stream_capturing(), aligned=aligned)
         elif kind == "tma_2stg":
             bm, bn, nw, ns, ws_f = cfg
             m_pad = ((M + bm - 1) // bm) * bm
-            ws = torch.empty((n_slabs * m_pad, N), device=a.device, dtype=torch.float32)
+            stream_id = _get_raw_stream(dev_idx)
+            capturing = _is_stream_capturing()
+            ws_need = n_slabs * m_pad * N
+            ws = _get_splitk_ws_flat(dev_idx, a.device, stream_id, ws_need, capturing)[:ws_need].view(
+                n_slabs * m_pad, N
+            )
             ad = TensorDescriptor.from_tensor(a, [bm, CANONICAL_BK])
             bd = TensorDescriptor.from_tensor(b_raw, [bn, CANONICAL_BK] if b_transposed else [CANONICAL_BK, bn])
             wsd = TensorDescriptor.from_tensor(ws, [bm, bn])
-            g1 = (((M + bm - 1) // bm) * ((N + bn - 1) // bn), n_slabs)
-            _tma_splitk_stage1_kernel[g1](
-                ad, bd, wsd, M, m_pad, N, K,
-                SLAB_TILES=slab_tiles, BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=CANONICAL_BK,
-                GROUP_M=8, WARP_SPECIALIZE=ws_f, B_TRANSPOSED=b_transposed,
-                num_warps=nw, num_stages=ns,
+            g1_0 = ((M + bm - 1) // bm) * ((N + bn - 1) // bn)
+            aligned = base_aligned and ((ws.data_ptr() & 15) == 0)
+            s1_key = (
+                "tma_s1", dev_idx, a.dtype, cfg, n_slabs, slab_tiles,
+                b_transposed, _int_spec(m_pad), shape_spec,
             )
-            g2 = ((M * N + 1023) // 1024,)
-            _tma_splitk_stage2_reduce_kernel[g2](
-                ws, bias if bias is not None else c, c,
-                M, m_pad, N, N_SLABS=n_slabs, BLOCK_E=1024, HAS_BIAS=has_bias, num_warps=8,
+            s1_args = (
+                ad, bd, wsd,
+                M, m_pad, N, K,
+                slab_tiles, bm, bn, CANONICAL_BK, 8, ws_f, b_transposed,
             )
+            if not _try_fast_launch(_TMA_CK_CACHE, s1_key, g1_0, n_slabs, 1, stream_id, aligned, s1_args):
+                ck1 = _tma_splitk_stage1_kernel[(g1_0, n_slabs)](
+                    ad, bd, wsd, M, m_pad, N, K,
+                    SLAB_TILES=slab_tiles, BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=CANONICAL_BK,
+                    GROUP_M=8, WARP_SPECIALIZE=ws_f, B_TRANSPOSED=b_transposed,
+                    num_warps=nw, num_stages=ns,
+                )
+                _cache_fast_launcher(_TMA_CK_CACHE, s1_key, ck1, capturing, aligned=aligned)
+            g2_0 = (M * N + 1023) // 1024
+            s2_key = (
+                "tma_s2", dev_idx, c.dtype, n_slabs, has_bias,
+                _int_spec(M), _int_spec(m_pad), _int_spec(N),
+            )
+            s2_args = (ws, bias_arg, c, M, m_pad, N, n_slabs, 1024, has_bias)
+            if not _try_fast_launch(_TMA_CK_CACHE, s2_key, g2_0, 1, 1, stream_id, aligned, s2_args):
+                ck2 = _tma_splitk_stage2_reduce_kernel[(g2_0,)](
+                    ws, bias_arg, c,
+                    M, m_pad, N, N_SLABS=n_slabs, BLOCK_E=1024, HAS_BIAS=has_bias, num_warps=8,
+                )
+                _cache_fast_launcher(_TMA_CK_CACHE, s2_key, ck2, capturing, aligned=aligned)
         elif kind == "cont_ws0":
             bm, bn, nw, ns = cfg
             ad = TensorDescriptor.from_tensor(a, [bm, CANONICAL_BK])
             bd = TensorDescriptor.from_tensor(b_raw, [bn, CANONICAL_BK] if b_transposed else [CANONICAL_BK, bn])
             cd = TensorDescriptor.from_tensor(c, [bm, bn])
-            grid = (min(num_sms, ((M + bm - 1) // bm) * ((N + bn - 1) // bn)),)
-            _cont_tma_ws0_kernel[grid](
-                ad, bd, cd, bias if bias is not None else c,
-                M, N, K, SLAB_TILES=slab_tiles, BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=CANONICAL_BK,
-                GROUP_M=8, NUM_SMS=num_sms, B_TRANSPOSED=b_transposed, HAS_BIAS=has_bias,
-                OUT_IS_FP16=out_is_fp16, num_warps=nw, num_stages=ns,
+            g0 = min(num_sms, ((M + bm - 1) // bm) * ((N + bn - 1) // bn))
+            stream_id = _get_raw_stream(dev_idx)
+            ck_key = (
+                "tma_ws0", dev_idx, a.dtype, cfg, slab_tiles, num_sms,
+                b_transposed, has_bias, int(out_is_fp16), shape_spec,
             )
+            args_tuple = (
+                ad, bd, cd, bias_arg,
+                M, N, K,
+                slab_tiles, bm, bn, CANONICAL_BK, 8, num_sms,
+                b_transposed, has_bias, out_is_fp16,
+            )
+            if not _try_fast_launch(_TMA_CK_CACHE, ck_key, g0, 1, 1, stream_id, base_aligned, args_tuple):
+                ck = _cont_tma_ws0_kernel[(g0,)](
+                    ad, bd, cd, bias_arg,
+                    M, N, K, SLAB_TILES=slab_tiles, BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=CANONICAL_BK,
+                    GROUP_M=8, NUM_SMS=num_sms, B_TRANSPOSED=b_transposed, HAS_BIAS=has_bias,
+                    OUT_IS_FP16=out_is_fp16, num_warps=nw, num_stages=ns,
+                )
+                _cache_fast_launcher(_TMA_CK_CACHE, ck_key, ck, _is_stream_capturing(), aligned=base_aligned)
         else:
             bm, bn, nw, ns, ws_f = cfg
             ad = TensorDescriptor.from_tensor(a, [bm, CANONICAL_BK])
             bd = TensorDescriptor.from_tensor(b_raw, [bn, CANONICAL_BK] if b_transposed else [CANONICAL_BK, bn])
             cd = TensorDescriptor.from_tensor(c, [bm, bn])
-            grid = (min(num_sms, ((M + bm - 1) // bm) * ((N + bn - 1) // bn)),)
-            _persistent_tma_slabfold_kernel[grid](
-                ad, bd, cd, bias if bias is not None else c,
-                M, N, K, N_SLABS=n_slabs, SLAB_TILES=slab_tiles,
-                BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=CANONICAL_BK,
-                GROUP_M=8, NUM_SMS=num_sms, FLATTEN=ws_f,
-                WARP_SPECIALIZE=ws_f, EPILOGUE_SUBTILE=False,
-                B_TRANSPOSED=b_transposed, HAS_BIAS=has_bias,
-                OUT_IS_FP16=out_is_fp16, num_warps=nw, num_stages=ns,
+            g0 = min(num_sms, ((M + bm - 1) // bm) * ((N + bn - 1) // bn))
+            stream_id = _get_raw_stream(dev_idx)
+            ck_key = (
+                "tma_slab", dev_idx, a.dtype, (bm, bn, nw, ns, ws_f, False), n_slabs, slab_tiles, num_sms,
+                b_transposed, has_bias, int(out_is_fp16), shape_spec,
             )
+            args_tuple = (
+                ad, bd, cd, bias_arg,
+                M, N, K,
+                n_slabs, slab_tiles, bm, bn, CANONICAL_BK, 8, num_sms,
+                ws_f, ws_f, False, b_transposed, has_bias, out_is_fp16,
+            )
+            if not _try_fast_launch(_TMA_CK_CACHE, ck_key, g0, 1, 1, stream_id, base_aligned, args_tuple):
+                ck = _persistent_tma_slabfold_kernel[(g0,)](
+                    ad, bd, cd, bias_arg,
+                    M, N, K, N_SLABS=n_slabs, SLAB_TILES=slab_tiles,
+                    BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=CANONICAL_BK,
+                    GROUP_M=8, NUM_SMS=num_sms, FLATTEN=ws_f,
+                    WARP_SPECIALIZE=ws_f, EPILOGUE_SUBTILE=False,
+                    B_TRANSPOSED=b_transposed, HAS_BIAS=has_bias,
+                    OUT_IS_FP16=out_is_fp16, num_warps=nw, num_stages=ns,
+                )
+                _cache_fast_launcher(_TMA_CK_CACHE, ck_key, ck, _is_stream_capturing(), aligned=base_aligned)
 
     hit = _LARGE_NARROW_BEST.get(key)
     if hit is not None:
@@ -1624,7 +1715,7 @@ def _run_large_narrow_tma(
             pool.append(("tcgen05", 2))
 
     if N >= 256 and N % 16 == 0:
-        l2_cands = [(128, 256, 8, 3, True)]
+        l2_cands = [(128, 256, 8, 4, True), (128, 256, 8, 3, True)]
         if sm_num >= 100:
             l2_cands.insert(0, (128, 256, 4, 3, True))
         for bm, bn, nw, ns, ws_f in l2_cands:

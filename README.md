@@ -1,6 +1,6 @@
 # `fleet-invariant-ops`
 
-**Bit-exact batch-, 5D-parallel- (`DP`, `PP`, `CP`, `TP`, `EP`), multi-node-, and cross-chip (`H100 == H200 == B200`) invariant GPU operators for PyTorch, `vLLM`, Triton, and Blackwell `tcgen05` — reaching 85–121% of `cuBLAS` on decode/prefill GEMMs, 100–431% of PyTorch reductions, up to 8.51× `SDPA` on speculative decode, 1.38–1.95× faster serving than Stock HF on 2026 MoE/hybrid models, and 1.48× faster 300-step cross-fleet RLVR than Stock.**
+**Bit-exact batch-, 5D-parallel- (`DP`, `PP`, `CP`, `TP`, `EP`), multi-node-, and cross-chip (`H100 == H200 == B200`) invariant GPU operators for PyTorch, `vLLM`, Triton, and Blackwell `tcgen05` — reaching 85–121% of `cuBLAS` on decode/prefill GEMMs, 100–431% of PyTorch reductions, up to 8.51× `SDPA` on speculative decode, 1.20–1.76× faster `vLLM` V1 continuous batching than fixed-tile `TML`, 1.38–1.95× faster serving than Stock HF on 2026 MoE/hybrid models, and 0-flip 300-step cross-fleet RLVR (0.90× Stock `CUDAGraph` decode speed).**
 
 ---
 
@@ -74,8 +74,8 @@ In the `vLLM` benchmark (`qwen3_8b_serving_and_rl_results.json`), 100 identical 
 
 | Workload & Model Architecture | GPU | Stock Throughput (Flips) | `TML` Throughput (Flips) | Ours Throughput (Flips) | Speedup vs. Stock / `TML` | Cross-Chip `H100 == B200` (`Stock` / `TML` / **Ours**) |
 | --- | --- | --- | --- | --- | --- | --- |
-| **`Qwen/Qwen3-8B` in `vLLM` V1** (36L dense GQA, `V` = 151,936; 1,000-seq continuous batching) | `H100` | 10,368 tok/s (98/100 probe flips) | 7,643 tok/s (0 flips) | **6,917 tok/s (0 flips)** | 0.67× / 0.91× | False / False / **True** |
-| **`Qwen/Qwen3-8B` in `vLLM` V1** (same 1,000-seq workload, `FLASHINFER` Stock) | `B200` | 15,867 tok/s (1/100 seq, 100/100 logprob flips) | 8,572 tok/s (0 flips) | **13,583 tok/s (0 flips)** | **0.86× / 1.59×** | False / False / **True** |
+| **`Qwen/Qwen3-8B` in `vLLM` V1** (36L dense GQA, `V` = 151,936; 1,000-seq continuous batching) | `H100` | 11,601 tok/s (98/100 probe flips) | 7,740 tok/s (0 flips) | **9,284 tok/s (0 flips)** | **0.80× / 1.20×** | False / False / **True** |
+| **`Qwen/Qwen3-8B` in `vLLM` V1** (same 1,000-seq workload, `FLASHINFER` Stock) | `B200` | 22,083 tok/s (1/100 seq, 100/100 logprob flips) | 8,708 tok/s (0 flips) | **15,286 tok/s (0 flips)** | **0.69× / 1.76×** | False / False / **True** |
 | **`thinkingmachines/Inkling-2-Mini`** (48-pass looped 128-expert Top-8 MoE, `V` = 200,058) | `H100` | 42.8 tok/s (1.52M flips) | 32.0 tok/s (1.54M flips) | **58.8 tok/s (0 flips)** | **1.38× / 1.84×** | False / False / **True** |
 | **`thinkingmachines/Inkling-2-Mini`** (same multi-batch workload) | `B200` | 83.0 tok/s (1.53M flips) | 63.7 tok/s (785K flips) | **120.7 tok/s (0 flips)** | **1.45× / 1.89×** | False / False / **True** |
 | **`Qwen/Qwen3.5-9B`** (24 Gated DeltaNet + 8 full GQA layers, `V` = 248,320) | `H100` | 90.8 tok/s (865K flips) | 122.9 tok/s (0 batch flips*) | **162.6 tok/s (0 flips)** | **1.79× / 1.32×** | False / False / **True** |

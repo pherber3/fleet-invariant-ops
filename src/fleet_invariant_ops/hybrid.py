@@ -689,41 +689,43 @@ if HAS_TRITON:
         q_causal_pos = (T_kv - S) + s_idx
         for t in range(T_kv):
             t64 = t.to(tl.int64)
-            valid_t = tl.full([], 1, dtype=tl.int1)
-            if IS_CAUSAL:
-                valid_t = valid_t & (t64 <= q_causal_pos)
+            valid_t = (t64 <= q_causal_pos) if IS_CAUSAL else (t64 >= 0)
             m_val = f_zero
             if HAS_MASK:
                 m_val = tl.load(am_base + t64 * am_st).to(tl.float32)
                 valid_t = valid_t & (m_val > -1.0e30)
-            if valid_t:
-                k_vec = tl.load(k_base + t64 * k_st + offs, mask=mask, other=0.0).to(tl.float32)
-                score = tl.reduce(tl.where(mask, _fmul_rn(q_scaled, k_vec), -0.0), axis=0, combine_fn=_fadd_rn)
-                if HAS_PB:
-                    score = _fadd_rn(score, tl.load(pb_base + t64 * pb_st).to(tl.float32))
-                if HAS_MASK:
-                    score = _fadd_rn(score, m_val)
-                if score > -1.0e30:
-                    v_vec = tl.load(v_base + t64 * v_st + offs, mask=mask, other=0.0).to(tl.float32)
-                    if has_any == 0:
-                        m_i = score
-                        l_i = f_one
-                        acc = v_vec
-                        has_any = i_one
-                    else:
-                        m_new = tl.maximum(m_i, score)
-                        m_i_ok = m_i > -1.0e30
-                        m_i_safe = tl.where(m_i_ok, m_i, f_zero)
-                        m_new_safe = tl.where(m_new > -1.0e30, m_new, f_zero)
-                        alpha = tl.where(m_i_ok, _exp_f32(_fsub_rn(m_i_safe, m_new_safe)), f_zero)
-                        p_t = _exp_f32(_fsub_rn(score, m_new_safe))
-                        l_i = _fadd_rn(_fmul_rn(l_i, alpha), p_t)
-                        alpha_vec = tl.full([BLOCK_D], 0.0, dtype=tl.float32) + alpha
-                        p_vec = tl.full([BLOCK_D], 0.0, dtype=tl.float32) + p_t
-                        acc = _fadd_rn(_fmul_rn(acc, alpha_vec), _fmul_rn(v_vec, p_vec))
-                        m_i = m_new
 
-        inv_l = _fdiv_rn(1.0, tl.maximum(l_i, 1e-38))
+            k_vec = tl.load(k_base + t64 * k_st + offs, mask=mask & valid_t, other=0.0).to(tl.float32)
+            score = tl.reduce(tl.where(mask, _fmul_rn(q_scaled, k_vec), -0.0), axis=0, combine_fn=_fadd_rn)
+            if HAS_PB:
+                pb_val = tl.load(pb_base + t64 * pb_st, mask=valid_t, other=0.0).to(tl.float32)
+                score = _fadd_rn(score, pb_val)
+            if HAS_MASK:
+                score = _fadd_rn(score, tl.where(valid_t, m_val, f_zero))
+
+            step_ok = valid_t & (score > -1.0e30)
+            v_vec = tl.load(v_base + t64 * v_st + offs, mask=mask & step_ok, other=0.0).to(tl.float32)
+
+            first_valid = step_ok & (has_any == 0)
+            later_valid = step_ok & (has_any != 0)
+            m_cand = tl.maximum(m_i, score)
+            m_i_ok = m_i > -1.0e30
+            m_i_safe = tl.where(later_valid & m_i_ok, m_i, f_zero)
+            m_new_safe = tl.where(later_valid & (m_cand > -1.0e30), m_cand, f_zero)
+            score_safe = tl.where(later_valid, score, f_zero)
+            alpha = tl.where(m_i_ok, _exp_f32(_fsub_rn(m_i_safe, m_new_safe)), f_zero)
+            p_t = _exp_f32(_fsub_rn(score_safe, m_new_safe))
+            l_upd = _fadd_rn(_fmul_rn(l_i, alpha), p_t)
+            alpha_vec = tl.full([BLOCK_D], 0.0, dtype=tl.float32) + alpha
+            p_vec = tl.full([BLOCK_D], 0.0, dtype=tl.float32) + p_t
+            acc_upd = _fadd_rn(_fmul_rn(acc, alpha_vec), _fmul_rn(v_vec, p_vec))
+
+            m_i = tl.where(first_valid, score, tl.where(later_valid, m_cand, m_i))
+            l_i = tl.where(first_valid, f_one, tl.where(later_valid, l_upd, l_i))
+            acc = tl.where(first_valid, v_vec, tl.where(later_valid, acc_upd, acc))
+            has_any = tl.where(step_ok, i_one, has_any)
+
+        inv_l = tl.where(has_any != 0, _fdiv_rn(1.0, tl.maximum(l_i, 1.0e-30)), f_zero)
         out = _fmul_rn(acc, tl.full([BLOCK_D], 0.0, dtype=tl.float32) + inv_l)
         o_ptrs = out_ptr + b_idx * o_sb + s_idx * o_ss + hq_idx * o_sh + offs
         tl.store(o_ptrs, out.to(out_ptr.dtype.element_ty), mask=mask)

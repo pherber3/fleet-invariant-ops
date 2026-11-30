@@ -39,6 +39,7 @@ import inspect
 import math
 import os
 import threading
+import weakref
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from typing import Any
@@ -414,75 +415,101 @@ if HAS_TRITON:
         )
         tl.store(o_ptrs, out_tile.to(Out_ptr.dtype.element_ty), mask=qd_mask)
 
+    @triton.jit
+    def _fleet_kv_cache_scatter_kernel(
+        K_in_ptr,
+        V_in_ptr,
+        K_cache_ptr,
+        V_cache_ptr,
+        Slot_ptr,
+        stride_kt, stride_kh, stride_kd,
+        stride_vt, stride_vh, stride_vd,
+        stride_kcb, stride_kcs, stride_kch, stride_kcd,
+        stride_vcb, stride_vcs, stride_vch, stride_vcd,
+        KV_BLOCK_SIZE: tl.constexpr,
+        D_H: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        """Zero-arithmetic bit-exact K/V paged-cache scatter (`slot < 0` padding skipped)."""
+        z64 = tl.zeros((), dtype=tl.int64)
+        tok_idx = tl.program_id(0).to(tl.int64)
+        slot = tl.load(Slot_ptr + tok_idx).to(tl.int64)
+        if slot < 0:
+            return
+        head_idx = tl.program_id(1).to(tl.int64)
+        blk_idx = slot // KV_BLOCK_SIZE
+        blk_off = slot % KV_BLOCK_SIZE
+        d_offs = tl.arange(0, BLOCK_D).to(tl.int64)
+
+        k_src = K_in_ptr + tok_idx * (stride_kt + z64) + head_idx * (stride_kh + z64) + d_offs * (stride_kd + z64)
+        v_src = V_in_ptr + tok_idx * (stride_vt + z64) + head_idx * (stride_vh + z64) + d_offs * (stride_vd + z64)
+        k_dst = (
+            K_cache_ptr
+            + blk_idx * (stride_kcb + z64)
+            + blk_off * (stride_kcs + z64)
+            + head_idx * (stride_kch + z64)
+            + d_offs * (stride_kcd + z64)
+        )
+        v_dst = (
+            V_cache_ptr
+            + blk_idx * (stride_vcb + z64)
+            + blk_off * (stride_vcs + z64)
+            + head_idx * (stride_vch + z64)
+            + d_offs * (stride_vcd + z64)
+        )
+        if D_H == BLOCK_D:
+            tl.store(k_dst, tl.load(k_src))
+            tl.store(v_dst, tl.load(v_src))
+        else:
+            mask = d_offs < D_H
+            tl.store(k_dst, tl.load(k_src, mask=mask), mask=mask)
+            tl.store(v_dst, tl.load(v_src, mask=mask), mask=mask)
+
 
 # ==============================================================================
 # 3. Public Functional Operators & CUDAGraph-Fast Dispatch
 # ==============================================================================
 
 
-def fleet_packed_paged_attention_forward(
+def _launch_paged_attn_cuda_core(
     q: torch.Tensor,
     key_cache: torch.Tensor,
     value_cache: torch.Tensor,
+    out: torch.Tensor,
     cu_seqlens_q: torch.Tensor,
     seq_lens: torch.Tensor,
     block_table: torch.Tensor,
+    num_seqs: int,
     max_query_len: int,
-    sm_scale: float | None = None,
-    out: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """
-    Execute unified batch- and fleet-invariant packed-prefill / paged-decode GQA attention.
-
-    Args:
-        q: `[num_tokens, H_q, D_h]` query tensor (`bf16` or `fp16`).
-        key_cache: `[num_blocks, block_size, H_kv, D_h]` paged key cache view.
-        value_cache: `[num_blocks, block_size, H_kv, D_h]` paged value cache view.
-        cu_seqlens_q: `[num_seqs + 1]` int32 cumulative query lengths.
-        seq_lens: `[num_seqs]` int32 total KV lengths (context + query) per sequence.
-        block_table: `[num_seqs, max_blocks_per_seq]` int32 physical KV block IDs.
-        max_query_len: maximum query length among sequences in the batch (`1` for decode).
-        sm_scale: optional softmax scale (defaults to `1 / sqrt(D_h)`).
-        out: optional pre-allocated `[num_tokens, H_q, D_h]` output tensor.
-    """
-    num_tokens, H_q, D_h = q.shape
-    _, kv_block_size, H_kv, D_kv = key_cache.shape
-    assert D_h == D_kv, f"Head dim mismatch: q={D_h} vs k={D_kv}"
-    assert H_q % H_kv == 0, f"H_q={H_q} must be divisible by H_kv={H_kv}"
-
-    scale = float(1.0 / math.sqrt(D_h)) if sm_scale is None else float(sm_scale)
-    if out is None:
-        out = torch.empty_like(q)
-    num_seqs = int(cu_seqlens_q.shape[0]) - 1
-    if num_tokens == 0 or num_seqs <= 0 or max_query_len <= 0:
-        return out
-
-    if not q.is_cuda or not HAS_TRITON:
-        return _cpu_canonical_packed_paged_attention(
-            q, key_cache, value_cache, cu_seqlens_q, seq_lens, block_table, scale, out
-        )
-
+    H_q: int,
+    H_kv: int,
+    D_h: int,
+    kv_block_size: int,
+    scale: float,
+    sk0: int, sk1: int, sk2: int, sk3: int,
+    sv0: int, sv1: int, sv2: int, sv3: int,
+    kv_stride_spec: tuple[int, ...],
+    kv_ptr_or: int,
+) -> None:
     G = H_q // H_kv
     # Keep BLOCK_M < 64 (`32` for prefill/mixed, `16` for pure decode) so BOTH Hopper (sm_90)
     # and Blackwell (sm_100) stay strictly in `mma.sync.aligned.m16n8k16` (HMMA AtomClass_0).
-    block_m = 32 if (int(max_query_len) > 1 and G <= 16) else 16
+    block_m = 32 if (max_query_len > 1 and G <= 16) else 16
     g_stride = min(G, 16)
     q_per_cta = block_m // g_stride
     num_g_chunks = (G + 15) // 16
     block_d = _next_pow2(D_h, min_val=16)
-    num_q_tiles = (int(max_query_len) + q_per_cta - 1) // q_per_cta
+    num_q_tiles = (max_query_len + q_per_cta - 1) // q_per_cta
 
+    dev_idx = q.device.index if q.device.index is not None else torch.cuda.current_device()
     sm_num, _ = _get_dev_meta(q.device)
     n_stages = 3 if (sm_num >= 100 and block_d <= 128) else 2
     g2 = H_kv * num_g_chunks
-    dev_idx = q.device.index if q.device.index is not None else torch.cuda.current_device()
-    capturing = _is_stream_capturing()
     stream_id = _get_raw_stream(dev_idx)
     aligned = (
         (
             q.data_ptr()
-            | key_cache.data_ptr()
-            | value_cache.data_ptr()
+            | kv_ptr_or
             | out.data_ptr()
             | cu_seqlens_q.data_ptr()
             | seq_lens.data_ptr()
@@ -492,14 +519,11 @@ def fleet_packed_paged_attention_forward(
     ) == 0
 
     sq0, sq1, sq2 = q.stride(0), q.stride(1), q.stride(2)
-    sk0, sk1, sk2, sk3 = key_cache.stride(0), key_cache.stride(1), key_cache.stride(2), key_cache.stride(3)
-    sv0, sv1, sv2, sv3 = value_cache.stride(0), value_cache.stride(1), value_cache.stride(2), value_cache.stride(3)
     so0, so1, so2 = out.stride(0), out.stride(1), out.stride(2)
     sbt0, sbt1 = block_table.stride(0), block_table.stride(1)
     stride_spec = (
         _int_spec(sq0), _int_spec(sq1), _int_spec(sq2),
-        _int_spec(sk0), _int_spec(sk1), _int_spec(sk2), _int_spec(sk3),
-        _int_spec(sv0), _int_spec(sv1), _int_spec(sv2), _int_spec(sv3),
+        *kv_stride_spec,
         _int_spec(so0), _int_spec(so1), _int_spec(so2),
         _int_spec(sbt0), _int_spec(sbt1),
     )
@@ -549,6 +573,7 @@ def fleet_packed_paged_attention_forward(
         block_d,
     )
     if not _try_fast_launch(_VLLM_CK_CACHE, ck_key, num_seqs, num_q_tiles, g2, stream_id, aligned, args):
+        capturing = _is_stream_capturing()
         ck = _fleet_paged_attn_kernel[(num_seqs, num_q_tiles, g2)](
             q,
             key_cache,
@@ -576,6 +601,150 @@ def fleet_packed_paged_attention_forward(
             num_stages=n_stages,
         )
         _cache_fast_launcher(_VLLM_CK_CACHE, ck_key, ck, capturing, aligned=aligned)
+
+
+def _launch_kv_cache_scatter_cuda(
+    key: torch.Tensor,
+    value: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    n_slots: int,
+    H_kv: int,
+    D_h: int,
+    kv_block_size: int,
+    sk0: int, sk1: int, sk2: int, sk3: int,
+    sv0: int, sv1: int, sv2: int, sv3: int,
+    kv_stride_spec: tuple[int, ...],
+    kv_ptr_or: int,
+) -> None:
+    if n_slots <= 0 or H_kv <= 0 or D_h <= 0:
+        return
+    block_d = _next_pow2(D_h, min_val=16)
+    nw = 2 if block_d <= 128 else 4
+    dev_idx = key.device.index if key.device.index is not None else torch.cuda.current_device()
+    stream_id = _get_raw_stream(dev_idx)
+    aligned = ((key.data_ptr() | value.data_ptr() | kv_ptr_or | slot_mapping.data_ptr()) & 15) == 0
+    skt, skh, skd = key.stride(0), key.stride(1), key.stride(2)
+    svt, svh, svd = value.stride(0), value.stride(1), value.stride(2)
+    in_spec = (
+        _int_spec(skt), _int_spec(skh), _int_spec(skd),
+        _int_spec(svt), _int_spec(svh), _int_spec(svd),
+    )
+    ck_key = (
+        "kv_scatter",
+        dev_idx,
+        key.dtype,
+        slot_mapping.dtype,
+        kv_block_size,
+        D_h,
+        block_d,
+        nw,
+        in_spec,
+        kv_stride_spec,
+    )
+    args = (
+        key,
+        value,
+        key_cache,
+        value_cache,
+        slot_mapping,
+        skt, skh, skd,
+        svt, svh, svd,
+        sk0, sk1, sk2, sk3,
+        sv0, sv1, sv2, sv3,
+        kv_block_size,
+        D_h,
+        block_d,
+    )
+    if not _try_fast_launch(_VLLM_CK_CACHE, ck_key, n_slots, H_kv, 1, stream_id, aligned, args):
+        capturing = _is_stream_capturing()
+        ck = _fleet_kv_cache_scatter_kernel[(n_slots, H_kv)](
+            key,
+            value,
+            key_cache,
+            value_cache,
+            slot_mapping,
+            skt, skh, skd,
+            svt, svh, svd,
+            sk0, sk1, sk2, sk3,
+            sv0, sv1, sv2, sv3,
+            KV_BLOCK_SIZE=kv_block_size,
+            D_H=D_h,
+            BLOCK_D=block_d,
+            num_warps=nw,
+        )
+        _cache_fast_launcher(_VLLM_CK_CACHE, ck_key, ck, capturing, aligned=aligned)
+
+
+def fleet_packed_paged_attention_forward(
+    q: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    seq_lens: torch.Tensor,
+    block_table: torch.Tensor,
+    max_query_len: int,
+    sm_scale: float | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """
+    Execute unified batch- and fleet-invariant packed-prefill / paged-decode GQA attention.
+
+    Args:
+        q: `[num_tokens, H_q, D_h]` query tensor (`bf16` or `fp16`).
+        key_cache: `[num_blocks, block_size, H_kv, D_h]` paged key cache view.
+        value_cache: `[num_blocks, block_size, H_kv, D_h]` paged value cache view.
+        cu_seqlens_q: `[num_seqs + 1]` int32 cumulative query lengths.
+        seq_lens: `[num_seqs]` int32 total KV lengths (context + query) per sequence.
+        block_table: `[num_seqs, max_blocks_per_seq]` int32 physical KV block IDs.
+        max_query_len: maximum query length among sequences in the batch (`1` for decode).
+        sm_scale: optional softmax scale (defaults to `1 / sqrt(D_h)`).
+        out: optional pre-allocated `[num_tokens, H_q, D_h]` output tensor.
+    """
+    num_tokens, H_q, D_h = q.shape
+    _, kv_block_size, H_kv, D_kv = key_cache.shape
+    assert D_h == D_kv, f"Head dim mismatch: q={D_h} vs k={D_kv}"
+    assert H_q % H_kv == 0, f"H_q={H_q} must be divisible by H_kv={H_kv}"
+
+    scale = float(1.0 / math.sqrt(D_h)) if sm_scale is None else float(sm_scale)
+    if out is None:
+        out = torch.empty_like(q)
+    num_seqs = int(cu_seqlens_q.shape[0]) - 1
+    if num_tokens == 0 or num_seqs <= 0 or max_query_len <= 0:
+        return out
+
+    if not q.is_cuda or not HAS_TRITON:
+        return _cpu_canonical_packed_paged_attention(
+            q, key_cache, value_cache, cu_seqlens_q, seq_lens, block_table, scale, out
+        )
+
+    sk0, sk1, sk2, sk3 = key_cache.stride(0), key_cache.stride(1), key_cache.stride(2), key_cache.stride(3)
+    sv0, sv1, sv2, sv3 = value_cache.stride(0), value_cache.stride(1), value_cache.stride(2), value_cache.stride(3)
+    kv_stride_spec = (
+        _int_spec(sk0), _int_spec(sk1), _int_spec(sk2), _int_spec(sk3),
+        _int_spec(sv0), _int_spec(sv1), _int_spec(sv2), _int_spec(sv3),
+    )
+    _launch_paged_attn_cuda_core(
+        q,
+        key_cache,
+        value_cache,
+        out,
+        cu_seqlens_q,
+        seq_lens,
+        block_table,
+        num_seqs,
+        int(max_query_len),
+        H_q,
+        H_kv,
+        D_h,
+        kv_block_size,
+        scale,
+        sk0, sk1, sk2, sk3,
+        sv0, sv1, sv2, sv3,
+        kv_stride_spec,
+        key_cache.data_ptr() | value_cache.data_ptr(),
+    )
     return out
 
 
@@ -640,7 +809,7 @@ def _ensure_custom_ops() -> None:
         def _fake_vllm_rmsnorm(
             x: torch.Tensor, weight: torch.Tensor | None, eps: float
         ) -> torch.Tensor:
-            return torch.empty_like(x)
+            return torch.empty_like(x, memory_format=torch.contiguous_format)
 
         @torch.library.custom_op("fleet_invariant_ops::vllm_fused_add_rmsnorm", mutates_args=())
         def _op_vllm_fused_add_rmsnorm(
@@ -658,7 +827,33 @@ def _ensure_custom_ops() -> None:
             weight: torch.Tensor | None,
             eps: float,
         ) -> tuple[torch.Tensor, torch.Tensor]:
-            return torch.empty_like(x), torch.empty_like(residual)
+            return (
+                torch.empty_like(x, memory_format=torch.contiguous_format),
+                torch.empty_like(residual, memory_format=torch.contiguous_format),
+            )
+
+        @torch.library.custom_op(
+            "fleet_invariant_ops::vllm_fused_add_rmsnorm_inplace",
+            mutates_args=("x", "residual"),
+        )
+        def _op_vllm_fused_add_rmsnorm_inplace(
+            x: torch.Tensor,
+            residual: torch.Tensor,
+            weight: torch.Tensor | None,
+            eps: float,
+        ) -> None:
+            batch_invariant_fused_add_rmsnorm(
+                x, residual, weight, float(eps), out=x, residual_out=residual
+            )
+
+        @_op_vllm_fused_add_rmsnorm_inplace.register_fake
+        def _fake_vllm_fused_add_rmsnorm_inplace(
+            x: torch.Tensor,
+            residual: torch.Tensor,
+            weight: torch.Tensor | None,
+            eps: float,
+        ) -> None:
+            return None
 
         @torch.library.custom_op("fleet_invariant_ops::vllm_silu_and_mul", mutates_args=())
         def _op_vllm_silu_and_mul(x: torch.Tensor) -> torch.Tensor:
@@ -685,6 +880,19 @@ def _call_vllm_rmsnorm_op(
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     if residual is None:
         return torch.ops.fleet_invariant_ops.vllm_rmsnorm(x, weight, float(eps))
+    need_grad = torch.is_grad_enabled() and (
+        x.requires_grad
+        or residual.requires_grad
+        or (weight is not None and weight.requires_grad)
+    )
+    if (
+        not need_grad
+        and x.shape == residual.shape
+        and x.is_contiguous()
+        and residual.is_contiguous()
+    ):
+        torch.ops.fleet_invariant_ops.vllm_fused_add_rmsnorm_inplace(x, residual, weight, float(eps))
+        return x, residual
     return torch.ops.fleet_invariant_ops.vllm_fused_add_rmsnorm(x, residual, weight, float(eps))
 
 
@@ -709,6 +917,7 @@ DEFAULT_WARMUP_M_BUCKETS: tuple[int, ...] = (
     1023, 1024,
     2047, 2048,
     4095, 4096,
+    8191, 8192,
 )
 
 
@@ -784,7 +993,10 @@ def warmup_vllm_gemm_cache(
                     if N >= 65536 and m > 512:
                         continue
                     x = x_flat[: m * K].view(m, K)
+                    prev_ft = len(_FAST_TUNER_BEST)
                     _unified_gemm_dispatch(x, w, b_transposed=True, bias=b)
+                    if len(_FAST_TUNER_BEST) > prev_ft:
+                        _unified_gemm_dispatch(x, w, b_transposed=True, bias=b)
                     warmed += 1
             del w_buf, x_buf, b_buf
         torch.cuda.synchronize(dev)
@@ -868,7 +1080,10 @@ def warmup_vllm_gemm_cache_from_model(
                     if N >= 65536 and m > 512:
                         continue
                     x = x_flat[: m * K].view(m, K)
+                    prev_ft = len(_FAST_TUNER_BEST)
                     _unified_gemm_dispatch(x, w, b_transposed=True, bias=b)
+                    if len(_FAST_TUNER_BEST) > prev_ft:
+                        _unified_gemm_dispatch(x, w, b_transposed=True, bias=b)
                     warmed += 1
             del x_buf, b_fallback
 
@@ -1171,6 +1386,90 @@ def enable_vllm_fleet_invariant_mode(
         if vllm_triton_attn_mod is not None and hasattr(vllm_triton_attn_mod, "TritonAttentionImpl"):
             cls_attn = vllm_triton_attn_mod.TritonAttentionImpl
             orig_attn_fwd = cls_attn.forward
+            orig_do_kv_update = getattr(cls_attn, "do_kv_cache_update", None)
+            set_ptr_range_fn = getattr(vllm_triton_attn_mod, "set_triton_ptr_range", None)
+            cached_impls: weakref.WeakSet[Any] = weakref.WeakSet()
+
+            def _clear_cached_impl_attrs() -> None:
+                for inst in list(cached_impls):
+                    for attr_n in ("_fio_kv_entry", "_fio_fwd_ok", "_fio_kv_ok"):
+                        with suppress(Exception):
+                            delattr(inst, attr_n)
+                cached_impls.clear()
+
+            _VLLM_CLEANUP_CBS.append(_clear_cached_impl_attrs)
+
+            def _get_cached_triton_kv_views(impl: Any, kv_cache: torch.Tensor, hs: int) -> tuple[Any, ...]:
+                entry = getattr(impl, "_fio_kv_entry", None)
+                kv_ptr = kv_cache.data_ptr()
+                kv_sh = kv_cache.shape
+                kv_st = kv_cache.stride()
+                if entry is not None and entry[0] == kv_ptr and entry[1] == kv_sh and entry[2] == kv_st:
+                    return entry
+
+                kv_view = kv_cache.detach().transpose(1, 2)
+                key_cache = kv_view[..., :hs]
+                value_cache = kv_view[..., hs:]
+                if set_ptr_range_fn is not None and getattr(impl, "_set_kv_ptr_range", False):
+                    set_ptr_range_fn(kv_cache, key_cache, value_cache)
+                sk0, sk1, sk2, sk3 = key_cache.stride(0), key_cache.stride(1), key_cache.stride(2), key_cache.stride(3)
+                sv0, sv1, sv2, sv3 = value_cache.stride(0), value_cache.stride(1), value_cache.stride(2), value_cache.stride(3)
+                kv_stride_spec = (
+                    _int_spec(sk0), _int_spec(sk1), _int_spec(sk2), _int_spec(sk3),
+                    _int_spec(sv0), _int_spec(sv1), _int_spec(sv2), _int_spec(sv3),
+                )
+                entry = (
+                    kv_ptr,
+                    kv_sh,
+                    kv_st,
+                    key_cache,
+                    value_cache,
+                    int(key_cache.shape[1]),
+                    int(key_cache.shape[2]),
+                    int(key_cache.shape[3]),
+                    sk0, sk1, sk2, sk3,
+                    sv0, sv1, sv2, sv3,
+                    kv_stride_spec,
+                    key_cache.data_ptr() | value_cache.data_ptr(),
+                )
+                with suppress(Exception):
+                    impl._fio_kv_entry = entry
+                    cached_impls.add(impl)
+                return entry
+
+            def _check_impl_fwd_static(impl: Any) -> bool:
+                ok = getattr(impl, "_fio_fwd_ok", None)
+                if ok is not None:
+                    return bool(ok)
+                ok = (
+                    AttentionType is not None
+                    and impl.attn_type == AttentionType.DECODER
+                    and not getattr(impl, "_is_per_token_head_quant", False)
+                    and str(getattr(impl, "kv_cache_dtype", "auto")) in ("auto", "bfloat16", "float16")
+                    and getattr(impl, "alibi_slopes", None) is None
+                    and getattr(impl, "sinks", None) is None
+                    and getattr(impl, "logits_soft_cap", 0) in (0, 0.0, None)
+                    and getattr(impl, "sliding_window", (-1, -1)) == (-1, -1)
+                )
+                with suppress(Exception):
+                    impl._fio_fwd_ok = ok
+                    cached_impls.add(impl)
+                return ok
+
+            def _check_impl_kv_static(impl: Any) -> bool:
+                ok = getattr(impl, "_fio_kv_ok", None)
+                if ok is not None:
+                    return bool(ok)
+                ok = (
+                    AttentionType is not None
+                    and impl.attn_type == AttentionType.DECODER
+                    and not getattr(impl, "_is_per_token_head_quant", False)
+                    and str(getattr(impl, "kv_cache_dtype", "auto")) in ("auto", "bfloat16", "float16")
+                )
+                with suppress(Exception):
+                    impl._fio_kv_ok = ok
+                    cached_impls.add(impl)
+                return ok
 
             def _fleet_triton_attn_forward(
                 self: Any,
@@ -1187,21 +1486,16 @@ def enable_vllm_fleet_invariant_mode(
                 if attn_metadata is None:
                     return output.fill_(0)
 
+                q_dt = query.dtype
                 can_use_fleet = (
-                    AttentionType is not None
-                    and self.attn_type == AttentionType.DECODER
-                    and not getattr(self, "_is_per_token_head_quant", False)
-                    and str(getattr(self, "kv_cache_dtype", "auto")) in ("auto", "bfloat16", "float16")
-                    and getattr(self, "alibi_slopes", None) is None
-                    and getattr(self, "sinks", None) is None
-                    and getattr(self, "logits_soft_cap", 0) in (0, 0.0, None)
-                    and getattr(self, "sliding_window", (-1, -1)) == (-1, -1)
+                    _check_impl_fwd_static(self)
                     and output_scale is None
                     and output_block_scale is None
                     and getattr(attn_metadata, "causal", True) is True
                     and getattr(attn_metadata, "mm_prefix_range_tensor", None) is None
                     and getattr(attn_metadata, "rswa_prefix_lens", None) is None
-                    and query.dtype in (torch.bfloat16, torch.float16)
+                    and (q_dt is torch.bfloat16 or q_dt is torch.float16)
+                    and kv_cache.ndim == 4
                 )
                 if not can_use_fleet:
                     return orig_attn_fwd(
@@ -1209,25 +1503,135 @@ def enable_vllm_fleet_invariant_mode(
                         attn_metadata, output, output_scale, output_block_scale,
                     )
 
-                num_actual_tokens = attn_metadata.num_actual_tokens
-                hs = self.head_size
-                key_cache, value_cache = kv_cache.transpose(1, 2).split(hs, dim=-1)
+                num_actual_tokens = int(attn_metadata.num_actual_tokens)
+                hs = int(self.head_size)
+                entry = _get_cached_triton_kv_views(self, kv_cache, hs)
+                key_cache = entry[3]
+                value_cache = entry[4]
 
-                fleet_packed_paged_attention_forward(
-                    q=query[:num_actual_tokens],
-                    key_cache=key_cache,
-                    value_cache=value_cache,
-                    cu_seqlens_q=attn_metadata.query_start_loc,
-                    seq_lens=attn_metadata.seq_lens,
-                    block_table=attn_metadata.block_table,
-                    max_query_len=attn_metadata.max_query_len,
-                    sm_scale=self.scale,
-                    out=output[:num_actual_tokens],
+                if not query.is_cuda or not HAS_TRITON:
+                    fleet_packed_paged_attention_forward(
+                        q=query[:num_actual_tokens],
+                        key_cache=key_cache,
+                        value_cache=value_cache,
+                        cu_seqlens_q=attn_metadata.query_start_loc,
+                        seq_lens=attn_metadata.seq_lens,
+                        block_table=attn_metadata.block_table,
+                        max_query_len=attn_metadata.max_query_len,
+                        sm_scale=self.scale,
+                        out=output[:num_actual_tokens],
+                    )
+                    return output
+
+                cu_q = attn_metadata.query_start_loc
+                num_seqs = int(cu_q.shape[0]) - 1
+                max_q = int(attn_metadata.max_query_len)
+                if num_actual_tokens <= 0 or num_seqs <= 0 or max_q <= 0 or kv_cache.numel() == 0:
+                    return output
+
+                _, H_q, D_h = query.shape
+                kv_block_size, H_kv, D_kv = entry[5], entry[6], entry[7]
+                if D_h != D_kv or H_q % H_kv != 0:
+                    return orig_attn_fwd(
+                        self, layer, query, key, value, kv_cache,
+                        attn_metadata, output, output_scale, output_block_scale,
+                    )
+
+                _launch_paged_attn_cuda_core(
+                    query,
+                    key_cache,
+                    value_cache,
+                    output,
+                    cu_q,
+                    attn_metadata.seq_lens,
+                    attn_metadata.block_table,
+                    num_seqs,
+                    max_q,
+                    H_q,
+                    H_kv,
+                    D_h,
+                    kv_block_size,
+                    float(self.scale),
+                    entry[8], entry[9], entry[10], entry[11],
+                    entry[12], entry[13], entry[14], entry[15],
+                    entry[16],
+                    entry[17],
                 )
                 return output
 
             _save_and_patch(cls_attn, "forward", _fleet_triton_attn_forward)
             hooked.append("TritonAttentionImpl.forward")
+
+            if callable(orig_do_kv_update):
+                def _fleet_do_kv_cache_update(
+                    self: Any,
+                    layer: Any,
+                    key: torch.Tensor,
+                    value: torch.Tensor,
+                    kv_cache: torch.Tensor,
+                    slot_mapping: torch.Tensor,
+                ) -> None:
+                    hs = int(self.head_size)
+                    k_dt = key.dtype
+                    can_scatter = (
+                        _check_impl_kv_static(self)
+                        and (k_dt is torch.bfloat16 or k_dt is torch.float16)
+                        and value.dtype is k_dt
+                        and kv_cache.dtype is k_dt
+                        and kv_cache.ndim == 4
+                        and key.ndim == 3
+                        and value.ndim == 3
+                        and slot_mapping.ndim == 1
+                        and key.shape == value.shape
+                        and key.shape[2] == hs
+                        and kv_cache.shape[3] == 2 * hs
+                        and kv_cache.shape[1] == key.shape[1]
+                    )
+                    if not can_scatter:
+                        orig_do_kv_update(self, layer, key, value, kv_cache, slot_mapping)
+                        return
+                    if kv_cache.numel() == 0:
+                        return
+
+                    entry = _get_cached_triton_kv_views(self, kv_cache, hs)
+                    key_cache = entry[3]
+                    value_cache = entry[4]
+                    kv_block_size = entry[5]
+                    H_kv = entry[6]
+                    n_slots = min(int(slot_mapping.shape[0]), int(key.shape[0]))
+                    if n_slots <= 0:
+                        return
+
+                    if not kv_cache.is_cuda or not HAS_TRITON:
+                        k_det = key.detach()
+                        v_det = value.detach()
+                        slots_list = slot_mapping[:n_slots].tolist()
+                        with torch.no_grad():
+                            for ti, s_raw in enumerate(slots_list):
+                                s_val = int(s_raw)
+                                if s_val >= 0:
+                                    key_cache[s_val // kv_block_size, s_val % kv_block_size].copy_(k_det[ti])
+                                    value_cache[s_val // kv_block_size, s_val % kv_block_size].copy_(v_det[ti])
+                        return
+
+                    _launch_kv_cache_scatter_cuda(
+                        key,
+                        value,
+                        key_cache,
+                        value_cache,
+                        slot_mapping,
+                        n_slots,
+                        H_kv,
+                        hs,
+                        kv_block_size,
+                        entry[8], entry[9], entry[10], entry[11],
+                        entry[12], entry[13], entry[14], entry[15],
+                        entry[16],
+                        entry[17],
+                    )
+
+                _save_and_patch(cls_attn, "do_kv_cache_update", _fleet_do_kv_cache_update)
+                hooked.append("TritonAttentionImpl.do_kv_cache_update")
 
         attn_cfg_cls = None
         for cfg_mod_name in ("vllm.config.attention", "vllm.config"):
