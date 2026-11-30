@@ -811,3 +811,139 @@ def test_vllm_selector_rope_f64_and_capture_model_verification(monkeypatch: pyte
     assert unpatched_counts["silu"] == 1
     assert unpatched_counts["rope_native"] == 1
     assert unpatched_counts["rope_cuda"] == 0
+
+
+def test_fused_qk_rmsnorm_and_qwen3_attention_hook_bit_exact(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Verify `batch_invariant_fused_qk_rmsnorm`, `vllm_fused_qk_rmsnorm` custom_op (`fullgraph=True`),
+    in-place `batch_invariant_fused_add_rmsnorm` (`N_EXACT=True` and `N_EXACT=False`), and
+    `Qwen3Attention.forward` hook + teardown match separate canonical calls to 0 bits.
+    """
+    from fleet_invariant_ops import batch_invariant_rmsnorm
+    from fleet_invariant_ops.reductions import batch_invariant_fused_qk_rmsnorm
+
+    dev = _device()
+    torch.manual_seed(20261130)
+
+    # 1. In-place vs out-of-place `batch_invariant_fused_add_rmsnorm` across exact (4096, 128) and non-exact (4000, 96) widths
+    for D in (128, 96, 4096, 4000):
+        x = (torch.randn((19, D), dtype=torch.bfloat16, device=dev) * 0.4).contiguous()
+        r = (torch.randn((19, D), dtype=torch.bfloat16, device=dev) * 0.4).contiguous()
+        w = (torch.randn((D,), dtype=torch.bfloat16, device=dev) * 0.5 + 1.0).contiguous()
+        out_ref, res_ref = batch_invariant_fused_add_rmsnorm(x.clone(), r.clone(), w, 1e-6)
+        x_ip = x.clone()
+        r_ip = r.clone()
+        batch_invariant_fused_add_rmsnorm(x_ip, r_ip, w, 1e-6, out=x_ip, residual_out=r_ip)
+        assert _bit_equal(x_ip, out_ref), f"In-place fused_add_rmsnorm out mismatch at D={D}"
+        assert _bit_equal(r_ip, res_ref), f"In-place fused_add_rmsnorm residual mismatch at D={D}"
+        # Batch-invariance check (solo row 7 vs batched)
+        s_out, s_res = batch_invariant_fused_add_rmsnorm(x[7:8].clone(), r[7:8].clone(), w, 1e-6)
+        assert _bit_equal(s_out[0], x_ip[7]) and _bit_equal(s_res[0], r_ip[7])
+
+    # 2. `batch_invariant_fused_qk_rmsnorm` 0-bit parity vs separate `batch_invariant_rmsnorm` across exact & non-exact head_dim
+    for h_q, h_kv, head_dim in ((32, 8, 128), (8, 2, 80)):
+        q_sz = h_q * head_dim
+        kv_sz = h_kv * head_dim
+        qkv = (torch.randn((23, q_sz + 2 * kv_sz), dtype=torch.bfloat16, device=dev) * 0.3).contiguous()
+        qw = (torch.randn((head_dim,), dtype=torch.bfloat16, device=dev) * 0.2 + 1.0).contiguous()
+        kw = (torch.randn((head_dim,), dtype=torch.bfloat16, device=dev) * 0.2 + 1.0).contiguous()
+
+        q_fused, k_fused = batch_invariant_fused_qk_rmsnorm(qkv, qw, kw, q_sz, kv_sz, 1e-6)
+        q_sep = batch_invariant_rmsnorm(qkv[:, :q_sz].reshape(23, h_q, head_dim), (head_dim,), qw, 1e-6).reshape(23, q_sz)
+        k_sep = batch_invariant_rmsnorm(
+            qkv[:, q_sz : q_sz + kv_sz].reshape(23, h_kv, head_dim), (head_dim,), kw, 1e-6
+        ).reshape(23, kv_sz)
+        assert _bit_equal(q_fused, q_sep), f"Fused Q mismatch for {(h_q, h_kv, head_dim)}"
+        assert _bit_equal(k_fused, k_sep), f"Fused K mismatch for {(h_q, h_kv, head_dim)}"
+        q_s1, k_s1 = batch_invariant_fused_qk_rmsnorm(qkv[11:12], qw, kw, q_sz, kv_sz, 1e-6)
+        assert _bit_equal(q_s1[0], q_fused[11]) and _bit_equal(k_s1[0], k_fused[11])
+
+    # 3. `Qwen3Attention.forward` AST-guarded hook + `torch.compile(fullgraph=True)` + teardown
+    calls = {"separate_rms": 0}
+
+    class _MockRMS(nn.Module):
+        def __init__(self, d: int, eps: float = 1e-6) -> None:
+            super().__init__()
+            self.weight = nn.Parameter(torch.ones(d, dtype=torch.bfloat16, device=dev) * 1.1)
+            self.variance_epsilon = eps
+            self.variance_size_override = None
+            self.has_weight = True
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            calls["separate_rms"] += 1
+            return batch_invariant_rmsnorm(x, (x.shape[-1],), self.weight, self.variance_epsilon)
+
+    class _MockProj(nn.Module):
+        def __init__(self, in_f: int, out_f: int) -> None:
+            super().__init__()
+            self.lin = nn.Linear(in_f, out_f, bias=False, device=dev, dtype=torch.bfloat16)
+
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, None]:
+            return torch.ops.fleet_invariant_ops.vllm_linear(x, self.lin.weight, None), None
+
+    class _MockQwen3Attention(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.head_dim = 128
+            self.num_heads = 4
+            self.num_kv_heads = 2
+            self.q_size = self.num_heads * self.head_dim
+            self.kv_size = self.num_kv_heads * self.head_dim
+            self.qkv_proj = _MockProj(256, self.q_size + 2 * self.kv_size)
+            self.q_norm = _MockRMS(self.head_dim)
+            self.k_norm = _MockRMS(self.head_dim)
+            self.o_proj = _MockProj(self.q_size, 256)
+            self.rotary_emb = lambda pos, q, k: (q + pos.unsqueeze(-1).to(q.dtype) * 0.0, k)
+            self.attn = lambda q, k, v: q[:, : self.kv_size].repeat(1, 2) + (k.sum(dim=-1, keepdim=True) * 0.0) + (v.sum(dim=-1, keepdim=True) * 0.0)
+
+        def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
+            qkv, _ = self.qkv_proj(hidden_states)
+            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            q_by_head = q.view(*q.shape[:-1], q.shape[-1] // self.head_dim, self.head_dim)
+            q_by_head = self.q_norm(q_by_head)
+            q = q_by_head.view(q.shape)
+            k_by_head = k.view(*k.shape[:-1], k.shape[-1] // self.head_dim, self.head_dim)
+            k_by_head = self.k_norm(k_by_head)
+            k = k_by_head.view(k.shape)
+            q, k = self.rotary_emb(positions, q, k)
+            attn_output = self.attn(q, k, v)
+            output, _ = self.o_proj(attn_output)
+            return output
+
+    for mod_key in ("vllm", "vllm.model_executor", "vllm.model_executor.models"):
+        if mod_key not in sys.modules:
+            stub = types.ModuleType(mod_key)
+            stub.__path__ = []  # type: ignore[attr-defined]
+            monkeypatch.setitem(sys.modules, mod_key, stub)
+    pkg_qwen3 = types.ModuleType("vllm.model_executor.models.qwen3")
+    pkg_qwen3.Qwen3Attention = _MockQwen3Attention  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.models.qwen3", pkg_qwen3)
+
+    from fleet_invariant_ops.vllm_backend import _ensure_custom_ops
+
+    _ensure_custom_ops()
+
+    attn_mod = _MockQwen3Attention().eval()
+    pos = torch.arange(11, dtype=torch.long, device=dev)
+    hs = (torch.randn((11, 256), dtype=torch.bfloat16, device=dev) * 0.3).contiguous()
+
+    with torch.no_grad():
+        ref_out = attn_mod(pos, hs)
+    assert calls["separate_rms"] == 2
+
+    calls["separate_rms"] = 0
+    with vllm_fleet_invariant_mode(True, prewarm_before_cudagraph_capture=False), torch.no_grad():
+        fused_out = attn_mod(pos, hs)
+        assert calls["separate_rms"] == 0, "Patched Qwen3Attention should bypass separate q_norm/k_norm calls"
+        assert _bit_equal(fused_out, ref_out), "Patched Qwen3Attention output diverged from separate QK-norm"
+
+        compiled_fn = torch.compile(attn_mod, backend="eager", fullgraph=True)
+        comp_out = compiled_fn(pos, hs)
+        assert calls["separate_rms"] == 0
+        assert _bit_equal(comp_out, ref_out)
+
+    # Clean restoration after exiting context
+    with torch.no_grad():
+        restored_out = attn_mod(pos, hs)
+    assert calls["separate_rms"] == 2
+    assert _bit_equal(restored_out, ref_out)

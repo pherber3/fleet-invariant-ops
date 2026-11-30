@@ -333,6 +333,7 @@ if HAS_TRITON:
         BLOCK_K: tl.constexpr,
         GROUP_M: tl.constexpr,
         NUM_SMS: tl.constexpr,
+        WARP_SPECIALIZE: tl.constexpr,
         B_TRANSPOSED: tl.constexpr,
         HAS_BIAS: tl.constexpr,
         OUT_IS_FP16: tl.constexpr,
@@ -356,7 +357,7 @@ if HAS_TRITON:
 
             acc = tl.full((BLOCK_M, BLOCK_N), -0.0, dtype=tl.float32)
             slab_acc = tl.full((BLOCK_M, BLOCK_N), -0.0, dtype=tl.float32)
-            for ki in tl.range(0, k_tiles, warp_specialize=False):
+            for ki in tl.range(0, k_tiles, warp_specialize=WARP_SPECIALIZE):
                 offs_k = ki * BLOCK_K
                 a = a_desc.load([offs_am, offs_k])
                 if B_TRANSPOSED:
@@ -767,7 +768,7 @@ _TUNED_SPLITK: dict[int, Any] = {}
 _TUNED_LDG_SK1 = None
 _TUNED_SPLITK_FP32: dict[int, Any] = {}
 _TUNED_LDG_SK1_FP32 = None
-_TMA_BEST_CACHE: dict[tuple[int, int, int, int, bool, bool, int, int], tuple[int, int, int, int, bool, bool]] = {}
+_TMA_BEST_CACHE: dict[tuple[int, int, int, int, bool, bool, int, int], tuple[str, Any]] = {}
 _LARGE_NARROW_BEST: dict[tuple[int, int, int, int, bool, bool, int, int], tuple[str, Any]] = {}
 _INIT_META: dict[str, Any] = {}
 _TCGEN05_LIB: ctypes.CDLL | None = None
@@ -837,6 +838,8 @@ def _m_bucket(M: int) -> int:
         return 64
     if M <= 128:
         return 128
+    if M <= 192:
+        return 192
     if M <= 256:
         return 256
     if M <= 512:
@@ -1091,7 +1094,7 @@ def _load_tcgen05_extension(sm_num: int) -> dict[str, Any]:
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_int, ctypes.c_int, ctypes.c_int,
         ctypes.c_int, ctypes.c_int, ctypes.c_int,
-        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
     ]
     lib.tcgen05_slabfold_bf16.restype = ctypes.c_int
     _TCGEN05_LIB = lib
@@ -1427,9 +1430,11 @@ def _call_tcgen05(
     num_sms: int,
     mode: int,
     b_transposed: bool,
+    dev_idx: int | None = None,
 ) -> None:
     assert _TCGEN05_LIB is not None
-    dev_idx = a.device.index if a.device.index is not None else torch.cuda.current_device()
+    if dev_idx is None:
+        dev_idx = a.device.index if a.device.index is not None else torch.cuda.current_device()
     stream = _get_raw_stream(dev_idx)
     ctx = torch.cuda.device(dev_idx) if torch.cuda.current_device() != dev_idx else contextlib.nullcontext()
     with ctx:
@@ -1438,7 +1443,7 @@ def _call_tcgen05(
             bias.data_ptr() if bias is not None else 0,
             a.shape[0], c.shape[1], a.shape[1],
             n_slabs, slab_tiles, num_sms,
-            mode, int(b_transposed), int(bias is not None), stream,
+            mode, int(b_transposed), int(bias is not None), dev_idx, stream,
         )
     if rc != 0:
         raise RuntimeError(f"tcgen05_slabfold_bf16 failed rc={rc}")
@@ -1489,7 +1494,11 @@ def _run_tma_n1(
         _int_spec(a.stride(0)), _int_spec(b_raw.stride(0)), _int_spec(c.stride(0)),
     )
 
-    def _exec(cfg: tuple[int, int, int, int, bool, bool]) -> None:
+    def _exec(choice: tuple[str, Any]) -> None:
+        kind, cfg = choice
+        if kind == "tcgen05":
+            _call_tcgen05(a, b_raw, c, bias, 1, slab_tiles, num_sms, int(cfg), b_transposed, dev_idx)
+            return
         bm, bn, nw, ns, ws_f, epi = cfg
         ad = TensorDescriptor.from_tensor(a, [bm, CANONICAL_BK])
         bd = TensorDescriptor.from_tensor(b_raw, [bn, CANONICAL_BK] if b_transposed else [CANONICAL_BK, bn])
@@ -1508,6 +1517,7 @@ def _run_tma_n1(
         )
         if _try_fast_launch(_TMA_CK_CACHE, ck_key, g0, 1, 1, stream_id, aligned, args_tuple):
             return
+        capturing = _is_stream_capturing()
         ck = _persistent_tma_slabfold_kernel[(g0,)](
             ad, bd, cd, bias_arg, M, N, K,
             N_SLABS=1, SLAB_TILES=slab_tiles, BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=CANONICAL_BK,
@@ -1515,18 +1525,34 @@ def _run_tma_n1(
             EPILOGUE_SUBTILE=epi, B_TRANSPOSED=b_transposed, HAS_BIAS=has_bias,
             OUT_IS_FP16=out_is_fp16, num_warps=nw, num_stages=ns,
         )
-        _cache_fast_launcher(_TMA_CK_CACHE, ck_key, ck, _is_stream_capturing(), aligned=aligned)
+        if ws_f and not capturing and getattr(ck, "n_spills", 0) > 0:
+            raise RuntimeError("tma_slab spills")
+        _cache_fast_launcher(_TMA_CK_CACHE, ck_key, ck, capturing, aligned=aligned)
 
     hit = _TMA_BEST_CACHE.get(key)
     if hit is not None:
         _exec(hit)
         return
 
+    cands: list[tuple[str, Any]] = []
+    if (not out_is_fp16) and _TCGEN05_LIB is not None and sm_num == 100 and N >= 128:
+        if N >= 256:
+            cands.append(("tcgen05", 3))
+        cands.append(("tcgen05", 4))
+        cands.append(("tcgen05", 0))
+        if N >= 256:
+            cands.append(("tcgen05", 2))
+
     raw_cands: list[tuple[int, int, int, int, bool, bool]] = [
         (128, 256, 8, 3, True, True),
         (128, 256, 8, 4, True, True),
+        (256, 128, 8, 4, True, True),
+        (256, 128, 8, 3, True, True),
+        (128, 128, 8, 4, True, True),
         (128, 128, 8, 4, True, False),
         (256, 128, 8, 3, True, False),
+        (64, 256, 8, 4, True, True),
+        (64, 128, 8, 4, True, False),
         (64, 128, 4, 4, True, False),
         (64, 64, 4, 4, True, False),
         (128, 64, 4, 4, False, False),
@@ -1540,12 +1566,13 @@ def _run_tma_n1(
         ]
 
     dom, amap = _get_atom_filter(a.device)
-    cands = [
-        cfg for cfg in raw_cands
+    cands.extend(
+        ("triton", cfg)
+        for cfg in raw_cands
         if (dom is None or amap.get((cfg[0], cfg[1], CANONICAL_BK, cfg[2], True)) == dom)
         and not (N < cfg[1] and cfg[1] > 64)
-    ]
-    fallback = (128, 64, 4, 4, False, False)
+    )
+    fallback: tuple[str, Any] = ("triton", (128, 64, 4, 4, False, False))
     best = _autotune_cached(_TMA_BEST_CACHE, key, cands, _exec, a.device, fallback)
     _exec(best)
 
@@ -1571,7 +1598,7 @@ def _run_large_narrow_tma(
     def _run_choice(choice: tuple[str, Any]) -> None:
         kind, cfg = choice
         if kind == "tcgen05":
-            _call_tcgen05(a, b_raw, c, bias, n_slabs, slab_tiles, num_sms, int(cfg), b_transposed)
+            _call_tcgen05(a, b_raw, c, bias, n_slabs, slab_tiles, num_sms, int(cfg), b_transposed, dev_idx)
         elif kind == "l2_subtile":
             bm, bn, nw, ns, ws_f = cfg
             scratch = _get_l2_slab_scratch(a.device, num_sms * bm * bn)
@@ -1592,6 +1619,7 @@ def _run_large_narrow_tma(
                 ws_f, b_transposed, has_bias, out_is_fp16,
             )
             if not _try_fast_launch(_TMA_CK_CACHE, ck_key, g0, 1, 1, stream_id, aligned, args_tuple):
+                capturing = _is_stream_capturing()
                 ck = _persistent_tma_l2_slabfold_kernel[(g0,)](
                     ad, bd, cd, scratch, bias_arg,
                     M, N, K, N_SLABS=n_slabs, SLAB_TILES=slab_tiles,
@@ -1600,7 +1628,9 @@ def _run_large_narrow_tma(
                     B_TRANSPOSED=b_transposed, HAS_BIAS=has_bias,
                     OUT_IS_FP16=out_is_fp16, num_warps=nw, num_stages=ns,
                 )
-                _cache_fast_launcher(_TMA_CK_CACHE, ck_key, ck, _is_stream_capturing(), aligned=aligned)
+                if ws_f and not capturing and getattr(ck, "n_spills", 0) > 0:
+                    raise RuntimeError("tma_l2 spills")
+                _cache_fast_launcher(_TMA_CK_CACHE, ck_key, ck, capturing, aligned=aligned)
         elif kind == "tma_2stg":
             bm, bn, nw, ns, ws_f = cfg
             m_pad = ((M + bm - 1) // bm) * bm
@@ -1631,6 +1661,8 @@ def _run_large_narrow_tma(
                     GROUP_M=8, WARP_SPECIALIZE=ws_f, B_TRANSPOSED=b_transposed,
                     num_warps=nw, num_stages=ns,
                 )
+                if ws_f and not capturing and getattr(ck1, "n_spills", 0) > 0:
+                    raise RuntimeError("tma_s1 spills")
                 _cache_fast_launcher(_TMA_CK_CACHE, s1_key, ck1, capturing, aligned=aligned)
             g2_0 = (M * N + 1023) // 1024
             s2_key = (
@@ -1645,7 +1677,7 @@ def _run_large_narrow_tma(
                 )
                 _cache_fast_launcher(_TMA_CK_CACHE, s2_key, ck2, capturing, aligned=aligned)
         elif kind == "cont_ws0":
-            bm, bn, nw, ns = cfg
+            bm, bn, nw, ns, ws_f = cfg
             ad = TensorDescriptor.from_tensor(a, [bm, CANONICAL_BK])
             bd = TensorDescriptor.from_tensor(b_raw, [bn, CANONICAL_BK] if b_transposed else [CANONICAL_BK, bn])
             cd = TensorDescriptor.from_tensor(c, [bm, bn])
@@ -1659,16 +1691,19 @@ def _run_large_narrow_tma(
                 ad, bd, cd, bias_arg,
                 M, N, K,
                 slab_tiles, bm, bn, CANONICAL_BK, 8, num_sms,
-                b_transposed, has_bias, out_is_fp16,
+                ws_f, b_transposed, has_bias, out_is_fp16,
             )
             if not _try_fast_launch(_TMA_CK_CACHE, ck_key, g0, 1, 1, stream_id, base_aligned, args_tuple):
+                capturing = _is_stream_capturing()
                 ck = _cont_tma_ws0_kernel[(g0,)](
                     ad, bd, cd, bias_arg,
                     M, N, K, SLAB_TILES=slab_tiles, BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=CANONICAL_BK,
-                    GROUP_M=8, NUM_SMS=num_sms, B_TRANSPOSED=b_transposed, HAS_BIAS=has_bias,
-                    OUT_IS_FP16=out_is_fp16, num_warps=nw, num_stages=ns,
+                    GROUP_M=8, NUM_SMS=num_sms, WARP_SPECIALIZE=ws_f, B_TRANSPOSED=b_transposed,
+                    HAS_BIAS=has_bias, OUT_IS_FP16=out_is_fp16, num_warps=nw, num_stages=ns,
                 )
-                _cache_fast_launcher(_TMA_CK_CACHE, ck_key, ck, _is_stream_capturing(), aligned=base_aligned)
+                if ws_f and not capturing and getattr(ck, "n_spills", 0) > 0:
+                    raise RuntimeError("cont_ws0 spills")
+                _cache_fast_launcher(_TMA_CK_CACHE, ck_key, ck, capturing, aligned=base_aligned)
         else:
             bm, bn, nw, ns, ws_f = cfg
             ad = TensorDescriptor.from_tensor(a, [bm, CANONICAL_BK])
@@ -1687,6 +1722,7 @@ def _run_large_narrow_tma(
                 ws_f, ws_f, False, b_transposed, has_bias, out_is_fp16,
             )
             if not _try_fast_launch(_TMA_CK_CACHE, ck_key, g0, 1, 1, stream_id, base_aligned, args_tuple):
+                capturing = _is_stream_capturing()
                 ck = _persistent_tma_slabfold_kernel[(g0,)](
                     ad, bd, cd, bias_arg,
                     M, N, K, N_SLABS=n_slabs, SLAB_TILES=slab_tiles,
@@ -1696,7 +1732,9 @@ def _run_large_narrow_tma(
                     B_TRANSPOSED=b_transposed, HAS_BIAS=has_bias,
                     OUT_IS_FP16=out_is_fp16, num_warps=nw, num_stages=ns,
                 )
-                _cache_fast_launcher(_TMA_CK_CACHE, ck_key, ck, _is_stream_capturing(), aligned=base_aligned)
+                if ws_f and not capturing and getattr(ck, "n_spills", 0) > 0:
+                    raise RuntimeError("outer spills")
+                _cache_fast_launcher(_TMA_CK_CACHE, ck_key, ck, capturing, aligned=base_aligned)
 
     hit = _LARGE_NARROW_BEST.get(key)
     if hit is not None:
@@ -1709,15 +1747,22 @@ def _run_large_narrow_tma(
     tiles_128 = ((M + 127) // 128) * ((N + 127) // 128)
     if (not out_is_fp16) and _TCGEN05_LIB is not None and sm_num == 100 and N >= 128:
         pool.append(("tcgen05", 0))
-        if tiles_128 > num_sms:
-            pool.append(("tcgen05", 1))
+        pool.append(("tcgen05", 1))
         if N >= 256:
             pool.append(("tcgen05", 2))
 
-    if N >= 256 and N % 16 == 0:
-        l2_cands = [(128, 256, 8, 4, True), (128, 256, 8, 3, True)]
-        if sm_num >= 100:
-            l2_cands.insert(0, (128, 256, 4, 3, True))
+    if N >= 128 and N % 16 == 0:
+        l2_cands: list[tuple[int, int, int, int, bool]] = []
+        if N >= 256:
+            if sm_num >= 100:
+                l2_cands.append((128, 256, 4, 3, True))
+            l2_cands.extend([(128, 256, 8, 4, True), (128, 256, 8, 3, True), (64, 256, 8, 3, True)])
+        l2_cands.extend([
+            (128, 128, 8, 4, True),
+            (256, 128, 8, 3, True),
+            (64, 128, 8, 4, True),
+            (64, 128, 4, 4, True),
+        ])
         for bm, bn, nw, ns, ws_f in l2_cands:
             if dom is None or amap.get((bm, bn, CANONICAL_BK, nw, True)) == dom:
                 pool.append(("l2_subtile", (bm, bn, nw, ns, ws_f)))
@@ -1727,6 +1772,8 @@ def _run_large_narrow_tma(
         stg_cands = [
             (128, 128, 8, 4, True),
             (64, 128, 4, 4, True),
+            (64, 128, 8, 4, True),
+            (64, 64, 4, 4, True),
             (64, 128, 8, 4, False),
             (128, 64, 4, 4, False),
             (128, 256, 8, 3, True),
@@ -1739,11 +1786,19 @@ def _run_large_narrow_tma(
             if dom is None or amap.get((bm, bn, CANONICAL_BK, nw, True)) == dom:
                 pool.append(("tma_2stg", (bm, bn, nw, ns, ws_f)))
 
-    for bm, bn, nw, ns in [(128, 128, 8, 4), (128, 64, 4, 4), (64, 128, 4, 4), (64, 128, 8, 4), (256, 64, 8, 3)]:
+    for bm, bn, nw, ns, ws_f in [
+        (64, 128, 8, 4, True),
+        (128, 64, 8, 4, True),
+        (128, 128, 8, 4, False),
+        (128, 64, 4, 4, False),
+        (64, 128, 4, 4, False),
+        (64, 128, 8, 4, False),
+        (256, 64, 8, 3, False),
+    ]:
         if N < bn and bn > 64:
             continue
         if dom is None or amap.get((bm, bn, CANONICAL_BK, nw, True)) == dom:
-            pool.append(("cont_ws0", (bm, bn, nw, ns)))
+            pool.append(("cont_ws0", (bm, bn, nw, ns, ws_f)))
 
     for bm, bn, nw, ns, ws_f in [
         (128, 128, 8, 4, True),
@@ -2020,7 +2075,7 @@ def _unified_gemm_dispatch(
 
     tma_aligned = (
         (not small_matrix)
-        and (M >= 64)
+        and (M >= 32)
         and (N >= 64)
         and (not use_ieee_fp32)
         and (sm_num >= 90)
@@ -2036,7 +2091,7 @@ def _unified_gemm_dispatch(
             _run_tma_n1(a, b_tma, c, fused_bias, slab_tiles, b_k_contig, num_sms, sm_num, dev_idx)
             return _finalize_gemm_out(c, post_bias, out, a.dtype)
     else:
-        if tma_aligned and M >= 256:
+        if tma_aligned:
             b_tma = b_raw.t() if b_needs_t_for_tma else b_raw
             _run_large_narrow_tma(a, b_tma, c, fused_bias, n_slabs, slab_tiles, b_k_contig, num_sms, sm_num, dev_idx)
             return _finalize_gemm_out(c, post_bias, out, a.dtype)

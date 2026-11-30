@@ -290,7 +290,7 @@ def _run_on_gpu(tag: str) -> dict:
     }
 
 
-@app.function(image=image, gpu="H100", cpu=8.0, volumes={"/hf-cache": hf_vol}, timeout=1800)
+@app.function(image=image, gpu="H100!", cpu=8.0, volumes={"/hf-cache": hf_vol}, timeout=1800)
 def run_h100() -> dict:
     return _run_on_gpu("h100")
 

@@ -226,7 +226,7 @@ __device__ __forceinline__ void store_chunk32_coalesced(
 //   - TMEM_SLOTS = 2 (ping-pong for mode 0) or 1 (modes 1, 2)
 //   - total_acc ALWAYS in TMEM (`cols TOTAL_COL_OFF .. TOTAL_COL_OFF + BN - 1`) -> 0 RF SPILLS!
 // ---------------------------------------------------------------------------
-template <int BN, int NUM_STAGES, int TMEM_COLS, int TMEM_SLOTS, int MIN_BLOCKS, bool B_TRANSPOSED, bool HAS_BIAS>
+template <int BN, int NUM_STAGES, int TMEM_COLS, int TMEM_SLOTS, int MIN_BLOCKS, bool SINGLE_SLAB, bool B_TRANSPOSED, bool HAS_BIAS>
 __global__ __launch_bounds__(192, MIN_BLOCKS)
 void tcgen05_continuous_slabfold_kernel(
     const __grid_constant__ CUtensorMap tmap_a,
@@ -241,7 +241,7 @@ void tcgen05_continuous_slabfold_kernel(
     constexpr int A_BYTES = BM * BK * 2;          // 16384 B
     constexpr int B_BYTES = BK * BN * 2;          // 16384 B (BN=128) or 32768 B (BN=256)
     constexpr int STAGE_BYTES = A_BYTES + B_BYTES;
-    constexpr int TOTAL_COL_OFF = TMEM_SLOTS * BN; // 256 for mode0/mode2, 128 for mode1!
+    constexpr int TOTAL_COL_OFF = SINGLE_SLAB ? 0 : (TMEM_SLOTS * BN);
     constexpr int N_CHUNKS = BN / 32;              // 4 for BN=128, 8 for BN=256
     constexpr uint32_t IDESC = make_idesc(BM, BN, B_TRANSPOSED ? 0 : 1);
 
@@ -339,11 +339,14 @@ void tcgen05_continuous_slabfold_kernel(
             uint32_t slab_empty_phase = 1;
 
             for (int tile_id = start_pid; tile_id < num_tiles; tile_id += num_grid_ctas) {
-                for (int s = 0; s < n_slabs; ++s) {
-                    int ki_start = s * slab_tiles;
-                    int ki_end = ki_start + slab_tiles;
-                    if (ki_end > k_tiles) ki_end = k_tiles;
-                    if (ki_start >= k_tiles) break;
+                const int slab_lim = SINGLE_SLAB ? 1 : n_slabs;
+                for (int s = 0; s < slab_lim; ++s) {
+                    int ki_start = SINGLE_SLAB ? 0 : (s * slab_tiles);
+                    int ki_end = SINGLE_SLAB ? k_tiles : (ki_start + slab_tiles);
+                    if (!SINGLE_SLAB) {
+                        if (ki_end > k_tiles) ki_end = k_tiles;
+                        if (ki_start >= k_tiles) break;
+                    }
 
                     mbar_wait(smem_u32(&slab_empty[slot]), slab_empty_phase);
                     uint32_t tmem_d = tmem_base + (uint32_t)(slot * BN);
@@ -398,45 +401,15 @@ void tcgen05_continuous_slabfold_kernel(
             int tile_row0 = pid_m * BM;
             int col_base  = pid_n * BN;
 
-            for (int s = 0; s < n_slabs; ++s) {
-                if (s * slab_tiles >= k_tiles) break;
-                bool is_last = (s == n_slabs - 1) || ((s + 1) * slab_tiles >= k_tiles);
+            if constexpr (SINGLE_SLAB) {
                 mbar_wait(smem_u32(&slab_full[slot]), slab_full_phase);
                 uint32_t tmem_slab = tmem_base + tmem_warp_off + (uint32_t)(slot * BN);
-
-                if (s == 0 && !is_last) {
-                    #pragma unroll
-                    for (int ch = 0; ch < N_CHUNKS; ++ch) {
-                        float sl[32];
-                        tcgen05_ld_x32(tmem_slab + ch * 32, sl);
-                        tcgen05_st_x32(tmem_total + ch * 32, sl);
-                    }
-                } else if (!is_last) {
-                    #pragma unroll
-                    for (int ch = 0; ch < N_CHUNKS; ++ch) {
-                        float sl[32], tot[32];
-                        tcgen05_ld_x32(tmem_slab + ch * 32, sl);
-                        tcgen05_ld_x32(tmem_total + ch * 32, tot);
-                        #pragma unroll
-                        for (int j = 0; j < 32; ++j) tot[j] = fadd_rn(tot[j], sl[j]);
-                        tcgen05_st_x32(tmem_total + ch * 32, tot);
-                    }
-                } else {
-                    // Single epilogue instantiation (eliminates register spills when HAS_BIAS=true!)
-                    #pragma unroll
-                    for (int ch = 0; ch < N_CHUNKS; ++ch) {
-                        float sl[32];
-                        tcgen05_ld_x32(tmem_slab + ch * 32, sl);
-                        if (s > 0) {
-                            float tot[32];
-                            tcgen05_ld_x32(tmem_total + ch * 32, tot);
-                            #pragma unroll
-                            for (int j = 0; j < 32; ++j) sl[j] = fadd_rn(tot[j], sl[j]);
-                        }
-                        store_chunk32_coalesced<HAS_BIAS>(sl, epi_smem, C, bias, tid, tile_row0, col_base + ch * 32, M, N);
-                    }
+                #pragma unroll
+                for (int ch = 0; ch < N_CHUNKS; ++ch) {
+                    float sl[32];
+                    tcgen05_ld_x32(tmem_slab + ch * 32, sl);
+                    store_chunk32_coalesced<HAS_BIAS>(sl, epi_smem, C, bias, tid, tile_row0, col_base + ch * 32, M, N);
                 }
-
                 asm volatile("bar.sync 1, 128;\n" ::: "memory");
                 if (tid == 0) mbar_arrive(smem_u32(&slab_empty[slot]));
                 if constexpr (TMEM_SLOTS == 2) {
@@ -444,6 +417,55 @@ void tcgen05_continuous_slabfold_kernel(
                     if (slot == 0) slab_full_phase ^= 1u;
                 } else {
                     slab_full_phase ^= 1u;
+                }
+            } else {
+                for (int s = 0; s < n_slabs; ++s) {
+                    if (s * slab_tiles >= k_tiles) break;
+                    bool is_last = (s == n_slabs - 1) || ((s + 1) * slab_tiles >= k_tiles);
+                    mbar_wait(smem_u32(&slab_full[slot]), slab_full_phase);
+                    uint32_t tmem_slab = tmem_base + tmem_warp_off + (uint32_t)(slot * BN);
+
+                    if (s == 0 && !is_last) {
+                        #pragma unroll
+                        for (int ch = 0; ch < N_CHUNKS; ++ch) {
+                            float sl[32];
+                            tcgen05_ld_x32(tmem_slab + ch * 32, sl);
+                            tcgen05_st_x32(tmem_total + ch * 32, sl);
+                        }
+                    } else if (!is_last) {
+                        #pragma unroll
+                        for (int ch = 0; ch < N_CHUNKS; ++ch) {
+                            float sl[32], tot[32];
+                            tcgen05_ld_x32(tmem_slab + ch * 32, sl);
+                            tcgen05_ld_x32(tmem_total + ch * 32, tot);
+                            #pragma unroll
+                            for (int j = 0; j < 32; ++j) tot[j] = fadd_rn(tot[j], sl[j]);
+                            tcgen05_st_x32(tmem_total + ch * 32, tot);
+                        }
+                    } else {
+                        // Single epilogue instantiation (eliminates register spills when HAS_BIAS=true!)
+                        #pragma unroll
+                        for (int ch = 0; ch < N_CHUNKS; ++ch) {
+                            float sl[32];
+                            tcgen05_ld_x32(tmem_slab + ch * 32, sl);
+                            if (s > 0) {
+                                float tot[32];
+                                tcgen05_ld_x32(tmem_total + ch * 32, tot);
+                                #pragma unroll
+                                for (int j = 0; j < 32; ++j) sl[j] = fadd_rn(tot[j], sl[j]);
+                            }
+                            store_chunk32_coalesced<HAS_BIAS>(sl, epi_smem, C, bias, tid, tile_row0, col_base + ch * 32, M, N);
+                        }
+                    }
+
+                    asm volatile("bar.sync 1, 128;\n" ::: "memory");
+                    if (tid == 0) mbar_arrive(smem_u32(&slab_empty[slot]));
+                    if constexpr (TMEM_SLOTS == 2) {
+                        slot ^= 1;
+                        if (slot == 0) slab_full_phase ^= 1u;
+                    } else {
+                        slab_full_phase ^= 1u;
+                    }
                 }
             }
         }
@@ -482,10 +504,10 @@ static bool encode_tmap_2d(
     return r == CUDA_SUCCESS;
 }
 
-template <int BN, int NUM_STAGES, int TMEM_COLS, int TMEM_SLOTS, int MIN_BLOCKS, bool B_TRANSPOSED, bool HAS_BIAS>
+template <int BN, int NUM_STAGES, int TMEM_COLS, int TMEM_SLOTS, int MIN_BLOCKS, bool SINGLE_SLAB, bool B_TRANSPOSED, bool HAS_BIAS>
 int launch_impl(
     const void* A, const void* B, void* C, const void* bias,
-    int M, int N, int K, int n_slabs, int slab_tiles, int num_sms, cudaStream_t stream
+    int M, int N, int K, int n_slabs, int slab_tiles, int num_sms, int dev_idx, cudaStream_t stream
 ) {
     CUtensorMap tmap_a, tmap_b;
     if (!encode_tmap_2d(&tmap_a, A, (uint64_t)K, (uint64_t)M, 64u, 128u)) return -1;
@@ -496,10 +518,10 @@ int launch_impl(
     }
 
     constexpr int SMEM_BYTES = NUM_STAGES * (128 * 64 * 2 + 64 * BN * 2) + 10240 + 512;
-    auto* fn = tcgen05_continuous_slabfold_kernel<BN, NUM_STAGES, TMEM_COLS, TMEM_SLOTS, MIN_BLOCKS, B_TRANSPOSED, HAS_BIAS>;
+    auto* fn = tcgen05_continuous_slabfold_kernel<BN, NUM_STAGES, TMEM_COLS, TMEM_SLOTS, MIN_BLOCKS, SINGLE_SLAB, B_TRANSPOSED, HAS_BIAS>;
     static bool attr_set[64] = {false};
-    int dev = 0;
-    cudaGetDevice(&dev);
+    int dev = dev_idx;
+    if (dev < 0) cudaGetDevice(&dev);
     if (dev >= 0 && dev < 64 && !attr_set[dev]) {
         cudaError_t e = cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES);
         if (e != cudaSuccess) return -3;
@@ -521,30 +543,44 @@ int launch_impl(
 
 } // namespace
 
-// mode: 0 = BN128 1-CTA/SM ping-pong (5 stages, 512 TMEM)
-//       1 = BN128 2-CTA/SM (3 stages, 256 TMEM -> 296 concurrent CTAs on B200!)
-//       2 = BN256 1-CTA/SM (4 stages, 512 TMEM)
+// mode: 0 = BN128 1-CTA/SM ping-pong (5 stages, 512 TMEM, multi-slab)
+//       1 = BN128 2-CTA/SM (3 stages, 256 TMEM -> 296 concurrent CTAs on B200, multi-slab)
+//       2 = BN256 1-CTA/SM (4 stages, 512 TMEM, multi-slab)
+//       3 = BN256 1-CTA/SM ping-pong (4 stages, 512 TMEM, single-slab n_slabs == 1)
+//       4 = BN128 2-CTA/SM ping-pong (3 stages, 256 TMEM -> 296 concurrent CTAs on B200, single-slab n_slabs == 1)
 extern "C" int tcgen05_slabfold_bf16(
     const void* A, const void* B, void* C, const void* bias,
     int M, int N, int K, int n_slabs, int slab_tiles, int num_sms,
-    int mode, int b_transposed, int has_bias, void* stream_ptr
+    int mode, int b_transposed, int has_bias, int dev_idx, void* stream_ptr
 ) {
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     if (mode == 0) {
-        if (!b_transposed && !has_bias) return launch_impl<128, 5, 512, 2, 1, false, false>(A, B, C, bias, M, N, K, n_slabs, slab_tiles, num_sms, stream);
-        if (!b_transposed &&  has_bias) return launch_impl<128, 5, 512, 2, 1, false, true >(A, B, C, bias, M, N, K, n_slabs, slab_tiles, num_sms, stream);
-        if ( b_transposed && !has_bias) return launch_impl<128, 5, 512, 2, 1, true,  false>(A, B, C, bias, M, N, K, n_slabs, slab_tiles, num_sms, stream);
-        return launch_impl<128, 5, 512, 2, 1, true, true>(A, B, C, bias, M, N, K, n_slabs, slab_tiles, num_sms, stream);
+        if (!b_transposed && !has_bias) return launch_impl<128, 5, 512, 2, 1, false, false, false>(A, B, C, bias, M, N, K, n_slabs, slab_tiles, num_sms, dev_idx, stream);
+        if (!b_transposed &&  has_bias) return launch_impl<128, 5, 512, 2, 1, false, false, true >(A, B, C, bias, M, N, K, n_slabs, slab_tiles, num_sms, dev_idx, stream);
+        if ( b_transposed && !has_bias) return launch_impl<128, 5, 512, 2, 1, false, true,  false>(A, B, C, bias, M, N, K, n_slabs, slab_tiles, num_sms, dev_idx, stream);
+        return launch_impl<128, 5, 512, 2, 1, false, true, true>(A, B, C, bias, M, N, K, n_slabs, slab_tiles, num_sms, dev_idx, stream);
     } else if (mode == 1) {
-        if (!b_transposed && !has_bias) return launch_impl<128, 3, 256, 1, 2, false, false>(A, B, C, bias, M, N, K, n_slabs, slab_tiles, num_sms, stream);
-        if (!b_transposed &&  has_bias) return launch_impl<128, 3, 256, 1, 2, false, true >(A, B, C, bias, M, N, K, n_slabs, slab_tiles, num_sms, stream);
-        if ( b_transposed && !has_bias) return launch_impl<128, 3, 256, 1, 2, true,  false>(A, B, C, bias, M, N, K, n_slabs, slab_tiles, num_sms, stream);
-        return launch_impl<128, 3, 256, 1, 2, true, true>(A, B, C, bias, M, N, K, n_slabs, slab_tiles, num_sms, stream);
+        if (!b_transposed && !has_bias) return launch_impl<128, 3, 256, 1, 2, false, false, false>(A, B, C, bias, M, N, K, n_slabs, slab_tiles, num_sms, dev_idx, stream);
+        if (!b_transposed &&  has_bias) return launch_impl<128, 3, 256, 1, 2, false, false, true >(A, B, C, bias, M, N, K, n_slabs, slab_tiles, num_sms, dev_idx, stream);
+        if ( b_transposed && !has_bias) return launch_impl<128, 3, 256, 1, 2, false, true,  false>(A, B, C, bias, M, N, K, n_slabs, slab_tiles, num_sms, dev_idx, stream);
+        return launch_impl<128, 3, 256, 1, 2, false, true, true>(A, B, C, bias, M, N, K, n_slabs, slab_tiles, num_sms, dev_idx, stream);
     } else if (mode == 2) {
-        if (!b_transposed && !has_bias) return launch_impl<256, 4, 512, 1, 1, false, false>(A, B, C, bias, M, N, K, n_slabs, slab_tiles, num_sms, stream);
-        if (!b_transposed &&  has_bias) return launch_impl<256, 4, 512, 1, 1, false, true >(A, B, C, bias, M, N, K, n_slabs, slab_tiles, num_sms, stream);
-        if ( b_transposed && !has_bias) return launch_impl<256, 4, 512, 1, 1, true,  false>(A, B, C, bias, M, N, K, n_slabs, slab_tiles, num_sms, stream);
-        return launch_impl<256, 4, 512, 1, 1, true, true>(A, B, C, bias, M, N, K, n_slabs, slab_tiles, num_sms, stream);
+        if (!b_transposed && !has_bias) return launch_impl<256, 4, 512, 1, 1, false, false, false>(A, B, C, bias, M, N, K, n_slabs, slab_tiles, num_sms, dev_idx, stream);
+        if (!b_transposed &&  has_bias) return launch_impl<256, 4, 512, 1, 1, false, false, true >(A, B, C, bias, M, N, K, n_slabs, slab_tiles, num_sms, dev_idx, stream);
+        if ( b_transposed && !has_bias) return launch_impl<256, 4, 512, 1, 1, false, true,  false>(A, B, C, bias, M, N, K, n_slabs, slab_tiles, num_sms, dev_idx, stream);
+        return launch_impl<256, 4, 512, 1, 1, false, true, true>(A, B, C, bias, M, N, K, n_slabs, slab_tiles, num_sms, dev_idx, stream);
+    } else if (mode == 3) {
+        if (n_slabs != 1) return -4;
+        if (!b_transposed && !has_bias) return launch_impl<256, 4, 512, 2, 1, true, false, false>(A, B, C, bias, M, N, K, n_slabs, slab_tiles, num_sms, dev_idx, stream);
+        if (!b_transposed &&  has_bias) return launch_impl<256, 4, 512, 2, 1, true, false, true >(A, B, C, bias, M, N, K, n_slabs, slab_tiles, num_sms, dev_idx, stream);
+        if ( b_transposed && !has_bias) return launch_impl<256, 4, 512, 2, 1, true, true,  false>(A, B, C, bias, M, N, K, n_slabs, slab_tiles, num_sms, dev_idx, stream);
+        return launch_impl<256, 4, 512, 2, 1, true, true, true>(A, B, C, bias, M, N, K, n_slabs, slab_tiles, num_sms, dev_idx, stream);
+    } else if (mode == 4) {
+        if (n_slabs != 1) return -4;
+        if (!b_transposed && !has_bias) return launch_impl<128, 3, 256, 2, 2, true, false, false>(A, B, C, bias, M, N, K, n_slabs, slab_tiles, num_sms, dev_idx, stream);
+        if (!b_transposed &&  has_bias) return launch_impl<128, 3, 256, 2, 2, true, false, true >(A, B, C, bias, M, N, K, n_slabs, slab_tiles, num_sms, dev_idx, stream);
+        if ( b_transposed && !has_bias) return launch_impl<128, 3, 256, 2, 2, true, true,  false>(A, B, C, bias, M, N, K, n_slabs, slab_tiles, num_sms, dev_idx, stream);
+        return launch_impl<128, 3, 256, 2, 2, true, true, true>(A, B, C, bias, M, N, K, n_slabs, slab_tiles, num_sms, dev_idx, stream);
     }
     return -99;
 }

@@ -34,10 +34,12 @@ Provides:
 
 from __future__ import annotations
 
+import ast
 import importlib
 import inspect
 import math
 import os
+import textwrap
 import threading
 import weakref
 from collections.abc import Callable, Iterator, Sequence
@@ -72,6 +74,7 @@ from .ops import (
 )
 from .reductions import (
     batch_invariant_fused_add_rmsnorm,
+    batch_invariant_fused_qk_rmsnorm,
     batch_invariant_log_softmax,
     batch_invariant_mean,
     batch_invariant_rmsnorm,
@@ -863,6 +866,34 @@ def _ensure_custom_ops() -> None:
         def _fake_vllm_silu_and_mul(x: torch.Tensor) -> torch.Tensor:
             return x.new_empty((*x.shape[:-1], x.shape[-1] // 2))
 
+        @torch.library.custom_op("fleet_invariant_ops::vllm_fused_qk_rmsnorm", mutates_args=())
+        def _op_vllm_fused_qk_rmsnorm(
+            qkv: torch.Tensor,
+            q_weight: torch.Tensor,
+            k_weight: torch.Tensor,
+            q_size: int,
+            kv_size: int,
+            eps: float,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            return batch_invariant_fused_qk_rmsnorm(
+                qkv, q_weight, k_weight, int(q_size), int(kv_size), float(eps)
+            )
+
+        @_op_vllm_fused_qk_rmsnorm.register_fake
+        def _fake_vllm_fused_qk_rmsnorm(
+            qkv: torch.Tensor,
+            q_weight: torch.Tensor,
+            k_weight: torch.Tensor,
+            q_size: int,
+            kv_size: int,
+            eps: float,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            prefix = qkv.shape[:-1]
+            return (
+                qkv.new_empty((*prefix, int(q_size))),
+                qkv.new_empty((*prefix, int(kv_size))),
+            )
+
         _CUSTOM_OPS_REGISTERED = True
 
 
@@ -900,18 +931,17 @@ def _call_vllm_rmsnorm_op(
 # 5. Pre-Capture GEMM Autotune Warmup
 # ==============================================================================
 
-# Cover every (_m_bucket, m >= 64, m >= 256, m_sp in {1, 16, 0}) dispatch/specialization tier
-# (including M=192/193 below the 24 MiB SplitK cutoff for n_slabs>1) so dynamic prefill/decode
-# batches incur ZERO mid-inference Triton JIT compilations.
+# Cover every (_m_bucket, m >= 32, m_sp in {1, 16, 0}) dispatch/specialization tier
+# with exact bucket-ceiling M values ordered first so autotuning benchmarks canonical M sizes
+# and dynamic prefill/decode batches incur ZERO mid-inference Triton JIT compilations.
 DEFAULT_WARMUP_M_BUCKETS: tuple[int, ...] = (
     1,
     4,
     15, 16,
     31, 32,
-    47, 48,
-    64,
+    63, 64,
     127, 128,
-    192, 193,
+    191, 192,
     255, 256,
     511, 512,
     1023, 1024,
@@ -922,14 +952,20 @@ DEFAULT_WARMUP_M_BUCKETS: tuple[int, ...] = (
 
 
 def _dedup_warmup_m_buckets(m_buckets: Sequence[int]) -> list[int]:
-    """Order 16-aligned `M` first inside each tier so odd-`M` calls reuse cached autotune configs."""
-    seen_tiers: set[tuple[int, bool, bool, int]] = set()
+    """Order exact bucket-ceiling 16-aligned `M` first inside each tier so autotuning benchmarks canonical `M`."""
+    seen_tiers: set[tuple[int, bool, int]] = set()
     unique_m: list[int] = []
     for m_raw in sorted(
         {int(m) for m in m_buckets if int(m) > 0},
-        key=lambda m: (_m_bucket(m), m >= 64, m >= 256, 0 if (m == 1 or (m & 15) == 0) else 1, m),
+        key=lambda m: (
+            _m_bucket(m),
+            m >= 32,
+            0 if m == _m_bucket(m) else 1,
+            0 if (m == 1 or (m & 15) == 0) else 1,
+            m,
+        ),
     ):
-        tier = (_m_bucket(m_raw), m_raw >= 64, m_raw >= 256, _int_spec(m_raw))
+        tier = (_m_bucket(m_raw), m_raw >= 32, _int_spec(m_raw))
         if tier not in seen_tiers:
             seen_tiers.add(tier)
             unique_m.append(m_raw)
@@ -1138,6 +1174,103 @@ def _patch_unquantized_apply(cls_obj: Any, label: str, hooked: list[str]) -> Non
         return orig_apply(self, layer, x, bias)
 
     _save_and_patch(cls_obj, "apply", _fleet_apply)
+    hooked.append(label)
+
+
+_ALLOWED_QWEN3_ATTN_ATTRS: frozenset[str] = frozenset(
+    {
+        "qkv_proj",
+        "q_size",
+        "kv_size",
+        "head_dim",
+        "num_heads",
+        "num_kv_heads",
+        "q_norm",
+        "k_norm",
+        "rotary_emb",
+        "attn",
+        "o_proj",
+    }
+)
+
+
+def _is_standard_qwen3_attn_forward(fn: Any) -> bool:
+    """Verify via signature + AST that `Qwen3Attention.forward` is standard QKV -> QK-Norm -> RoPE -> Attn -> O."""
+    try:
+        sig = inspect.signature(fn)
+        params = list(sig.parameters.values())
+        req_names = [
+            p.name
+            for p in params
+            if p.default is inspect.Parameter.empty
+            and p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        if req_names != ["self", "positions", "hidden_states"]:
+            return False
+        tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+    except Exception:
+        return False
+
+    seen_self_attrs: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "self":
+            seen_self_attrs.add(node.attr)
+    if not seen_self_attrs.issubset(_ALLOWED_QWEN3_ATTN_ATTRS):
+        return False
+    required = {"qkv_proj", "q_size", "kv_size", "head_dim", "q_norm", "k_norm", "rotary_emb", "attn", "o_proj"}
+    return required.issubset(seen_self_attrs)
+
+
+def _patch_qwen3_qk_norm_attention(cls_attn_mod: Any, label: str, hooked: list[str]) -> None:
+    orig_fwd = getattr(cls_attn_mod, "forward", None)
+    if not callable(orig_fwd) or not _is_standard_qwen3_attn_forward(orig_fwd):
+        return
+
+    def _fleet_qwen3_attn_forward(
+        self: Any,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        *args: Any,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        q_norm = getattr(self, "q_norm", None)
+        k_norm = getattr(self, "k_norm", None)
+        if (
+            args
+            or kwargs
+            or q_norm is None
+            or k_norm is None
+            or getattr(q_norm, "variance_size_override", None) is not None
+            or getattr(k_norm, "variance_size_override", None) is not None
+            or not getattr(q_norm, "pass_weight", getattr(q_norm, "has_weight", True))
+            or not getattr(k_norm, "pass_weight", getattr(k_norm, "has_weight", True))
+            or getattr(q_norm, "weight", None) is None
+            or getattr(k_norm, "weight", None) is None
+            or q_norm.weight.numel() != self.head_dim
+            or k_norm.weight.numel() != self.head_dim
+            or self.q_size <= 0
+            or self.kv_size <= 0
+            or self.q_size % self.head_dim != 0
+            or self.kv_size % self.head_dim != 0
+            or q_norm.variance_epsilon != k_norm.variance_epsilon
+        ):
+            return orig_fwd(self, positions, hidden_states, *args, **kwargs)
+        qkv, _ = self.qkv_proj(hidden_states)
+        v = qkv.narrow(-1, self.q_size + self.kv_size, self.kv_size)
+        q, k = torch.ops.fleet_invariant_ops.vllm_fused_qk_rmsnorm(
+            qkv,
+            q_norm.weight,
+            k_norm.weight,
+            self.q_size,
+            self.kv_size,
+            q_norm.variance_epsilon,
+        )
+        q, k = self.rotary_emb(positions, q, k)
+        attn_output = self.attn(q, k, v)
+        output, _ = self.o_proj(attn_output)
+        return output
+
+    _save_and_patch(cls_attn_mod, "forward", _fleet_qwen3_attn_forward)
     hooked.append(label)
 
 
@@ -1783,6 +1916,18 @@ def enable_vllm_fleet_invariant_mode(
                 _save_and_patch(cls_rope, "forward_native", cls_rope.forward_cuda)
                 hooked.append("RotaryEmbedding.forward_native->cuda")
             hooked.extend(_patch_rope_float64_cache(cls_rope))
+
+        for qwen_mod_name, qwen_cls_name in (
+            ("vllm.model_executor.models.qwen3", "Qwen3Attention"),
+            ("vllm.model_executor.models.qwen3_moe", "Qwen3MoeAttention"),
+        ):
+            try:
+                qwen_mod = importlib.import_module(qwen_mod_name)
+                qwen_cls = getattr(qwen_mod, qwen_cls_name, None)
+                if qwen_cls is not None:
+                    _patch_qwen3_qk_norm_attention(qwen_cls, f"{qwen_cls_name}.forward(fused_qk_norm)", hooked)
+            except Exception:
+                pass
 
         vllm_runner_mod = None
         for runner_mod_name in ("vllm.v1.worker.gpu.model_runner", "vllm.v1.worker.gpu_model_runner"):

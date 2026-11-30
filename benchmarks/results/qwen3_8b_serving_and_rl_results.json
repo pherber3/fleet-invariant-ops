@@ -4,11 +4,11 @@
   "cross_chip_feynman_step0_sha256_identical": true,
   "cross_chip_h100_vs_b200_parity": {
     "stock": {
-      "h100_eq_b200_completion_tokens": false,
+      "h100_eq_b200_completion_tokens": true,
       "h100_eq_b200_step0_logprob_sha256": false,
-      "h100_step0_sha256": "31935c8d5485a2783fe61344d72f377a0d46e4b666d1fe456be2eb383bafe16a",
+      "h100_step0_sha256": "14aa62fc5ad50eba415980d0fcb2df1d56fee4fe023d755d6863a9c8460d7ea9",
       "b200_step0_sha256": "05e95614165e14ce2250fc7c3d6e7f83013203c62faeee3eb560ab1b5fe5371a",
-      "h100_tokens_sha256": "8b14492b5eec8dcbb6e0eaa4546f7dce7443eff06b12e1fdfa01a1034e9ffe63",
+      "h100_tokens_sha256": "b51f1437491fd1296bcd2e6d419ca9e5246377c427884c2f1a20790359176242",
       "b200_tokens_sha256": "b51f1437491fd1296bcd2e6d419ca9e5246377c427884c2f1a20790359176242"
     },
     "tml": {
@@ -39,55 +39,55 @@
         "mode": "full",
         "device_name": "NVIDIA H100 80GB HBM3",
         "compute_capability": "sm_90",
-        "init_seconds": 48.406,
+        "init_seconds": 49.663,
         "num_requests": 1000,
         "num_feynman_probes": 100,
         "total_input_tokens": 102493,
         "total_output_tokens": 123462,
-        "wall_seconds": 10.6423,
-        "output_tok_per_s": 11601.02,
-        "unique_completions_including_solo": 2,
-        "unique_token_seqs_including_solo": 2,
-        "probe_token_seq_mismatches_vs_solo": 98,
+        "wall_seconds": 10.6998,
+        "output_tok_per_s": 11538.67,
+        "unique_completions_including_solo": 3,
+        "unique_token_seqs_including_solo": 3,
+        "probe_token_seq_mismatches_vs_solo": 5,
         "probe_step0_logprob_mismatches_vs_solo": 100,
-        "solo_step0_logprobs_sha256": "31935c8d5485a2783fe61344d72f377a0d46e4b666d1fe456be2eb383bafe16a",
+        "solo_step0_logprobs_sha256": "14aa62fc5ad50eba415980d0fcb2df1d56fee4fe023d755d6863a9c8460d7ea9",
         "solo_step0_logprobs_top5": [
           [
             594,
-            -1.1148264408111572
+            -1.1346256732940674
           ],
           [
             323,
-            -1.8648264408111572
+            -1.8846256732940674
           ],
           [
             13,
-            -1.9898264408111572
-          ],
-          [
-            382,
-            -2.2398264408111572
+            -2.0096256732940674
           ],
           [
             11,
-            -2.2398264408111572
+            -2.1346256732940674
+          ],
+          [
+            382,
+            -2.2596256732940674
           ]
         ],
-        "solo_token_ids_sha256": "8b14492b5eec8dcbb6e0eaa4546f7dce7443eff06b12e1fdfa01a1034e9ffe63",
-        "sample_feynman_text": "'s contributions to physics and his legacy.\n\nRichard Feynman (1918\u20131988) was an American theoretical physicist, Nobel laureate, and one of the most influential scientists of the 20th century. His contributions to physics are vast and span m"
+        "solo_token_ids_sha256": "b51f1437491fd1296bcd2e6d419ca9e5246377c427884c2f1a20790359176242",
+        "sample_feynman_text": "'s contributions to physics and his legacy.\n\nRichard Feynman (1918\u20131988) was an American theoretical physicist, Nobel laureate, and one of the most influential scientists of the 20th century. His work spanned multiple areas of physics, and "
       },
       "tml": {
         "stack": "tml",
         "mode": "full",
         "device_name": "NVIDIA H100 80GB HBM3",
         "compute_capability": "sm_90",
-        "init_seconds": 47.275,
+        "init_seconds": 51.498,
         "num_requests": 1000,
         "num_feynman_probes": 100,
         "total_input_tokens": 102493,
         "total_output_tokens": 123462,
-        "wall_seconds": 15.9518,
-        "output_tok_per_s": 7739.7,
+        "wall_seconds": 16.0404,
+        "output_tok_per_s": 7696.94,
         "unique_completions_including_solo": 1,
         "unique_token_seqs_including_solo": 1,
         "probe_token_seq_mismatches_vs_solo": 0,
@@ -123,13 +123,13 @@
         "mode": "full",
         "device_name": "NVIDIA H100 80GB HBM3",
         "compute_capability": "sm_90",
-        "init_seconds": 212.362,
+        "init_seconds": 197.334,
         "num_requests": 1000,
         "num_feynman_probes": 100,
         "total_input_tokens": 102493,
         "total_output_tokens": 123462,
-        "wall_seconds": 13.2979,
-        "output_tok_per_s": 9284.35,
+        "wall_seconds": 12.9181,
+        "output_tok_per_s": 9557.28,
         "unique_completions_including_solo": 1,
         "unique_token_seqs_including_solo": 1,
         "probe_token_seq_mismatches_vs_solo": 0,
@@ -162,10 +162,10 @@
       },
       "summary_ratios": {
         "tml_slowdown_vs_stock": 1.499,
-        "ours_slowdown_vs_stock": 1.25,
-        "tml_pct_of_stock_throughput": 66.72,
-        "ours_pct_of_stock_throughput": 80.03,
-        "ours_speedup_vs_tml": 1.2
+        "ours_slowdown_vs_stock": 1.207,
+        "tml_pct_of_stock_throughput": 66.71,
+        "ours_pct_of_stock_throughput": 82.83,
+        "ours_speedup_vs_tml": 1.242
       }
     }
   },
@@ -180,13 +180,13 @@
         "mode": "full",
         "device_name": "NVIDIA B200",
         "compute_capability": "sm_100",
-        "init_seconds": 84.171,
+        "init_seconds": 122.694,
         "num_requests": 1000,
         "num_feynman_probes": 100,
         "total_input_tokens": 102493,
         "total_output_tokens": 123462,
-        "wall_seconds": 5.5909,
-        "output_tok_per_s": 22082.78,
+        "wall_seconds": 8.4923,
+        "output_tok_per_s": 14538.03,
         "unique_completions_including_solo": 2,
         "unique_token_seqs_including_solo": 2,
         "probe_token_seq_mismatches_vs_solo": 1,
@@ -222,13 +222,13 @@
         "mode": "full",
         "device_name": "NVIDIA B200",
         "compute_capability": "sm_100",
-        "init_seconds": 85.544,
+        "init_seconds": 145.908,
         "num_requests": 1000,
         "num_feynman_probes": 100,
         "total_input_tokens": 102493,
         "total_output_tokens": 123462,
-        "wall_seconds": 14.1779,
-        "output_tok_per_s": 8708.06,
+        "wall_seconds": 14.433,
+        "output_tok_per_s": 8554.14,
         "unique_completions_including_solo": 1,
         "unique_token_seqs_including_solo": 1,
         "probe_token_seq_mismatches_vs_solo": 0,
@@ -264,13 +264,13 @@
         "mode": "full",
         "device_name": "NVIDIA B200",
         "compute_capability": "sm_100",
-        "init_seconds": 182.043,
+        "init_seconds": 245.486,
         "num_requests": 1000,
         "num_feynman_probes": 100,
         "total_input_tokens": 102493,
         "total_output_tokens": 123462,
-        "wall_seconds": 8.0768,
-        "output_tok_per_s": 15286.02,
+        "wall_seconds": 7.653,
+        "output_tok_per_s": 16132.42,
         "unique_completions_including_solo": 1,
         "unique_token_seqs_including_solo": 1,
         "probe_token_seq_mismatches_vs_solo": 0,
@@ -302,11 +302,11 @@
         "sample_feynman_text": "'s contributions to physics and his legacy.\n\nRichard Feynman (1918\u20131988) was an American theoretical physicist, Nobel laureate, and one of the most influential scientists of the 20th century. His contributions to physics are vast and span m"
       },
       "summary_ratios": {
-        "tml_slowdown_vs_stock": 2.536,
-        "ours_slowdown_vs_stock": 1.445,
-        "tml_pct_of_stock_throughput": 39.43,
-        "ours_pct_of_stock_throughput": 69.22,
-        "ours_speedup_vs_tml": 1.755
+        "tml_slowdown_vs_stock": 1.7,
+        "ours_slowdown_vs_stock": 0.901,
+        "tml_pct_of_stock_throughput": 58.84,
+        "ours_pct_of_stock_throughput": 110.97,
+        "ours_speedup_vs_tml": 1.886
       }
     }
   },

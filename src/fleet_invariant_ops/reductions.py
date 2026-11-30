@@ -533,135 +533,212 @@ if HAS_TRITON:
     @triton.jit
     def _rms_p1(
         row_x, lane, n_cols, acc,
-        C_IDX: tl.constexpr, CHUNK_W: tl.constexpr, N_CHUNKS: tl.constexpr,
+        C_IDX: tl.constexpr, CHUNK_W: tl.constexpr, N_CHUNKS: tl.constexpr, N_EXACT: tl.constexpr,
     ):
         if C_IDX < N_CHUNKS:
             offs = C_IDX * CHUNK_W + lane
-            mask = offs < n_cols
-            x = tl.load(row_x + offs, mask=mask, other=0.0).to(tl.float32)
-            acc = _fadd_rn(acc, tl.where(mask, _fmul_rn(x, x), -0.0))
+            if N_EXACT:
+                x = tl.load(row_x + offs).to(tl.float32)
+                acc = _fadd_rn(acc, _fmul_rn(x, x))
+            else:
+                mask = offs < n_cols
+                x = tl.load(row_x + offs, mask=mask, other=0.0).to(tl.float32)
+                acc = _fadd_rn(acc, tl.where(mask, _fmul_rn(x, x), -0.0))
             return x, acc
         return acc, acc
 
     @triton.jit
-    def _rms_p2(
-        row_o, w_ptr, lane, n_cols, x, inv_rms,
-        C_IDX: tl.constexpr, CHUNK_W: tl.constexpr, N_CHUNKS: tl.constexpr, HAS_WEIGHT: tl.constexpr,
+    def _load_w_chunk(
+        w_ptr, lane, n_cols, dummy,
+        C_IDX: tl.constexpr, CHUNK_W: tl.constexpr, N_CHUNKS: tl.constexpr,
+        HAS_WEIGHT: tl.constexpr, N_EXACT: tl.constexpr,
+    ):
+        if HAS_WEIGHT:  # noqa: SIM102 — Triton AST requires separate constexpr guard
+            if C_IDX < N_CHUNKS:
+                offs = C_IDX * CHUNK_W + lane
+                if N_EXACT:
+                    return tl.load(w_ptr + offs, eviction_policy="evict_last").to(tl.float32)
+                mask = offs < n_cols
+                return tl.load(w_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
+        return dummy
+
+    @triton.jit
+    def _load_w_quad(
+        w_ptr, lane, n_cols, dummy,
+        B_C: tl.constexpr, CHUNK_W: tl.constexpr, N_CHUNKS: tl.constexpr,
+        HAS_WEIGHT: tl.constexpr, N_EXACT: tl.constexpr,
+    ):
+        w0 = _load_w_chunk(w_ptr, lane, n_cols, dummy, B_C + 0, CHUNK_W, N_CHUNKS, HAS_WEIGHT, N_EXACT)
+        w1 = _load_w_chunk(w_ptr, lane, n_cols, dummy, B_C + 1, CHUNK_W, N_CHUNKS, HAS_WEIGHT, N_EXACT)
+        w2 = _load_w_chunk(w_ptr, lane, n_cols, dummy, B_C + 2, CHUNK_W, N_CHUNKS, HAS_WEIGHT, N_EXACT)
+        w3 = _load_w_chunk(w_ptr, lane, n_cols, dummy, B_C + 3, CHUNK_W, N_CHUNKS, HAS_WEIGHT, N_EXACT)
+        return w0, w1, w2, w3
+
+    @triton.jit
+    def _rms_store_p2(
+        row_o, lane, n_cols, x, w, inv_rms,
+        C_IDX: tl.constexpr, CHUNK_W: tl.constexpr, N_CHUNKS: tl.constexpr,
+        HAS_WEIGHT: tl.constexpr, N_EXACT: tl.constexpr,
     ):
         if C_IDX < N_CHUNKS:
             offs = C_IDX * CHUNK_W + lane
-            mask = offs < n_cols
             y = _fmul_rn(x, inv_rms)
             if HAS_WEIGHT:
-                w = tl.load(w_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
                 y = _fmul_rn(y, w)
-            tl.store(row_o + offs, y.to(row_o.dtype.element_ty), mask=mask)
+            if N_EXACT:
+                tl.store(row_o + offs, y.to(row_o.dtype.element_ty))
+            else:
+                tl.store(row_o + offs, y.to(row_o.dtype.element_ty), mask=offs < n_cols)
 
     @triton.jit
     def _rms_quad_p1(
         row_x, lane, n_cols, acc,
-        B_C: tl.constexpr, CHUNK_W: tl.constexpr, N_CHUNKS: tl.constexpr,
+        B_C: tl.constexpr, CHUNK_W: tl.constexpr, N_CHUNKS: tl.constexpr, N_EXACT: tl.constexpr,
     ):
-        x0, acc = _rms_p1(row_x, lane, n_cols, acc, B_C + 0, CHUNK_W, N_CHUNKS)
-        x1, acc = _rms_p1(row_x, lane, n_cols, acc, B_C + 1, CHUNK_W, N_CHUNKS)
-        x2, acc = _rms_p1(row_x, lane, n_cols, acc, B_C + 2, CHUNK_W, N_CHUNKS)
-        x3, acc = _rms_p1(row_x, lane, n_cols, acc, B_C + 3, CHUNK_W, N_CHUNKS)
+        x0, acc = _rms_p1(row_x, lane, n_cols, acc, B_C + 0, CHUNK_W, N_CHUNKS, N_EXACT)
+        x1, acc = _rms_p1(row_x, lane, n_cols, acc, B_C + 1, CHUNK_W, N_CHUNKS, N_EXACT)
+        x2, acc = _rms_p1(row_x, lane, n_cols, acc, B_C + 2, CHUNK_W, N_CHUNKS, N_EXACT)
+        x3, acc = _rms_p1(row_x, lane, n_cols, acc, B_C + 3, CHUNK_W, N_CHUNKS, N_EXACT)
         return x0, x1, x2, x3, acc
 
     @triton.jit
     def _rms_quad_p2(
         row_o, w_ptr, lane, n_cols, x0, x1, x2, x3, inv_rms,
-        B_C: tl.constexpr, CHUNK_W: tl.constexpr, N_CHUNKS: tl.constexpr, HAS_WEIGHT: tl.constexpr,
+        B_C: tl.constexpr, CHUNK_W: tl.constexpr, N_CHUNKS: tl.constexpr,
+        HAS_WEIGHT: tl.constexpr, N_EXACT: tl.constexpr,
     ):
-        _rms_p2(row_o, w_ptr, lane, n_cols, x0, inv_rms, B_C + 0, CHUNK_W, N_CHUNKS, HAS_WEIGHT)
-        _rms_p2(row_o, w_ptr, lane, n_cols, x1, inv_rms, B_C + 1, CHUNK_W, N_CHUNKS, HAS_WEIGHT)
-        _rms_p2(row_o, w_ptr, lane, n_cols, x2, inv_rms, B_C + 2, CHUNK_W, N_CHUNKS, HAS_WEIGHT)
-        _rms_p2(row_o, w_ptr, lane, n_cols, x3, inv_rms, B_C + 3, CHUNK_W, N_CHUNKS, HAS_WEIGHT)
+        w0, w1, w2, w3 = _load_w_quad(w_ptr, lane, n_cols, x0, B_C, CHUNK_W, N_CHUNKS, HAS_WEIGHT, N_EXACT)
+        _rms_store_p2(row_o, lane, n_cols, x0, w0, inv_rms, B_C + 0, CHUNK_W, N_CHUNKS, HAS_WEIGHT, N_EXACT)
+        _rms_store_p2(row_o, lane, n_cols, x1, w1, inv_rms, B_C + 1, CHUNK_W, N_CHUNKS, HAS_WEIGHT, N_EXACT)
+        _rms_store_p2(row_o, lane, n_cols, x2, w2, inv_rms, B_C + 2, CHUNK_W, N_CHUNKS, HAS_WEIGHT, N_EXACT)
+        _rms_store_p2(row_o, lane, n_cols, x3, w3, inv_rms, B_C + 3, CHUNK_W, N_CHUNKS, HAS_WEIGHT, N_EXACT)
 
     @triton.jit
-    def _fused_p1(
-        row_x, row_r, row_ro, lane, n_cols, acc,
-        C_IDX: tl.constexpr, CHUNK_W: tl.constexpr, N_CHUNKS: tl.constexpr,
+    def _fused_load_p1(
+        row_x, row_r, res_dtype, lane, n_cols, acc,
+        C_IDX: tl.constexpr, CHUNK_W: tl.constexpr, N_CHUNKS: tl.constexpr, N_EXACT: tl.constexpr,
     ):
         if C_IDX < N_CHUNKS:
             offs = C_IDX * CHUNK_W + lane
-            mask = offs < n_cols
-            x = tl.load(row_x + offs, mask=mask, other=0.0).to(tl.float32)
-            r = tl.load(row_r + offs, mask=mask, other=0.0).to(tl.float32)
-            h_cast = _fadd_rn(x, r).to(row_ro.dtype.element_ty)
-            tl.store(row_ro + offs, h_cast, mask=mask)
-            h = h_cast.to(tl.float32)
-            acc = _fadd_rn(acc, tl.where(mask, _fmul_rn(h, h), -0.0))
-            return h, acc
-        return acc, acc
+            if N_EXACT:
+                x = tl.load(row_x + offs).to(tl.float32)
+                r = tl.load(row_r + offs).to(tl.float32)
+                h_cast = _fadd_rn(x, r).to(res_dtype)
+                h = h_cast.to(tl.float32)
+                acc = _fadd_rn(acc, _fmul_rn(h, h))
+            else:
+                mask = offs < n_cols
+                x = tl.load(row_x + offs, mask=mask, other=0.0).to(tl.float32)
+                r = tl.load(row_r + offs, mask=mask, other=0.0).to(tl.float32)
+                h_cast = _fadd_rn(x, r).to(res_dtype)
+                h = h_cast.to(tl.float32)
+                acc = _fadd_rn(acc, tl.where(mask, _fmul_rn(h, h), -0.0))
+            return h_cast, acc
+        return acc.to(res_dtype), acc
 
     @triton.jit
-    def _fused_quad_p1(
-        row_x, row_r, row_ro, lane, n_cols, acc,
-        B_C: tl.constexpr, CHUNK_W: tl.constexpr, N_CHUNKS: tl.constexpr,
+    def _fused_load_quad_p1(
+        row_x, row_r, res_dtype, lane, n_cols, acc,
+        B_C: tl.constexpr, CHUNK_W: tl.constexpr, N_CHUNKS: tl.constexpr, N_EXACT: tl.constexpr,
     ):
-        h0, acc = _fused_p1(row_x, row_r, row_ro, lane, n_cols, acc, B_C + 0, CHUNK_W, N_CHUNKS)
-        h1, acc = _fused_p1(row_x, row_r, row_ro, lane, n_cols, acc, B_C + 1, CHUNK_W, N_CHUNKS)
-        h2, acc = _fused_p1(row_x, row_r, row_ro, lane, n_cols, acc, B_C + 2, CHUNK_W, N_CHUNKS)
-        h3, acc = _fused_p1(row_x, row_r, row_ro, lane, n_cols, acc, B_C + 3, CHUNK_W, N_CHUNKS)
+        h0, acc = _fused_load_p1(row_x, row_r, res_dtype, lane, n_cols, acc, B_C + 0, CHUNK_W, N_CHUNKS, N_EXACT)
+        h1, acc = _fused_load_p1(row_x, row_r, res_dtype, lane, n_cols, acc, B_C + 1, CHUNK_W, N_CHUNKS, N_EXACT)
+        h2, acc = _fused_load_p1(row_x, row_r, res_dtype, lane, n_cols, acc, B_C + 2, CHUNK_W, N_CHUNKS, N_EXACT)
+        h3, acc = _fused_load_p1(row_x, row_r, res_dtype, lane, n_cols, acc, B_C + 3, CHUNK_W, N_CHUNKS, N_EXACT)
         return h0, h1, h2, h3, acc
 
     @triton.jit
-    def _rmsnorm_kernel(
-        x_ptr,
+    def _fused_store_p2(
+        row_ro, row_o, lane, n_cols, h_cast, w, inv_rms,
+        C_IDX: tl.constexpr, CHUNK_W: tl.constexpr, N_CHUNKS: tl.constexpr,
+        HAS_WEIGHT: tl.constexpr, N_EXACT: tl.constexpr,
+    ):
+        if C_IDX < N_CHUNKS:
+            offs = C_IDX * CHUNK_W + lane
+            y = _fmul_rn(h_cast.to(tl.float32), inv_rms)
+            if HAS_WEIGHT:
+                y = _fmul_rn(y, w)
+            if N_EXACT:
+                tl.store(row_ro + offs, h_cast)
+                tl.store(row_o + offs, y.to(row_o.dtype.element_ty))
+            else:
+                mask = offs < n_cols
+                tl.store(row_ro + offs, h_cast, mask=mask)
+                tl.store(row_o + offs, y.to(row_o.dtype.element_ty), mask=mask)
+
+    @triton.jit
+    def _fused_store_quad_p2(
+        row_ro, row_o, lane, n_cols,
+        h0, h1, h2, h3, w0, w1, w2, w3, inv_rms,
+        B_C: tl.constexpr, CHUNK_W: tl.constexpr, N_CHUNKS: tl.constexpr,
+        HAS_WEIGHT: tl.constexpr, N_EXACT: tl.constexpr,
+    ):
+        _fused_store_p2(row_ro, row_o, lane, n_cols, h0, w0, inv_rms, B_C + 0, CHUNK_W, N_CHUNKS, HAS_WEIGHT, N_EXACT)
+        _fused_store_p2(row_ro, row_o, lane, n_cols, h1, w1, inv_rms, B_C + 1, CHUNK_W, N_CHUNKS, HAS_WEIGHT, N_EXACT)
+        _fused_store_p2(row_ro, row_o, lane, n_cols, h2, w2, inv_rms, B_C + 2, CHUNK_W, N_CHUNKS, HAS_WEIGHT, N_EXACT)
+        _fused_store_p2(row_ro, row_o, lane, n_cols, h3, w3, inv_rms, B_C + 3, CHUNK_W, N_CHUNKS, HAS_WEIGHT, N_EXACT)
+
+    @triton.jit
+    def _rmsnorm_row_body(
+        row_x,
         w_ptr,
-        out_ptr,
-        stride_xb0,
-        stride_xb1,
-        stride_om,
-        n_b1,
+        row_o,
         n_cols,
         eps,
         CHUNK_W: tl.constexpr,
         N_CHUNKS: tl.constexpr,
         HAS_WEIGHT: tl.constexpr,
+        N_EXACT: tl.constexpr,
     ):
-        """
-        Unified canonical `sizePerThread == 1` IEEE-754 `.rn` RMSNorm for ALL `D >= 1`.
-        `CHUNK_W == num_warps * 32` guarantees `sizePerThread == 1` across `sm_80..sm_100`.
-        Supports 2D `(B, D)` (`n_b1 = 1`), zero-copy strided 3D `(B0, B1, D)` head views,
-        and single-read register-resident execution for `D <= 5120` (`N_CHUNKS <= 20`).
-        """
         z64 = tl.zeros((), dtype=tl.int64)
-        b0 = tl.program_id(0).to(tl.int64)
-        b1 = tl.program_id(1).to(tl.int64)
-        row_x = x_ptr + b0 * (stride_xb0 + z64) + b1 * (stride_xb1 + z64)
-        row_o = out_ptr + (b0 * (n_b1 + z64) + b1) * (stride_om + z64)
         lane = tl.arange(0, CHUNK_W)
         n_cols_f32 = (n_cols + z64).to(tl.float32)
 
         if N_CHUNKS == 1:
-            mask = lane < n_cols
-            x = tl.load(row_x + lane, mask=mask, other=0.0).to(tl.float32)
-            acc = tl.where(mask, _fmul_rn(x, x), -0.0)
-            sq_sum = tl.reduce(acc, axis=0, combine_fn=_fadd_rn)
-            mean_sq = _fdiv_rn(sq_sum, n_cols_f32)
-            inv_rms = _fdiv_rn(1.0, _fsqrt_rn(_fadd_rn(mean_sq, eps)))
-            y = _fmul_rn(x, inv_rms)
-            if HAS_WEIGHT:
-                w = tl.load(w_ptr + lane, mask=mask, other=0.0).to(tl.float32)
-                y = _fmul_rn(y, w)
-            tl.store(row_o + lane, y.to(out_ptr.dtype.element_ty), mask=mask)
+            if N_EXACT:
+                x = tl.load(row_x + lane).to(tl.float32)
+                acc = _fmul_rn(x, x)
+                if HAS_WEIGHT:  # noqa: SIM108 — Triton AST requires statement-level constexpr branch
+                    w = tl.load(w_ptr + lane).to(tl.float32)
+                else:
+                    w = acc
+                sq_sum = tl.reduce(acc, axis=0, combine_fn=_fadd_rn)
+                mean_sq = _fdiv_rn(sq_sum, n_cols_f32)
+                inv_rms = _fdiv_rn(1.0, _fsqrt_rn(_fadd_rn(mean_sq, eps)))
+                y = _fmul_rn(x, inv_rms)
+                if HAS_WEIGHT:
+                    y = _fmul_rn(y, w)
+                tl.store(row_o + lane, y.to(row_o.dtype.element_ty))
+            else:
+                mask = lane < n_cols
+                x = tl.load(row_x + lane, mask=mask, other=0.0).to(tl.float32)
+                acc = tl.where(mask, _fmul_rn(x, x), -0.0)
+                if HAS_WEIGHT:  # noqa: SIM108 — Triton AST requires statement-level constexpr branch
+                    w = tl.load(w_ptr + lane, mask=mask, other=0.0).to(tl.float32)
+                else:
+                    w = acc
+                sq_sum = tl.reduce(acc, axis=0, combine_fn=_fadd_rn)
+                mean_sq = _fdiv_rn(sq_sum, n_cols_f32)
+                inv_rms = _fdiv_rn(1.0, _fsqrt_rn(_fadd_rn(mean_sq, eps)))
+                y = _fmul_rn(x, inv_rms)
+                if HAS_WEIGHT:
+                    y = _fmul_rn(y, w)
+                tl.store(row_o + lane, y.to(row_o.dtype.element_ty), mask=mask)
         elif N_CHUNKS <= 20:
             acc = tl.full([CHUNK_W], -0.0, dtype=tl.float32)
-            q0_0, q0_1, q0_2, q0_3, acc = _rms_quad_p1(row_x, lane, n_cols, acc, 0, CHUNK_W, N_CHUNKS)
-            q1_0, q1_1, q1_2, q1_3, acc = _rms_quad_p1(row_x, lane, n_cols, acc, 4, CHUNK_W, N_CHUNKS)
-            q2_0, q2_1, q2_2, q2_3, acc = _rms_quad_p1(row_x, lane, n_cols, acc, 8, CHUNK_W, N_CHUNKS)
-            q3_0, q3_1, q3_2, q3_3, acc = _rms_quad_p1(row_x, lane, n_cols, acc, 12, CHUNK_W, N_CHUNKS)
-            q4_0, q4_1, q4_2, q4_3, acc = _rms_quad_p1(row_x, lane, n_cols, acc, 16, CHUNK_W, N_CHUNKS)
+            q0_0, q0_1, q0_2, q0_3, acc = _rms_quad_p1(row_x, lane, n_cols, acc, 0, CHUNK_W, N_CHUNKS, N_EXACT)
+            q1_0, q1_1, q1_2, q1_3, acc = _rms_quad_p1(row_x, lane, n_cols, acc, 4, CHUNK_W, N_CHUNKS, N_EXACT)
+            q2_0, q2_1, q2_2, q2_3, acc = _rms_quad_p1(row_x, lane, n_cols, acc, 8, CHUNK_W, N_CHUNKS, N_EXACT)
+            q3_0, q3_1, q3_2, q3_3, acc = _rms_quad_p1(row_x, lane, n_cols, acc, 12, CHUNK_W, N_CHUNKS, N_EXACT)
+            q4_0, q4_1, q4_2, q4_3, acc = _rms_quad_p1(row_x, lane, n_cols, acc, 16, CHUNK_W, N_CHUNKS, N_EXACT)
             sq_sum = tl.reduce(acc, axis=0, combine_fn=_fadd_rn)
             mean_sq = _fdiv_rn(sq_sum, n_cols_f32)
             inv_rms = _fdiv_rn(1.0, _fsqrt_rn(_fadd_rn(mean_sq, eps)))
-            _rms_quad_p2(row_o, w_ptr, lane, n_cols, q0_0, q0_1, q0_2, q0_3, inv_rms, 0, CHUNK_W, N_CHUNKS, HAS_WEIGHT)
-            _rms_quad_p2(row_o, w_ptr, lane, n_cols, q1_0, q1_1, q1_2, q1_3, inv_rms, 4, CHUNK_W, N_CHUNKS, HAS_WEIGHT)
-            _rms_quad_p2(row_o, w_ptr, lane, n_cols, q2_0, q2_1, q2_2, q2_3, inv_rms, 8, CHUNK_W, N_CHUNKS, HAS_WEIGHT)
-            _rms_quad_p2(row_o, w_ptr, lane, n_cols, q3_0, q3_1, q3_2, q3_3, inv_rms, 12, CHUNK_W, N_CHUNKS, HAS_WEIGHT)
-            _rms_quad_p2(row_o, w_ptr, lane, n_cols, q4_0, q4_1, q4_2, q4_3, inv_rms, 16, CHUNK_W, N_CHUNKS, HAS_WEIGHT)
+            _rms_quad_p2(row_o, w_ptr, lane, n_cols, q0_0, q0_1, q0_2, q0_3, inv_rms, 0, CHUNK_W, N_CHUNKS, HAS_WEIGHT, N_EXACT)
+            _rms_quad_p2(row_o, w_ptr, lane, n_cols, q1_0, q1_1, q1_2, q1_3, inv_rms, 4, CHUNK_W, N_CHUNKS, HAS_WEIGHT, N_EXACT)
+            _rms_quad_p2(row_o, w_ptr, lane, n_cols, q2_0, q2_1, q2_2, q2_3, inv_rms, 8, CHUNK_W, N_CHUNKS, HAS_WEIGHT, N_EXACT)
+            _rms_quad_p2(row_o, w_ptr, lane, n_cols, q3_0, q3_1, q3_2, q3_3, inv_rms, 12, CHUNK_W, N_CHUNKS, HAS_WEIGHT, N_EXACT)
+            _rms_quad_p2(row_o, w_ptr, lane, n_cols, q4_0, q4_1, q4_2, q4_3, inv_rms, 16, CHUNK_W, N_CHUNKS, HAS_WEIGHT, N_EXACT)
         else:
             acc = tl.full([CHUNK_W], -0.0, dtype=tl.float32)
             for c in range(N_CHUNKS):
@@ -680,7 +757,70 @@ if HAS_TRITON:
                 if HAS_WEIGHT:
                     w = tl.load(w_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
                     y = _fmul_rn(y, w)
-                tl.store(row_o + offs, y.to(out_ptr.dtype.element_ty), mask=mask)
+                tl.store(row_o + offs, y.to(row_o.dtype.element_ty), mask=mask)
+
+    @triton.jit
+    def _rmsnorm_kernel(
+        x_ptr,
+        w_ptr,
+        out_ptr,
+        stride_xb0,
+        stride_xb1,
+        stride_om,
+        n_b1,
+        n_cols,
+        eps,
+        CHUNK_W: tl.constexpr,
+        N_CHUNKS: tl.constexpr,
+        HAS_WEIGHT: tl.constexpr,
+        N_EXACT: tl.constexpr,
+    ):
+        """
+        Unified canonical `sizePerThread == 1` IEEE-754 `.rn` RMSNorm for ALL `D >= 1`.
+        `CHUNK_W == num_warps * 32` guarantees `sizePerThread == 1` across `sm_80..sm_100`.
+        Supports 2D `(B, D)` (`n_b1 = 1`), zero-copy strided 3D `(B0, B1, D)` head views,
+        and single-read register-resident execution for `D <= 5120` (`N_CHUNKS <= 20`).
+        """
+        z64 = tl.zeros((), dtype=tl.int64)
+        b0 = tl.program_id(0).to(tl.int64)
+        b1 = tl.program_id(1).to(tl.int64)
+        row_x = x_ptr + b0 * (stride_xb0 + z64) + b1 * (stride_xb1 + z64)
+        row_o = out_ptr + (b0 * (n_b1 + z64) + b1) * (stride_om + z64)
+        _rmsnorm_row_body(row_x, w_ptr, row_o, n_cols, eps, CHUNK_W, N_CHUNKS, HAS_WEIGHT, N_EXACT)
+
+    @triton.jit
+    def _fused_qk_rmsnorm_kernel(
+        qkv_ptr,
+        qw_ptr,
+        kw_ptr,
+        q_out_ptr,
+        k_out_ptr,
+        stride_qkvm,
+        head_dim,
+        eps,
+        H_Q: tl.constexpr,
+        H_KV: tl.constexpr,
+        CHUNK_W: tl.constexpr,
+        N_CHUNKS: tl.constexpr,
+        N_EXACT: tl.constexpr,
+    ):
+        """
+        Single-launch canonical `.rn` Q+K per-head RMSNorm over packed `qkv` (`[..., q_size + 2 * kv_size]`).
+        CTA `(tok, h)` normalizes `q` head `h` when `h < H_Q` or `k` head `h - H_Q` when `h >= H_Q`
+        into contiguous `(q_out, k_out)` with 0-bit parity vs separate `batch_invariant_rmsnorm` calls.
+        """
+        z64 = tl.zeros((), dtype=tl.int64)
+        tok = tl.program_id(0).to(tl.int64)
+        h = tl.program_id(1).to(tl.int64)
+        hd64 = head_dim + z64
+        row_x = qkv_ptr + tok * (stride_qkvm + z64) + h * hd64
+        if h < H_Q:
+            row_o = q_out_ptr + (tok * H_Q + h) * hd64
+            _rmsnorm_row_body(row_x, qw_ptr, row_o, head_dim, eps, CHUNK_W, N_CHUNKS, True, N_EXACT)
+        else:
+            kh = h - H_Q
+            row_o = k_out_ptr + (tok * H_KV + kh) * hd64
+            _rmsnorm_row_body(row_x, kw_ptr, row_o, head_dim, eps, CHUNK_W, N_CHUNKS, True, N_EXACT)
 
     @triton.jit
     def _fused_add_rmsnorm_kernel(
@@ -698,12 +838,14 @@ if HAS_TRITON:
         CHUNK_W: tl.constexpr,
         N_CHUNKS: tl.constexpr,
         HAS_WEIGHT: tl.constexpr,
+        N_EXACT: tl.constexpr,
     ):
         """
         Unified canonical `sizePerThread == 1` IEEE-754 `.rn` fused residual-add + RMSNorm.
         Matches `updated_res = cast(_fadd_rn(x, res)); batch_invariant_rmsnorm(updated_res, w, eps)`
-        bit-for-bit across all batch sizes and `CPU == H100 == B200`, keeping `h` register-resident
-        (zero `res_out` reload) for `D <= 5120` (`N_CHUNKS <= 20`).
+        bit-for-bit across all batch sizes and `CPU == H100 == B200`. Hoists all `(x, res, w)` loads
+        strictly ahead of all `(res_out, out)` stores for `D <= 5120` (`N_CHUNKS <= 20`), eliminating
+        in-place `res_out == res` / `out == x` store-to-load aliasing serialization.
         """
         z64 = tl.zeros((), dtype=tl.int64)
         row = tl.program_id(0).to(tl.int64)
@@ -713,38 +855,66 @@ if HAS_TRITON:
         row_ro = res_out_ptr + row * (stride_rom + z64)
         lane = tl.arange(0, CHUNK_W)
         n_cols_f32 = (n_cols + z64).to(tl.float32)
+        res_dt = res_out_ptr.dtype.element_ty
 
         if N_CHUNKS == 1:
-            mask = lane < n_cols
-            x = tl.load(row_x + lane, mask=mask, other=0.0).to(tl.float32)
-            r = tl.load(row_r + lane, mask=mask, other=0.0).to(tl.float32)
-            h_cast = _fadd_rn(x, r).to(res_out_ptr.dtype.element_ty)
-            tl.store(row_ro + lane, h_cast, mask=mask)
-            h = h_cast.to(tl.float32)
-            acc = tl.where(mask, _fmul_rn(h, h), -0.0)
-            sq_sum = tl.reduce(acc, axis=0, combine_fn=_fadd_rn)
-            mean_sq = _fdiv_rn(sq_sum, n_cols_f32)
-            inv_rms = _fdiv_rn(1.0, _fsqrt_rn(_fadd_rn(mean_sq, eps)))
-            y = _fmul_rn(h, inv_rms)
-            if HAS_WEIGHT:
-                w = tl.load(w_ptr + lane, mask=mask, other=0.0).to(tl.float32)
-                y = _fmul_rn(y, w)
-            tl.store(row_o + lane, y.to(out_ptr.dtype.element_ty), mask=mask)
+            if N_EXACT:
+                x = tl.load(row_x + lane).to(tl.float32)
+                r = tl.load(row_r + lane).to(tl.float32)
+                if HAS_WEIGHT:  # noqa: SIM108 — Triton AST requires statement-level constexpr branch
+                    w = tl.load(w_ptr + lane).to(tl.float32)
+                else:
+                    w = x
+                h_cast = _fadd_rn(x, r).to(res_dt)
+                h = h_cast.to(tl.float32)
+                acc = _fmul_rn(h, h)
+                sq_sum = tl.reduce(acc, axis=0, combine_fn=_fadd_rn)
+                mean_sq = _fdiv_rn(sq_sum, n_cols_f32)
+                inv_rms = _fdiv_rn(1.0, _fsqrt_rn(_fadd_rn(mean_sq, eps)))
+                y = _fmul_rn(h, inv_rms)
+                if HAS_WEIGHT:
+                    y = _fmul_rn(y, w)
+                tl.store(row_ro + lane, h_cast)
+                tl.store(row_o + lane, y.to(out_ptr.dtype.element_ty))
+            else:
+                mask = lane < n_cols
+                x = tl.load(row_x + lane, mask=mask, other=0.0).to(tl.float32)
+                r = tl.load(row_r + lane, mask=mask, other=0.0).to(tl.float32)
+                if HAS_WEIGHT:  # noqa: SIM108 — Triton AST requires statement-level constexpr branch
+                    w = tl.load(w_ptr + lane, mask=mask, other=0.0).to(tl.float32)
+                else:
+                    w = x
+                h_cast = _fadd_rn(x, r).to(res_dt)
+                h = h_cast.to(tl.float32)
+                acc = tl.where(mask, _fmul_rn(h, h), -0.0)
+                sq_sum = tl.reduce(acc, axis=0, combine_fn=_fadd_rn)
+                mean_sq = _fdiv_rn(sq_sum, n_cols_f32)
+                inv_rms = _fdiv_rn(1.0, _fsqrt_rn(_fadd_rn(mean_sq, eps)))
+                y = _fmul_rn(h, inv_rms)
+                if HAS_WEIGHT:
+                    y = _fmul_rn(y, w)
+                tl.store(row_ro + lane, h_cast, mask=mask)
+                tl.store(row_o + lane, y.to(out_ptr.dtype.element_ty), mask=mask)
         elif N_CHUNKS <= 20:
             acc = tl.full([CHUNK_W], -0.0, dtype=tl.float32)
-            h0_0, h0_1, h0_2, h0_3, acc = _fused_quad_p1(row_x, row_r, row_ro, lane, n_cols, acc, 0, CHUNK_W, N_CHUNKS)
-            h1_0, h1_1, h1_2, h1_3, acc = _fused_quad_p1(row_x, row_r, row_ro, lane, n_cols, acc, 4, CHUNK_W, N_CHUNKS)
-            h2_0, h2_1, h2_2, h2_3, acc = _fused_quad_p1(row_x, row_r, row_ro, lane, n_cols, acc, 8, CHUNK_W, N_CHUNKS)
-            h3_0, h3_1, h3_2, h3_3, acc = _fused_quad_p1(row_x, row_r, row_ro, lane, n_cols, acc, 12, CHUNK_W, N_CHUNKS)
-            h4_0, h4_1, h4_2, h4_3, acc = _fused_quad_p1(row_x, row_r, row_ro, lane, n_cols, acc, 16, CHUNK_W, N_CHUNKS)
+            h0_0, h0_1, h0_2, h0_3, acc = _fused_load_quad_p1(row_x, row_r, res_dt, lane, n_cols, acc, 0, CHUNK_W, N_CHUNKS, N_EXACT)
+            h1_0, h1_1, h1_2, h1_3, acc = _fused_load_quad_p1(row_x, row_r, res_dt, lane, n_cols, acc, 4, CHUNK_W, N_CHUNKS, N_EXACT)
+            h2_0, h2_1, h2_2, h2_3, acc = _fused_load_quad_p1(row_x, row_r, res_dt, lane, n_cols, acc, 8, CHUNK_W, N_CHUNKS, N_EXACT)
+            h3_0, h3_1, h3_2, h3_3, acc = _fused_load_quad_p1(row_x, row_r, res_dt, lane, n_cols, acc, 12, CHUNK_W, N_CHUNKS, N_EXACT)
+            h4_0, h4_1, h4_2, h4_3, acc = _fused_load_quad_p1(row_x, row_r, res_dt, lane, n_cols, acc, 16, CHUNK_W, N_CHUNKS, N_EXACT)
             sq_sum = tl.reduce(acc, axis=0, combine_fn=_fadd_rn)
             mean_sq = _fdiv_rn(sq_sum, n_cols_f32)
             inv_rms = _fdiv_rn(1.0, _fsqrt_rn(_fadd_rn(mean_sq, eps)))
-            _rms_quad_p2(row_o, w_ptr, lane, n_cols, h0_0, h0_1, h0_2, h0_3, inv_rms, 0, CHUNK_W, N_CHUNKS, HAS_WEIGHT)
-            _rms_quad_p2(row_o, w_ptr, lane, n_cols, h1_0, h1_1, h1_2, h1_3, inv_rms, 4, CHUNK_W, N_CHUNKS, HAS_WEIGHT)
-            _rms_quad_p2(row_o, w_ptr, lane, n_cols, h2_0, h2_1, h2_2, h2_3, inv_rms, 8, CHUNK_W, N_CHUNKS, HAS_WEIGHT)
-            _rms_quad_p2(row_o, w_ptr, lane, n_cols, h3_0, h3_1, h3_2, h3_3, inv_rms, 12, CHUNK_W, N_CHUNKS, HAS_WEIGHT)
-            _rms_quad_p2(row_o, w_ptr, lane, n_cols, h4_0, h4_1, h4_2, h4_3, inv_rms, 16, CHUNK_W, N_CHUNKS, HAS_WEIGHT)
+            w0_0, w0_1, w0_2, w0_3 = _load_w_quad(w_ptr, lane, n_cols, acc, 0, CHUNK_W, N_CHUNKS, HAS_WEIGHT, N_EXACT)
+            w1_0, w1_1, w1_2, w1_3 = _load_w_quad(w_ptr, lane, n_cols, acc, 4, CHUNK_W, N_CHUNKS, HAS_WEIGHT, N_EXACT)
+            w2_0, w2_1, w2_2, w2_3 = _load_w_quad(w_ptr, lane, n_cols, acc, 8, CHUNK_W, N_CHUNKS, HAS_WEIGHT, N_EXACT)
+            w3_0, w3_1, w3_2, w3_3 = _load_w_quad(w_ptr, lane, n_cols, acc, 12, CHUNK_W, N_CHUNKS, HAS_WEIGHT, N_EXACT)
+            w4_0, w4_1, w4_2, w4_3 = _load_w_quad(w_ptr, lane, n_cols, acc, 16, CHUNK_W, N_CHUNKS, HAS_WEIGHT, N_EXACT)
+            _fused_store_quad_p2(row_ro, row_o, lane, n_cols, h0_0, h0_1, h0_2, h0_3, w0_0, w0_1, w0_2, w0_3, inv_rms, 0, CHUNK_W, N_CHUNKS, HAS_WEIGHT, N_EXACT)
+            _fused_store_quad_p2(row_ro, row_o, lane, n_cols, h1_0, h1_1, h1_2, h1_3, w1_0, w1_1, w1_2, w1_3, inv_rms, 4, CHUNK_W, N_CHUNKS, HAS_WEIGHT, N_EXACT)
+            _fused_store_quad_p2(row_ro, row_o, lane, n_cols, h2_0, h2_1, h2_2, h2_3, w2_0, w2_1, w2_2, w2_3, inv_rms, 8, CHUNK_W, N_CHUNKS, HAS_WEIGHT, N_EXACT)
+            _fused_store_quad_p2(row_ro, row_o, lane, n_cols, h3_0, h3_1, h3_2, h3_3, w3_0, w3_1, w3_2, w3_3, inv_rms, 12, CHUNK_W, N_CHUNKS, HAS_WEIGHT, N_EXACT)
+            _fused_store_quad_p2(row_ro, row_o, lane, n_cols, h4_0, h4_1, h4_2, h4_3, w4_0, w4_1, w4_2, w4_3, inv_rms, 16, CHUNK_W, N_CHUNKS, HAS_WEIGHT, N_EXACT)
         else:
             acc = tl.full([CHUNK_W], -0.0, dtype=tl.float32)
             for c in range(N_CHUNKS):
@@ -752,7 +922,7 @@ if HAS_TRITON:
                 mask = offs < n_cols
                 x = tl.load(row_x + offs, mask=mask, other=0.0).to(tl.float32)
                 r = tl.load(row_r + offs, mask=mask, other=0.0).to(tl.float32)
-                h_cast = _fadd_rn(x, r).to(res_out_ptr.dtype.element_ty)
+                h_cast = _fadd_rn(x, r).to(res_dt)
                 tl.store(row_ro + offs, h_cast, mask=mask, cache_modifier=".wb")
                 h = h_cast.to(tl.float32)
                 acc = _fadd_rn(acc, tl.where(mask, _fmul_rn(h, h), -0.0))
@@ -894,6 +1064,7 @@ def _launch_rmsnorm_cuda(
     eps_val: float,
 ) -> None:
     chunk_w, nw, n_chunks = _rmsnorm_chunk_params(D)
+    n_exact = bool(D == n_chunks * chunk_w)
     has_w = w_1d is not None
     w_arg = w_1d if has_w else x_in
     assert w_arg is not None
@@ -914,9 +1085,10 @@ def _launch_rmsnorm_cuda(
         chunk_w,
         n_chunks,
         has_w,
+        n_exact,
         nw,
     )
-    args_tuple = (x_in, w_arg, out_buf, sxb0, sxb1, so, b1, D, eps_val, chunk_w, n_chunks, has_w)
+    args_tuple = (x_in, w_arg, out_buf, sxb0, sxb1, so, b1, D, eps_val, chunk_w, n_chunks, has_w, n_exact)
     if _try_fast_launch(_RED_CK_CACHE, ck_key, b0, b1, 1, stream_id, aligned, args_tuple):
         return
 
@@ -933,6 +1105,7 @@ def _launch_rmsnorm_cuda(
         CHUNK_W=chunk_w,
         N_CHUNKS=n_chunks,
         HAS_WEIGHT=has_w,
+        N_EXACT=n_exact,
         num_warps=nw,
     )
     _cache_fast_launcher(_RED_CK_CACHE, ck_key, ck, _is_stream_capturing(), aligned=aligned)
@@ -1324,6 +1497,7 @@ def batch_invariant_fused_add_rmsnorm(
         res_out_2d = torch.empty((B, D), dtype=r_2d.dtype, device=r_2d.device)
     if B > 0 and D > 0:
         chunk_w, nw, n_chunks = _rmsnorm_chunk_params(D)
+        n_exact = bool(D == n_chunks * chunk_w)
         has_w = w_1d is not None
         w_arg = w_1d if has_w else x_2d
         assert w_arg is not None
@@ -1359,6 +1533,7 @@ def batch_invariant_fused_add_rmsnorm(
             chunk_w,
             n_chunks,
             has_w,
+            n_exact,
             nw,
         )
         args_tuple = (
@@ -1376,6 +1551,7 @@ def batch_invariant_fused_add_rmsnorm(
             chunk_w,
             n_chunks,
             has_w,
+            n_exact,
         )
         if not _try_fast_launch(_RED_CK_CACHE, ck_key, B, 1, 1, stream_id, aligned, args_tuple):
             ck = _fused_add_rmsnorm_kernel[(B,)](
@@ -1393,6 +1569,7 @@ def batch_invariant_fused_add_rmsnorm(
                 CHUNK_W=chunk_w,
                 N_CHUNKS=n_chunks,
                 HAS_WEIGHT=has_w,
+                N_EXACT=n_exact,
                 num_warps=nw,
             )
             _cache_fast_launcher(_RED_CK_CACHE, ck_key, ck, _is_stream_capturing(), aligned=aligned)
@@ -1401,6 +1578,121 @@ def batch_invariant_fused_add_rmsnorm(
     ret_r = residual_out if use_in_res else (res_out_2d if is_2d_row_contig else res_out_2d.reshape(orig_shape))
     assert ret_o is not None and ret_r is not None
     return ret_o, ret_r
+
+
+def batch_invariant_fused_qk_rmsnorm(
+    qkv: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    q_size: int,
+    kv_size: int,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Single-launch canonical `.rn` per-head Q+K RMSNorm over packed `qkv` (`[..., >= q_size + kv_size]`).
+
+    Returns contiguous `(q_out, k_out)` of shapes `(*qkv.shape[:-1], q_size)` and
+    `(*qkv.shape[:-1], kv_size)` matching two separate `batch_invariant_rmsnorm` calls to 0 bits.
+    """
+    head_dim = int(q_weight.numel())
+    q_sz = int(q_size)
+    kv_sz = int(kv_size)
+    assert k_weight.numel() == head_dim, f"k_weight={k_weight.numel()} != q_weight={head_dim}"
+    assert head_dim > 0 and q_sz % head_dim == 0 and kv_sz % head_dim == 0
+    assert qkv.shape[-1] >= q_sz + kv_sz
+    eps_val = float(eps)
+    prefix = qkv.shape[:-1]
+    h_q = q_sz // head_dim
+    h_kv = kv_sz // head_dim
+
+    if (
+        not qkv.is_cuda
+        or not HAS_TRITON
+        or (h_q + h_kv) > 65535
+        or (torch.is_grad_enabled() and (qkv.requires_grad or q_weight.requires_grad or k_weight.requires_grad))
+    ):
+        q_raw = qkv[..., :q_sz].reshape(*prefix, h_q, head_dim)
+        k_raw = qkv[..., q_sz : q_sz + kv_sz].reshape(*prefix, h_kv, head_dim)
+        q_normed = batch_invariant_rmsnorm(q_raw, (head_dim,), q_weight, eps_val).reshape(*prefix, q_sz)
+        k_normed = batch_invariant_rmsnorm(k_raw, (head_dim,), k_weight, eps_val).reshape(*prefix, kv_sz)
+        return q_normed.contiguous(), k_normed.contiguous()
+
+    n_rows = math.prod(prefix)
+    total_cols = qkv.shape[-1]
+    qkv_2d = _as_row_contig_2d(qkv, n_rows, total_cols)
+    qw_1d = _as_contig_1d(q_weight, head_dim)
+    kw_1d = _as_contig_1d(k_weight, head_dim)
+    q_out_2d = torch.empty((n_rows, q_sz), dtype=qkv.dtype, device=qkv.device)
+    k_out_2d = torch.empty((n_rows, kv_sz), dtype=qkv.dtype, device=qkv.device)
+
+    if n_rows > 0 and (h_q + h_kv) > 0:
+        chunk_w, nw, n_chunks = _rmsnorm_chunk_params(head_dim)
+        n_exact = bool(head_dim == n_chunks * chunk_w)
+        sqkv = qkv_2d.stride(0)
+        dev_idx = qkv_2d.device.index if qkv_2d.device.index is not None else torch.cuda.current_device()
+        stream_id = _get_raw_stream(dev_idx)
+        aligned = (
+            (
+                qkv_2d.data_ptr()
+                | qw_1d.data_ptr()
+                | kw_1d.data_ptr()
+                | q_out_2d.data_ptr()
+                | k_out_2d.data_ptr()
+            )
+            & 15
+        ) == 0
+        ck_key = (
+            "fused_qk_rmsnorm",
+            dev_idx,
+            qkv_2d.dtype,
+            qw_1d.dtype,
+            kw_1d.dtype,
+            _int_spec(sqkv),
+            _int_spec(head_dim),
+            h_q,
+            h_kv,
+            chunk_w,
+            n_chunks,
+            n_exact,
+            nw,
+        )
+        args_tuple = (
+            qkv_2d,
+            qw_1d,
+            kw_1d,
+            q_out_2d,
+            k_out_2d,
+            sqkv,
+            head_dim,
+            eps_val,
+            h_q,
+            h_kv,
+            chunk_w,
+            n_chunks,
+            n_exact,
+        )
+        if not _try_fast_launch(_RED_CK_CACHE, ck_key, n_rows, h_q + h_kv, 1, stream_id, aligned, args_tuple):
+            ck = _fused_qk_rmsnorm_kernel[(n_rows, h_q + h_kv)](
+                qkv_2d,
+                qw_1d,
+                kw_1d,
+                q_out_2d,
+                k_out_2d,
+                sqkv,
+                head_dim,
+                eps_val,
+                H_Q=h_q,
+                H_KV=h_kv,
+                CHUNK_W=chunk_w,
+                N_CHUNKS=n_chunks,
+                N_EXACT=n_exact,
+                num_warps=nw,
+            )
+            _cache_fast_launcher(_RED_CK_CACHE, ck_key, ck, _is_stream_capturing(), aligned=aligned)
+
+    if len(prefix) == 1:
+        return q_out_2d, k_out_2d
+    return q_out_2d.view(*prefix, q_sz), k_out_2d.view(*prefix, kv_sz)
 
 
 def _swiglu_forward_2d(
@@ -1518,6 +1810,7 @@ def batch_invariant_swiglu(
 
 __all__ = [
     "batch_invariant_fused_add_rmsnorm",
+    "batch_invariant_fused_qk_rmsnorm",
     "batch_invariant_log_softmax",
     "batch_invariant_mean",
     "batch_invariant_rmsnorm",
