@@ -631,6 +631,7 @@ if HAS_TRITON:
         T_kv,
         D_h,
         scaling,
+        window,
         q_sb, q_sh, q_ss,
         k_sb, k_sh, k_st,
         v_sb, v_sh, v_st,
@@ -642,12 +643,17 @@ if HAS_TRITON:
         HAS_MASK: tl.constexpr,
         HAS_SINKS: tl.constexpr,
         IS_CAUSAL: tl.constexpr,
+        HAS_SLIDING: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ):
         """
         Fused single-pass canonical `.rn` GQA with optional `position_bias`, `attention_mask`,
-        causal masking (`IS_CAUSAL`), and `sinks` (`Inkling2LoopAttention`). Uses
-        `tl.reduce(..., _fadd_rn)` + `_exp_f32` + `_fdiv_rn` for 0-bit `B`/`S` invariance
+        causal masking (`IS_CAUSAL`), sliding-window masking (`HAS_SLIDING`), and `sinks`
+        (`Inkling2LoopAttention`). Keys are folded one at a time in key order and masked keys are
+        skipped exactly, so the result is the same chain over the visible keys at any `T_kv`.
+        `HAS_SLIDING` keeps key `t` iff `t > q_pos - window` (HF `sliding_window_overlay`) and is
+        independent of `IS_CAUSAL`, so it also applies to `S == 1` cached decode.
+        Uses `tl.reduce(..., _fadd_rn)` + `_exp_f32` + `_fdiv_rn` for 0-bit `B`/`S` invariance
         and `H100 == B200` `SHA-256` identity.
         """
         pid_bh = tl.program_id(0)
@@ -690,6 +696,8 @@ if HAS_TRITON:
         for t in range(T_kv):
             t64 = t.to(tl.int64)
             valid_t = (t64 <= q_causal_pos) if IS_CAUSAL else (t64 >= 0)
+            if HAS_SLIDING:
+                valid_t = valid_t & (t64 > q_causal_pos - window)
             m_val = f_zero
             if HAS_MASK:
                 m_val = tl.load(am_base + t64 * am_st).to(tl.float32)
@@ -1213,9 +1221,7 @@ def batch_invariant_hf_attention_forward(
         and HAS_TRITON
         and not any_need_grad
         and (dropout == 0.0 or not module.training)
-        and sliding_window is None
         and (sinks is not None or position_bias is not None or attention_mask is not None)
-        and T_kv <= 2048
         and D_h <= 256
         and (position_bias is None or (position_bias.ndim == 4 and position_bias.shape[-1] >= T_kv))
         and (
@@ -1230,6 +1236,8 @@ def batch_invariant_hf_attention_forward(
         has_pb = position_bias is not None
         has_mask = attention_mask is not None
         has_sinks = sinks is not None
+        has_sliding = sliding_window is not None
+        window_i = int(sliding_window) if has_sliding else 0
         pb_c = position_bias[:, :, :, :T_kv] if has_pb else q_c
         am_c = attention_mask[:, :, :, :T_kv] if has_mask else q_c
         if has_sinks:
@@ -1268,25 +1276,26 @@ def batch_invariant_hf_attention_forward(
             g0 = B * H_q
             ck_key = (
                 "sinks_gqa", dev_idx, q_c.dtype, k_c.dtype, v_c.dtype, pb_c.dtype, am_c.dtype, sk_c.dtype,
-                H_q, H_kv, D_h, has_pb, has_mask, has_sinks, use_implicit_causal, block_d,
+                H_q, H_kv, D_h, has_pb, has_mask, has_sinks, use_implicit_causal, has_sliding, block_d,
+                _int_spec(S), _int_spec(T_kv), _int_spec(window_i),
             )
             args = (
                 q_c, k_c, v_c, pb_c, am_c, sk_c, attn_out,
-                B, H_q, H_kv, S, T_kv, D_h, scale_f,
+                B, H_q, H_kv, S, T_kv, D_h, scale_f, window_i,
                 q_sb, q_sh, q_ss, k_sb, k_sh, k_st, v_sb, v_sh, v_st,
                 pb_sb, pb_sh, pb_ss, pb_st, am_sb, am_sh, am_ss, am_st,
                 sk_sb, sk_sh, sk_ss, o_sb, o_ss, o_sh,
-                has_pb, has_mask, has_sinks, use_implicit_causal, block_d,
+                has_pb, has_mask, has_sinks, use_implicit_causal, has_sliding, block_d,
             )
             if not _try_fast_launch(_HYB_CK_CACHE, ck_key, g0, S, 1, stream_id, aligned, args):
                 ck = _canonical_sinks_gqa_kernel[(g0, S)](
                     q_c, k_c, v_c, pb_c, am_c, sk_c, attn_out,
-                    B, H_q, H_kv, S, T_kv, D_h, scale_f,
+                    B, H_q, H_kv, S, T_kv, D_h, scale_f, window_i,
                     q_sb, q_sh, q_ss, k_sb, k_sh, k_st, v_sb, v_sh, v_st,
                     pb_sb, pb_sh, pb_ss, pb_st, am_sb, am_sh, am_ss, am_st,
                     sk_sb, sk_sh, sk_ss, o_sb, o_ss, o_sh,
                     HAS_PB=has_pb, HAS_MASK=has_mask, HAS_SINKS=has_sinks,
-                    IS_CAUSAL=use_implicit_causal, BLOCK_D=block_d, num_warps=4,
+                    IS_CAUSAL=use_implicit_causal, HAS_SLIDING=has_sliding, BLOCK_D=block_d, num_warps=4,
                 )
                 _cache_fast_launcher(_HYB_CK_CACHE, ck_key, ck, capturing, aligned=aligned)
         return attn_out, None
@@ -1580,8 +1589,40 @@ def _bi_short_conv_forward(
         seq_len=seq_len,
         state_idx=self_mod.conv_idx,
     )
-    out = (conv_out.transpose(1, 2) + residual) / self_mod._fio_denom
+    # Divide by an fp32 device tensor, not a Python scalar: CUDA `tensor / scalar` multiplies by a
+    # precomputed reciprocal, which can differ in the last fp32 bit from the correctly rounded
+    # `_fdiv_rn` in the 1-token decode kernel and flip bf16 ties between prefill and decode.
+    denom_t = torch.full((), self_mod._fio_denom, dtype=torch.float32, device=residual.device)
+    out = torch.div(conv_out.transpose(1, 2) + residual, denom_t)
     return out.to(dtype=input_dtype)
+
+
+def _canonical_l2_norm_last_dim(x_f32: torch.Tensor) -> torch.Tensor:
+    """`sqrt(sum(x^2, -1, keepdim=True))` as a fixed pairwise `(2i, 2i+1)` tree of elementwise fp32 ops.
+
+    `torch.linalg.vector_norm` picks its reduction schedule from the tensor's shape, so the same row
+    can round differently in a 1-token decode call and a 49-token prefill call. Elementwise IEEE ops
+    in a fixed tree give the same bits for a row no matter how many rows are reduced alongside it.
+    """
+    sq = x_f32 * x_f32
+    d = sq.shape[-1]
+    width = 1 << max(d - 1, 0).bit_length()
+    if width != d:
+        sq = F.pad(sq, (0, width - d))
+    while sq.shape[-1] > 1:
+        sq = sq[..., 0::2] + sq[..., 1::2]
+    return torch.sqrt(sq)
+
+
+def _bi_l2clip_forward(self_mod: nn.Module, hidden_states: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+    """`Inkling2LoopL2Clip` / `Inkling2LoopScaledL2Clip` with a canonical head-vector norm (HF semantics otherwise)."""
+    input_dtype = hidden_states.dtype
+    h = hidden_states.float()
+    scale = getattr(self_mod, "scale", None)
+    if scale is not None:
+        h = h * scale.float()
+    norm = _canonical_l2_norm_last_dim(h)
+    return (h * (self_mod.threshold / (norm + 1e-6)).clamp(max=1.0)).to(input_dtype)
 
 
 def _bi_rmsnorm_1arg_forward(self_mod: nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -1732,6 +1773,10 @@ def _patch_inkling_short_conv(mod: nn.Module) -> bool:
     return _bind_hybrid_forward(mod, _bi_short_conv_forward)
 
 
+def _patch_inkling_l2clip(mod: nn.Module) -> bool:
+    return _bind_hybrid_forward(mod, _bi_l2clip_forward)
+
+
 def _patch_inkling_rmsnorm(mod: nn.Module, *, weighted: bool) -> bool:
     if getattr(mod, "_fio_hybrid_patched", False):
         return False
@@ -1771,7 +1816,8 @@ def patch_hf_hybrid_modules(model: nn.Module) -> dict[str, int]:
     Patch hybrid sequence modules & attention interfaces on a HuggingFace model in-place:
       - `Inkling-2-Mini`: `Inkling2LoopShortConvolution` / `Inkling2ShortConvolution` (`sconv`),
         `Inkling2LoopDynamicShortConvolution` / `Inkling2DynamicShortConvolution`,
-        `Inkling2*RMSNorm` (weighted & unweighted), and `Inkling2*AttentionResidual`
+        `Inkling2*RMSNorm` (weighted & unweighted), `Inkling2*L2Clip` / `Inkling2*ScaledL2Clip`
+        (canonical head-vector norm), and `Inkling2*AttentionResidual`
         (block & message attention residuals)
       - `Qwen/Qwen3.5-9B`: `Qwen3_5GatedDeltaNet` / `Qwen3_5MoeGatedDeltaNet` (canonical `conv1d`
         + unified `GatedDeltaNet` chain)
@@ -1785,6 +1831,7 @@ def patch_hf_hybrid_modules(model: nn.Module) -> dict[str, int]:
     patched_gdn = 0
     patched_rmsnorm = 0
     patched_attn_res = 0
+    patched_l2clip = 0
     patched_attn_configs = 0
 
     try:
@@ -1815,6 +1862,9 @@ def patch_hf_hybrid_modules(model: nn.Module) -> dict[str, int]:
         elif cls_name in ("Inkling2LoopUnweightedRMSNorm", "Inkling2UnweightedRMSNorm"):
             if _patch_inkling_rmsnorm(mod, weighted=False):
                 patched_rmsnorm += 1
+        elif cls_name in ("Inkling2LoopL2Clip", "Inkling2L2Clip", "Inkling2LoopScaledL2Clip", "Inkling2ScaledL2Clip"):
+            if _patch_inkling_l2clip(mod):
+                patched_l2clip += 1
         elif cls_name in ("Inkling2LoopBlockAttentionResidual", "Inkling2BlockAttentionResidual"):
             if _patch_inkling_attn_res(mod, is_message=False):
                 patched_attn_res += 1
@@ -1833,6 +1883,7 @@ def patch_hf_hybrid_modules(model: nn.Module) -> dict[str, int]:
         "patched_gated_deltanet": patched_gdn,
         "patched_rmsnorm": patched_rmsnorm,
         "patched_attn_res": patched_attn_res,
+        "patched_l2_clip": patched_l2clip,
         "patched_attention_configs": patched_attn_configs,
     }
 

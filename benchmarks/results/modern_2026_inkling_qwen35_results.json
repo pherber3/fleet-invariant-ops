@@ -64,6 +64,7 @@
           "patched_gated_deltanet": 0,
           "patched_rmsnorm": 179,
           "patched_attn_res": 49,
+          "patched_l2_clip": 72,
           "patched_attention_configs": 1
         }
       },
@@ -125,20 +126,20 @@
           "fixed_B8_decode_moe_cotraffic_bf16_flips": 0,
           "fixed_B8_cotraffic_gen_match": true,
           "prefill_forward_ms_by_B": {
-            "1": 164.581,
-            "4": 167.82,
-            "8": 168.166,
-            "16": 168.547,
-            "32": 167.848
+            "1": 168.239,
+            "4": 166.148,
+            "8": 166.055,
+            "16": 170.155,
+            "32": 169.683
           },
           "decode_24tok_s_by_B": {
-            "B1_24tok_s": 4.0331,
-            "B4_24tok_s": 4.0196,
-            "B8_24tok_s": 4.0075,
-            "B16_24tok_s": 4.2024
+            "B1_24tok_s": 4.3702,
+            "B4_24tok_s": 4.8535,
+            "B8_24tok_s": 4.6796,
+            "B16_24tok_s": 5.5137
           },
-          "multi_batch_serve_wall_s": 16.2626,
-          "multi_batch_output_tok_per_s": 42.8,
+          "multi_batch_serve_wall_s": 19.417,
+          "multi_batch_output_tok_per_s": 35.84,
           "unique_feynman_completions_across_4_regimes": 2,
           "sample_feynman_completion": "\n\nStudy for the NCEA Level 2 Physics Exam. Use flashcards and multiple choice questions, each with hints"
         },
@@ -199,27 +200,27 @@
           "fixed_B8_decode_moe_cotraffic_bf16_flips": 0,
           "fixed_B8_cotraffic_gen_match": true,
           "prefill_forward_ms_by_B": {
-            "1": 223.913,
-            "4": 223.05,
-            "8": 223.531,
-            "16": 222.149,
-            "32": 220.789
+            "1": 255.424,
+            "4": 259.229,
+            "8": 267.541,
+            "16": 253.063,
+            "32": 252.783
           },
           "decode_24tok_s_by_B": {
-            "B1_24tok_s": 5.4537,
-            "B4_24tok_s": 5.4314,
-            "B8_24tok_s": 5.4346,
-            "B16_24tok_s": 5.4458
+            "B1_24tok_s": 5.8503,
+            "B4_24tok_s": 6.2258,
+            "B8_24tok_s": 6.433,
+            "B16_24tok_s": 6.0895
           },
-          "multi_batch_serve_wall_s": 21.7655,
-          "multi_batch_output_tok_per_s": 31.98,
+          "multi_batch_serve_wall_s": 24.5985,
+          "multi_batch_output_tok_per_s": 28.29,
           "unique_feynman_completions_across_4_regimes": 2,
           "sample_feynman_completion": "\n\nStudy for the NCEA Level 2 Physics Exam. Use flashcards and multiple choice questions, each with hints"
         },
         "ours": {
-          "solo_logits_bf16_sha256": "480488e34d922170ba25f61132e3fb7bd663e2144567d062a87af9694e248126",
-          "solo_lp32_sha256": "040b885b7fd1137a2097b9beee87a95a1e1fab79bf09304408877fa3c3994127",
-          "decode_24tok_last_logits_bf16_sha256": "88269eb1576c25fc154c8f582e1382ac9917fe0dd3875c95ec61fa7ba4a93485",
+          "solo_logits_bf16_sha256": "03e61ff00bc8ce8adca41197c224b0d7e332797d4c52f5679fa9d1166f5a8107",
+          "solo_lp32_sha256": "55b4c9f109342bd40aad50e4fa86a043b6cb36f102d9bdaa59f3bb19ea9141b7",
+          "decode_24tok_last_logits_bf16_sha256": "da17f922f869193754fdfe30d282a61767d59221be8801e517aa1e303c257c56",
           "generated_token_ids_B1": [
             68014,
             4989,
@@ -273,29 +274,29 @@
           "fixed_B8_decode_moe_cotraffic_bf16_flips": 0,
           "fixed_B8_cotraffic_gen_match": true,
           "prefill_forward_ms_by_B": {
-            "1": 138.078,
-            "4": 136.16,
-            "8": 151.307,
-            "16": 137.079,
-            "32": 155.79
+            "1": 141.354,
+            "4": 143.376,
+            "8": 146.282,
+            "16": 143.551,
+            "32": 139.509
           },
           "decode_24tok_s_by_B": {
-            "B1_24tok_s": 3.0722,
-            "B4_24tok_s": 2.9148,
-            "B8_24tok_s": 2.9761,
-            "B16_24tok_s": 2.8686
+            "B1_24tok_s": 2.7777,
+            "B4_24tok_s": 3.0433,
+            "B8_24tok_s": 3.34,
+            "B16_24tok_s": 3.2306
           },
-          "multi_batch_serve_wall_s": 11.8316,
-          "multi_batch_output_tok_per_s": 58.83,
+          "multi_batch_serve_wall_s": 12.3916,
+          "multi_batch_output_tok_per_s": 56.17,
           "unique_feynman_completions_across_4_regimes": 1,
           "sample_feynman_completion": "\n\nStudy for the NCEA Level 2 Physics Exam. Use flashcards and multiple choice questions, each with hints"
         }
       },
       "summary_ratios": {
-        "ours_speedup_vs_tml_serving": 1.84,
-        "ours_speedup_vs_stock_serving": 1.375,
-        "ours_pct_of_stock_serving": 137.5,
-        "tml_slowdown_vs_stock_serving": 1.338
+        "ours_speedup_vs_tml_serving": 1.986,
+        "ours_speedup_vs_stock_serving": 1.567,
+        "ours_pct_of_stock_serving": 156.7,
+        "tml_slowdown_vs_stock_serving": 1.267
       }
     },
     "qwen3_5_9b": {
@@ -307,6 +308,7 @@
           "patched_gated_deltanet": 24,
           "patched_rmsnorm": 0,
           "patched_attn_res": 0,
+          "patched_l2_clip": 0,
           "patched_attention_configs": 1
         }
       },
@@ -372,20 +374,20 @@
           },
           "total_decode_32tok_batch_flips": 557964,
           "prefill_forward_ms_by_B": {
-            "1": 58.549,
-            "4": 108.403,
-            "8": 105.254,
-            "16": 105.301,
-            "32": 65.806
+            "1": 56.344,
+            "4": 103.159,
+            "8": 106.659,
+            "16": 103.197,
+            "32": 64.932
           },
           "decode_32tok_s_by_B": {
-            "B1_32tok_s": 3.0958,
-            "B4_32tok_s": 2.4671,
-            "B8_32tok_s": 2.3262,
-            "B16_32tok_s": 2.3339
+            "B1_32tok_s": 2.9208,
+            "B4_32tok_s": 2.2611,
+            "B8_32tok_s": 2.3166,
+            "B16_32tok_s": 2.2959
           },
-          "multi_batch_serve_wall_s": 10.223,
-          "multi_batch_output_tok_per_s": 90.78,
+          "multi_batch_serve_wall_s": 9.7943,
+          "multi_batch_output_tok_per_s": 94.75,
           "unique_feynman_completions_across_4_regimes": 1,
           "sample_feynman_completion": "\n\n<think>\n\n</think>\n\n### Who Was Richard Feynman?\n\n**Richard Phillips Feynman** (1918\u20131988)"
         },
@@ -450,20 +452,20 @@
           },
           "total_decode_32tok_batch_flips": 0,
           "prefill_forward_ms_by_B": {
-            "1": 81.879,
-            "4": 77.933,
-            "8": 78.095,
-            "16": 79.697,
-            "32": 89.461
+            "1": 65.09,
+            "4": 64.665,
+            "8": 73.13,
+            "16": 76.203,
+            "32": 88.911
           },
           "decode_32tok_s_by_B": {
-            "B1_32tok_s": 1.8777,
-            "B4_32tok_s": 1.9069,
-            "B8_32tok_s": 1.8787,
-            "B16_32tok_s": 1.885
+            "B1_32tok_s": 1.6476,
+            "B4_32tok_s": 1.6465,
+            "B8_32tok_s": 1.7447,
+            "B16_32tok_s": 1.6693
           },
-          "multi_batch_serve_wall_s": 7.5484,
-          "multi_batch_output_tok_per_s": 122.94,
+          "multi_batch_serve_wall_s": 6.7081,
+          "multi_batch_output_tok_per_s": 138.34,
           "unique_feynman_completions_across_4_regimes": 1,
           "sample_feynman_completion": "\n\n<think>\n\n</think>\n\n### Who Was Richard Feynman?\n\n**Richard Phillips Feynman** (1918\u20131988)"
         },
@@ -528,29 +530,29 @@
           },
           "total_decode_32tok_batch_flips": 0,
           "prefill_forward_ms_by_B": {
-            "1": 33.114,
-            "4": 32.465,
-            "8": 33.488,
-            "16": 41.982,
-            "32": 43.066
+            "1": 35.691,
+            "4": 42.343,
+            "8": 41.97,
+            "16": 40.543,
+            "32": 42.844
           },
           "decode_32tok_s_by_B": {
-            "B1_32tok_s": 1.9198,
-            "B4_32tok_s": 1.2597,
-            "B8_32tok_s": 1.2665,
-            "B16_32tok_s": 1.2605
+            "B1_32tok_s": 1.8786,
+            "B4_32tok_s": 1.1743,
+            "B8_32tok_s": 1.1947,
+            "B16_32tok_s": 1.2278
           },
-          "multi_batch_serve_wall_s": 5.7065,
-          "multi_batch_output_tok_per_s": 162.62,
+          "multi_batch_serve_wall_s": 5.4754,
+          "multi_batch_output_tok_per_s": 169.49,
           "unique_feynman_completions_across_4_regimes": 1,
           "sample_feynman_completion": "\n\n<think>\n\n</think>\n\n### Who Was Richard Feynman?\n\n**Richard Phillips Feynman** (1918\u20131988)"
         }
       },
       "summary_ratios": {
-        "ours_speedup_vs_tml_serving": 1.323,
-        "ours_speedup_vs_stock_serving": 1.791,
-        "ours_pct_of_stock_serving": 179.1,
-        "tml_slowdown_vs_stock_serving": 0.738
+        "ours_speedup_vs_tml_serving": 1.225,
+        "ours_speedup_vs_stock_serving": 1.789,
+        "ours_pct_of_stock_serving": 178.9,
+        "tml_slowdown_vs_stock_serving": 0.685
       }
     }
   },
@@ -583,6 +585,7 @@
           "patched_gated_deltanet": 0,
           "patched_rmsnorm": 179,
           "patched_attn_res": 49,
+          "patched_l2_clip": 72,
           "patched_attention_configs": 1
         }
       },
@@ -644,20 +647,20 @@
           "fixed_B8_decode_moe_cotraffic_bf16_flips": 0,
           "fixed_B8_cotraffic_gen_match": true,
           "prefill_forward_ms_by_B": {
-            "1": 86.354,
-            "4": 89.808,
-            "8": 85.161,
-            "16": 87.067,
-            "32": 88.116
+            "1": 77.567,
+            "4": 80.056,
+            "8": 79.99,
+            "16": 80.417,
+            "32": 80.166
           },
           "decode_24tok_s_by_B": {
-            "B1_24tok_s": 2.0174,
-            "B4_24tok_s": 2.0292,
-            "B8_24tok_s": 2.0905,
-            "B16_24tok_s": 2.2458
+            "B1_24tok_s": 1.914,
+            "B4_24tok_s": 1.9273,
+            "B8_24tok_s": 1.9285,
+            "B16_24tok_s": 2.0377
           },
-          "multi_batch_serve_wall_s": 8.3828,
-          "multi_batch_output_tok_per_s": 83.03,
+          "multi_batch_serve_wall_s": 7.8075,
+          "multi_batch_output_tok_per_s": 89.14,
           "unique_feynman_completions_across_4_regimes": 2,
           "sample_feynman_completion": "\n\nStudy for the NCEA Level 2 Mechanics Test. Use flashcards and multiple choice questions, each with hint"
         },
@@ -718,27 +721,27 @@
           "fixed_B8_decode_moe_cotraffic_bf16_flips": 0,
           "fixed_B8_cotraffic_gen_match": true,
           "prefill_forward_ms_by_B": {
-            "1": 107.491,
-            "4": 103.3,
-            "8": 103.576,
-            "16": 103.586,
-            "32": 103.419
+            "1": 109.532,
+            "4": 105.14,
+            "8": 103.674,
+            "16": 103.984,
+            "32": 103.514
           },
           "decode_24tok_s_by_B": {
-            "B1_24tok_s": 2.7268,
-            "B4_24tok_s": 2.7478,
-            "B8_24tok_s": 2.7869,
-            "B16_24tok_s": 2.6612
+            "B1_24tok_s": 2.5356,
+            "B4_24tok_s": 2.6152,
+            "B8_24tok_s": 2.5996,
+            "B16_24tok_s": 2.5935
           },
-          "multi_batch_serve_wall_s": 10.9228,
-          "multi_batch_output_tok_per_s": 63.72,
+          "multi_batch_serve_wall_s": 10.3439,
+          "multi_batch_output_tok_per_s": 67.29,
           "unique_feynman_completions_across_4_regimes": 2,
           "sample_feynman_completion": "\n\nStudy for the NCEA Level 2 Physics Exam. Use flashcards and multiple choice questions, each with hints"
         },
         "ours": {
-          "solo_logits_bf16_sha256": "480488e34d922170ba25f61132e3fb7bd663e2144567d062a87af9694e248126",
-          "solo_lp32_sha256": "040b885b7fd1137a2097b9beee87a95a1e1fab79bf09304408877fa3c3994127",
-          "decode_24tok_last_logits_bf16_sha256": "88269eb1576c25fc154c8f582e1382ac9917fe0dd3875c95ec61fa7ba4a93485",
+          "solo_logits_bf16_sha256": "03e61ff00bc8ce8adca41197c224b0d7e332797d4c52f5679fa9d1166f5a8107",
+          "solo_lp32_sha256": "55b4c9f109342bd40aad50e4fa86a043b6cb36f102d9bdaa59f3bb19ea9141b7",
+          "decode_24tok_last_logits_bf16_sha256": "da17f922f869193754fdfe30d282a61767d59221be8801e517aa1e303c257c56",
           "generated_token_ids_B1": [
             68014,
             4989,
@@ -792,29 +795,76 @@
           "fixed_B8_decode_moe_cotraffic_bf16_flips": 0,
           "fixed_B8_cotraffic_gen_match": true,
           "prefill_forward_ms_by_B": {
-            "1": 69.068,
-            "4": 66.722,
-            "8": 68.488,
-            "16": 66.04,
-            "32": 72.505
+            "1": 68.118,
+            "4": 77.978,
+            "8": 73.082,
+            "16": 75.921,
+            "32": 73.624
           },
           "decode_24tok_s_by_B": {
-            "B1_24tok_s": 1.5261,
-            "B4_24tok_s": 1.3995,
-            "B8_24tok_s": 1.4282,
-            "B16_24tok_s": 1.412
+            "B1_24tok_s": 1.3251,
+            "B4_24tok_s": 1.4237,
+            "B8_24tok_s": 1.4327,
+            "B16_24tok_s": 1.4391
           },
-          "multi_batch_serve_wall_s": 5.7658,
-          "multi_batch_output_tok_per_s": 120.71,
+          "multi_batch_serve_wall_s": 5.6206,
+          "multi_batch_output_tok_per_s": 123.83,
           "unique_feynman_completions_across_4_regimes": 1,
           "sample_feynman_completion": "\n\nStudy for the NCEA Level 2 Physics Exam. Use flashcards and multiple choice questions, each with hints"
         }
       },
       "summary_ratios": {
-        "ours_speedup_vs_tml_serving": 1.894,
-        "ours_speedup_vs_stock_serving": 1.454,
-        "ours_pct_of_stock_serving": 145.4,
-        "tml_slowdown_vs_stock_serving": 1.303
+        "ours_speedup_vs_tml_serving": 1.84,
+        "ours_speedup_vs_stock_serving": 1.389,
+        "ours_pct_of_stock_serving": 138.9,
+        "tml_slowdown_vs_stock_serving": 1.325
+      },
+      "rl_h100_decode_to_b200_prefill": {
+        "stock": {
+          "sampler": "NVIDIA H100 (sm_90, T=1 autoregressive decode with KV cache)",
+          "trainer": "NVIDIA B200 (sm_100a, T=L_p+N_gen single-pass prefill)",
+          "n_gen": 256,
+          "total_logprobs_hashed": 51214848,
+          "full_fp32_sha256_identical": false,
+          "h100_decode_sha256": "dfdea0a79b4815dd10f0cdb8aedea2f60ba90407ddf6d26767a0c471ed6e573e",
+          "b200_prefill_sha256": "991ce9da6c3bbcb783391b56bbe850e710b38a3f6a01809bb2813a322f4fc779",
+          "chosen_token_fp32_bit_flips": 252,
+          "argmax_token_mismatches": 6,
+          "slice_fp32_bit_flips": 6401853,
+          "slice_total_elements": 6401856,
+          "mean_kl_sampler_trainer": 0.005382442846894264,
+          "max_kl_sampler_trainer": 0.09114854782819748
+        },
+        "tml": {
+          "sampler": "NVIDIA H100 (sm_90, T=1 autoregressive decode with KV cache)",
+          "trainer": "NVIDIA B200 (sm_100a, T=L_p+N_gen single-pass prefill)",
+          "n_gen": 256,
+          "total_logprobs_hashed": 51214848,
+          "full_fp32_sha256_identical": false,
+          "h100_decode_sha256": "6179dee34ac685c3e8b40151048d96b72ce8ce7f5302c846d371fa754424ec2b",
+          "b200_prefill_sha256": "eb357f2ddb7c1941befd997cc70d0ea223ca8ed4b341a11a8164006bd1751dfb",
+          "chosen_token_fp32_bit_flips": 253,
+          "argmax_token_mismatches": 4,
+          "slice_fp32_bit_flips": 6401852,
+          "slice_total_elements": 6401856,
+          "mean_kl_sampler_trainer": 0.004788695368915796,
+          "max_kl_sampler_trainer": 0.04529334977269173
+        },
+        "ours": {
+          "sampler": "NVIDIA H100 (sm_90, T=1 autoregressive decode with KV cache)",
+          "trainer": "NVIDIA B200 (sm_100a, T=L_p+N_gen single-pass prefill)",
+          "n_gen": 256,
+          "total_logprobs_hashed": 51214848,
+          "full_fp32_sha256_identical": true,
+          "h100_decode_sha256": "e18e73e47208312b00051b8bf585c18ba003e71b363ace214c5dfe086779d593",
+          "b200_prefill_sha256": "e18e73e47208312b00051b8bf585c18ba003e71b363ace214c5dfe086779d593",
+          "chosen_token_fp32_bit_flips": 0,
+          "argmax_token_mismatches": 0,
+          "slice_fp32_bit_flips": 0,
+          "slice_total_elements": 6401856,
+          "mean_kl_sampler_trainer": 0.0,
+          "max_kl_sampler_trainer": 0.0
+        }
       }
     },
     "qwen3_5_9b": {
@@ -826,6 +876,7 @@
           "patched_gated_deltanet": 24,
           "patched_rmsnorm": 0,
           "patched_attn_res": 0,
+          "patched_l2_clip": 0,
           "patched_attention_configs": 1
         }
       },
@@ -891,20 +942,20 @@
           },
           "total_decode_32tok_batch_flips": 585534,
           "prefill_forward_ms_by_B": {
-            "1": 26.019,
-            "4": 46.523,
-            "8": 43.38,
-            "16": 47.502,
-            "32": 46.739
+            "1": 23.749,
+            "4": 46.235,
+            "8": 43.882,
+            "16": 50.274,
+            "32": 46.329
           },
           "decode_32tok_s_by_B": {
-            "B1_32tok_s": 1.3606,
-            "B4_32tok_s": 1.0463,
-            "B8_32tok_s": 1.0413,
-            "B16_32tok_s": 1.0579
+            "B1_32tok_s": 1.446,
+            "B4_32tok_s": 1.1302,
+            "B8_32tok_s": 1.119,
+            "B16_32tok_s": 1.1503
           },
-          "multi_batch_serve_wall_s": 4.5061,
-          "multi_batch_output_tok_per_s": 205.94,
+          "multi_batch_serve_wall_s": 4.8454,
+          "multi_batch_output_tok_per_s": 191.52,
           "unique_feynman_completions_across_4_regimes": 1,
           "sample_feynman_completion": "\n\n<think>\n\n</think>\n\n### Who Was Richard Feynman?\n\n**Richard Phillips Feynman** (1918\u20131988)"
         },
@@ -969,20 +1020,20 @@
           },
           "total_decode_32tok_batch_flips": 0,
           "prefill_forward_ms_by_B": {
-            "1": 31.936,
-            "4": 29.183,
-            "8": 35.0,
-            "16": 42.854,
-            "32": 67.007
+            "1": 31.531,
+            "4": 28.33,
+            "8": 34.647,
+            "16": 42.47,
+            "32": 66.604
           },
           "decode_32tok_s_by_B": {
-            "B1_32tok_s": 0.7344,
-            "B4_32tok_s": 0.7636,
-            "B8_32tok_s": 0.786,
-            "B16_32tok_s": 0.8306
+            "B1_32tok_s": 0.7398,
+            "B4_32tok_s": 0.7695,
+            "B8_32tok_s": 0.7969,
+            "B16_32tok_s": 0.8232
           },
-          "multi_batch_serve_wall_s": 3.1146,
-          "multi_batch_output_tok_per_s": 297.95,
+          "multi_batch_serve_wall_s": 3.1295,
+          "multi_batch_output_tok_per_s": 296.54,
           "unique_feynman_completions_across_4_regimes": 1,
           "sample_feynman_completion": "\n\n<think>\n\n</think>\n\n### Who Was Richard Feynman?\n\n**Richard Phillips Feynman** (1918\u20131988)"
         },
@@ -1047,29 +1098,29 @@
           },
           "total_decode_32tok_batch_flips": 0,
           "prefill_forward_ms_by_B": {
-            "1": 16.185,
-            "4": 14.819,
-            "8": 14.449,
-            "16": 16.843,
-            "32": 25.676
+            "1": 18.451,
+            "4": 19.654,
+            "8": 19.034,
+            "16": 17.169,
+            "32": 26.339
           },
           "decode_32tok_s_by_B": {
-            "B1_32tok_s": 0.8927,
-            "B4_32tok_s": 0.4711,
-            "B8_32tok_s": 0.475,
-            "B16_32tok_s": 0.4682
+            "B1_32tok_s": 0.9847,
+            "B4_32tok_s": 0.5019,
+            "B8_32tok_s": 0.5076,
+            "B16_32tok_s": 0.5328
           },
-          "multi_batch_serve_wall_s": 2.3071,
-          "multi_batch_output_tok_per_s": 402.23,
+          "multi_batch_serve_wall_s": 2.5269,
+          "multi_batch_output_tok_per_s": 367.24,
           "unique_feynman_completions_across_4_regimes": 1,
           "sample_feynman_completion": "\n\n<think>\n\n</think>\n\n### Who Was Richard Feynman?\n\n**Richard Phillips Feynman** (1918\u20131988)"
         }
       },
       "summary_ratios": {
-        "ours_speedup_vs_tml_serving": 1.35,
-        "ours_speedup_vs_stock_serving": 1.953,
-        "ours_pct_of_stock_serving": 195.3,
-        "tml_slowdown_vs_stock_serving": 0.691
+        "ours_speedup_vs_tml_serving": 1.238,
+        "ours_speedup_vs_stock_serving": 1.918,
+        "ours_pct_of_stock_serving": 191.8,
+        "tml_slowdown_vs_stock_serving": 0.646
       },
       "hybrid_rl_h100_decode_to_b200_prefill": {
         "stock": {
@@ -1077,10 +1128,10 @@
           "trainer": "NVIDIA B200 (sm_100a, T=L_p+N_gen single-pass prefill)",
           "total_logprobs_hashed": 63569920,
           "full_63M_fp32_sha256_identical": false,
-          "h100_decode_sha256": "e3f25001c76067c9dbd1befc68f71edfd9860cae0a90e01bd12a0221d204e0e0",
+          "h100_decode_sha256": "704da22d35fe89230f4258e2ed47dba7ef36fe1892356934f7319ead4e9e3a59",
           "b200_prefill_sha256": "e7ca244b036f0ce3f6e0c87c7163f76945458c6c0c52cf0e002ba5a377984aee",
           "chosen_token_fp32_bit_flips": 232,
-          "argmax_token_mismatches": 3,
+          "argmax_token_mismatches": 2,
           "slice_32x248320_fp32_bit_flips": 7512820,
           "slice_total_elements": 7946240,
           "mean_kl_sampler_trainer": 1.1633433132374194e-05,

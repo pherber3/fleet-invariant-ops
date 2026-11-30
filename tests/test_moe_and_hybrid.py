@@ -628,6 +628,82 @@ def test_patch_hf_hybrid_modules_and_attention_interface() -> None:
         assert torch.allclose(out_eager_b1, ref_nosink, atol=1e-5, rtol=1e-5)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="fused sinks/position-bias kernel is CUDA-only")
+def test_sliding_window_sinks_attention_is_length_and_decode_invariant() -> None:
+    """Sliding-window layers (`Inkling2LoopSlidingAttention`): outputs on shared positions do not depend on
+    sequence length, and `S = 1` decode over the HF-trimmed last-`W` keys equals the prefill row, past `T > W`."""
+    dev = _device()
+    torch.manual_seed(404)
+    attn_mod = _MockCausalAttn(num_key_value_groups=4).eval()
+    H_q, H_kv, D, T, W = 8, 2, 64, 45, 16
+    scale = 1.0 / math.sqrt(D)
+    q = (torch.randn((1, H_q, T, D), dtype=torch.bfloat16, device=dev) * 0.4).contiguous()
+    k = (torch.randn((1, H_kv, T, D), dtype=torch.bfloat16, device=dev) * 0.4).contiguous()
+    v = (torch.randn((1, H_kv, T, D), dtype=torch.bfloat16, device=dev) * 0.4).contiguous()
+    pb = torch.randn((1, H_q, T, T), dtype=torch.float32, device=dev) * 0.2
+    sk = torch.randn((1, H_q, T, 1), dtype=torch.float32, device=dev) * 0.2
+
+    def attn(lo: int, hi: int, q_lo: int) -> torch.Tensor:
+        out, _ = batch_invariant_hf_attention_forward(
+            attn_mod, q[:, :, q_lo:hi], k[:, :, lo:hi], v[:, :, lo:hi], None, scaling=scale,
+            position_bias=pb[:, :, q_lo:hi, lo:hi], sinks=sk[:, :, q_lo:hi], sliding_window=W,
+        )
+        return out
+
+    with set_batch_invariant_mode(True):
+        full = attn(0, T, 0)
+        for P in (3, W - 1, W, W + 1, 29, 31, 40):
+            assert _bit_equal(attn(0, P, 0), full[:, :P]), f"prefill depends on length at P={P}"
+        for t in (0, W - 2, W - 1, W, 30, T - 1):
+            lo = max(0, t - W + 1)  # DynamicSlidingWindowLayer keeps the last W - 1 keys plus the new one
+            assert _bit_equal(attn(lo, t + 1, t)[:, 0], full[:, t]), f"decode != prefill at t={t}"
+
+    k_rep = k.float().repeat_interleave(H_q // H_kv, dim=1)
+    v_rep = v.float().repeat_interleave(H_q // H_kv, dim=1)
+    qi = torch.arange(T, device=dev)[:, None]
+    ki = torch.arange(T, device=dev)[None, :]
+    visible = (ki <= qi) & (ki > qi - W)
+    logits = (torch.matmul(q.float(), k_rep.transpose(2, 3)) * scale + pb).masked_fill(~visible, float("-inf"))
+    probs = F.softmax(torch.cat([logits, sk], dim=-1), dim=-1)[..., :-1]
+    ref = torch.matmul(probs, v_rep).transpose(1, 2)
+    assert torch.allclose(full.float(), ref, atol=2e-2, rtol=2e-2)
+
+
+def test_inkling_l2clip_patch_is_row_count_invariant() -> None:
+    """Patched `Inkling2LoopL2Clip` / `Inkling2LoopScaledL2Clip`: a head vector clips to the same bits whether it
+    is normalized alone (1-token decode) or alongside 49 other tokens (prefill), and stays close to HF."""
+    dev = _device()
+    torch.manual_seed(505)
+
+    class Inkling2LoopL2Clip(nn.Module):
+        def __init__(self, threshold: float) -> None:
+            super().__init__()
+            self.threshold = threshold
+
+        def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+            h = hidden_states.float()
+            norm = torch.linalg.vector_norm(h, dim=-1, keepdim=True)
+            return (h * (self.threshold / (norm + 1e-6)).clamp(max=1.0)).to(hidden_states.dtype)
+
+    class Inkling2LoopScaledL2Clip(Inkling2LoopL2Clip):
+        def __init__(self, threshold: float, heads: int, dim: int) -> None:
+            super().__init__(threshold)
+            self.scale = nn.Parameter(torch.rand(heads, dim, device=dev) + 0.5)
+
+        def forward(self, hidden_states: torch.Tensor, position_ids: torch.Tensor | None = None) -> torch.Tensor:
+            return super().forward(hidden_states.float() * self.scale.float())
+
+    model = nn.ModuleDict({"clip": Inkling2LoopL2Clip(4.0), "scaled": Inkling2LoopScaledL2Clip(4.0, 8, 128)})
+    x = torch.randn((1, 50, 8, 128), dtype=torch.bfloat16, device=dev) * 0.6
+    refs = {k: m(x) for k, m in model.items()}
+    assert patch_hf_hybrid_modules(model)["patched_l2_clip"] == 2
+    for name, mod in model.items():
+        full = mod(x)
+        for t in (0, 17, 49):
+            assert _bit_equal(mod(x[:, t : t + 1]), full[:, t : t + 1]), f"{name} depends on row count at t={t}"
+        assert torch.allclose(full.float(), refs[name].float(), atol=1e-2, rtol=1e-2)
+
+
 def test_attn_res_two_phase_and_block_interleave() -> None:
     """Fused Attention Residual kernel (`batch_invariant_attn_res`) & Inkling module patcher: 0-bit B/S invariance + FP32 accuracy."""
     dev = _device()
