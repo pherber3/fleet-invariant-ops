@@ -150,6 +150,21 @@ src/fleet_invariant_ops/
     ├── tp_layers.py                    # ColumnParallelLinear, RowParallelLinear, TP Transformer block
     ├── cudagraph_tp_decode.py          # Full-model CUDAGraph TP decode + unmerged_exact FP32 LoRA RL engine
     └── rdma_5d_parallel.py             # HierarchicalNodeRDMAButterfly, ContextParallelPageLSE, EP, PP
+
+benchmarks/
+├── head_to_head_tml.py                 # Local single-GPU cold-L2 GEMM & reductions benchmark CLI
+├── modal_gemm_flashdecode_suite.py     # H100 + B200 cold-L2 GEMMs, reductions, BI-FlashDecode & 280-cell parity
+├── modal_nvlink_tp_oneshot.py          # 4x H100 TP=1,2,4 NVLinkOneShotButterfly + B200 cross-fleet check
+├── vllm_qwen3_8b_serving.py            # 1,000-seq vLLM V1 Qwen3-8B continuous batching + Feynman probe parity
+├── crossfleet_77m_rl_probe.py          # 77.8M-logprob 2x H100 TP=2 CUDAGraph -> 1x B200 TP=1 RL rollout audit
+├── crossfleet_rlvr_300steps.py         # 300-step cross-fleet GRPO RLVR (CUDAGraph + unmerged_exact FP32 LoRA)
+├── crossfleet_rlvr_eager_baselines.py  # 300-step cross-fleet GRPO RLVR 4-arm eager baselines
+├── modern_2026_models.py               # Inkling-2-Mini & Qwen3.5-9B serving + 63.6M hybrid RL audit
+├── parallelism_5d_multinode.py         # 5D (DP/FSDP, PP, CP, TP, EP) 1-GPU == 1x4 == 2x2 multi-node suite
+├── tp_and_crossfleet_rl.py             # Summary / CPU-sim / torchrun TP verification CLI
+├── tp_collective_sim.py                # TP=1..16 collective invariance & Borel rank-permutation suite
+├── verify_suites.py                    # Exhaustive AGL_2/AGL_3 witness & 14-candidate RL guardrail suite
+└── results/                            # Archived JSON hardware & verification artifacts
 ```
 
 ---
