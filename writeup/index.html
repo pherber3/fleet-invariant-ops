@@ -5,11 +5,20 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Deterministic LLMs, From a Register to a Fleet</title>
 <meta name="author" content="Patrick Herbert">
-<meta name="description" content="“In theory, there is no difference between theory and practice. In practice, there is.”">
+<meta name="description" content="In theory, one row of a matrix multiply never depends on the rows beside it. Load a fixed checkpoint, set temperature to zero, and the same prompt should return the same completion every time you ask. In practice, the tokens wander. They agree for ten, twenty, or a hundred steps, then split into different branches.">
+<meta property="og:site_name" content="Patrick Herbert">
 <meta property="og:title" content="Deterministic LLMs, From a Register to a Fleet">
-<meta property="og:description" content="“In theory, there is no difference between theory and practice. In practice, there is.”">
+<meta property="og:description" content="In theory, one row of a matrix multiply never depends on the rows beside it. Load a fixed checkpoint, set temperature to zero, and the same prompt should return the same completion every time you ask. In practice, the tokens wander. They agree for ten, twenty, or a hundred steps, then split into different branches.">
 <meta property="og:type" content="article">
 <meta property="og:url" content="https://pherber3.github.io/fleet-invariant-ops/writeup/">
+<meta property="og:image" content="https://pherber3.github.io/fleet-invariant-ops/assets/og-image.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="A layout matrix over register, lane, and warp bits: ones may sit on and above the diagonal, never below it.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Deterministic LLMs, From a Register to a Fleet">
+<meta name="twitter:description" content="In theory, one row of a matrix multiply never depends on the rows beside it. Load a fixed checkpoint, set temperature to zero, and the same prompt should return the same completion every time you ask. In practice, the tokens wander. They agree for ten, twenty, or a hundred steps, then split into different branches.">
+<meta name="twitter:image" content="https://pherber3.github.io/fleet-invariant-ops/assets/og-image.png">
 <link rel="canonical" href="https://pherber3.github.io/fleet-invariant-ops/writeup/">
 <link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
 <link rel="preload" href="../assets/fonts/Newsreader-latin.woff2" as="font" type="font/woff2" crossorigin>

@@ -205,8 +205,14 @@ def build() -> None:
             toc_html.append(f'<li><a href="#{slug}" data-target="{slug}">{label}</a></li>')
     toc_html.append("</ol></li></ol>" if open_sub else "</li></ol>")
 
-    first_para = re.search(r"<p>(?!<)(.+?)</p>", article)
-    description = re.sub(r"<[^>]+>", "", first_para.group(1)) if first_para else title
+    # Link previews: the opening paragraphs of the intro (the epigraph sits in a blockquote and is skipped).
+    intro = re.sub(r"<blockquote.*?</blockquote>", "", article.split("<h2", 1)[0], flags=re.S)
+    paragraphs = [html.unescape(re.sub(r"<[^>]+>", "", p)).strip() for p in re.findall(r"<p>(.*?)</p>", intro, re.S)]
+    description = " ".join(p for p in paragraphs if p) or title
+    if len(description) > 350:
+        cut = description[:350]
+        end = cut.rfind(". ")
+        description = cut[: end + 1] if end > 150 else cut.rsplit(" ", 1)[0] + "…"
 
     byline = html.escape(author)
     if repo:
@@ -221,6 +227,7 @@ def build() -> None:
         .replace("{{description}}", html.escape(description, quote=True))
         .replace("{{author}}", html.escape(author))
         .replace("{{url}}", html.escape(PAGE_URL))
+        .replace("{{image}}", html.escape(PAGE_URL.split("/writeup/")[0] + "/assets/og-image.png"))
         .replace("{{byline}}", byline)
         .replace("{{toc}}", "".join(toc_html))
         .replace("{{article}}", article)
