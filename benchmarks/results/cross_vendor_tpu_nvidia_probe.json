@@ -1,0 +1,349 @@
+{
+  "experiment": "Cross-vendor bf16 leaf-atom & MXINT8 (int8 -> int32 + E8M0 K=64 chunk) bit-parity probe",
+  "mxint8_5way_exact_match": true,
+  "shared_raw_i32_256x1024_sha256": "68a54ebc125786ad8063d2d54bf7ed4fa7d5a0099c9a6aa609f0bf0c40a9bb14",
+  "shared_mxint8_chunk64_row0_f32_sha256": "5e1f23b96f30c03273dabc6a0057d2eb259b452401b50e8235b9d83f4a1d4bcd",
+  "tpu_v5e": {
+    "backend": "tpu",
+    "device_kind": "TPU v5 lite",
+    "num_devices": 1,
+    "jax_version": "0.11.2",
+    "mxu_swap_probe": {
+      "stride_1": {
+        "cancel_first": 1.0,
+        "add_small_first": 1.0,
+        "order_free": true
+      },
+      "stride_2": {
+        "cancel_first": 1.0,
+        "add_small_first": 0.0,
+        "order_free": false
+      },
+      "stride_4": {
+        "cancel_first": 1.0,
+        "add_small_first": 0.0,
+        "order_free": false
+      },
+      "stride_8": {
+        "cancel_first": 1.0,
+        "add_small_first": 0.0,
+        "order_free": false
+      },
+      "stride_16": {
+        "cancel_first": 1.0,
+        "add_small_first": 0.0,
+        "order_free": false
+      },
+      "stride_32": {
+        "cancel_first": 1.0,
+        "add_small_first": 0.0,
+        "order_free": false
+      },
+      "stride_64": {
+        "cancel_first": 1.0,
+        "add_small_first": 0.0,
+        "order_free": false
+      },
+      "pair_01_vs_12": {
+        "2p24_neg2p24_1": 1.0,
+        "1_2p24_neg2p24": 1.0
+      }
+    },
+    "mxu_window_probe": {
+      "cancel_2^-0": 1.0,
+      "cancel_2^-1": 0.5,
+      "cancel_2^-2": 0.25,
+      "tie_even_1_plus_half_ulp_minus_1": 0.0,
+      "tie_odd_1p1ulp_plus_half_ulp_minus_1": 2.384185791015625e-07,
+      "three_quarter_ulp_minus_1": 1.1920928955078125e-07
+    },
+    "bf16_stock_b1_row0_f32_sha256": "432c588c1c0047e5f0dc446fc21fae974be606d75fa2c2d5d872690e2ac0466e",
+    "bf16_stock_b256_row0_f32_sha256": "432c588c1c0047e5f0dc446fc21fae974be606d75fa2c2d5d872690e2ac0466e",
+    "bf16_chunk256_b1_row0_f32_sha256": "432c588c1c0047e5f0dc446fc21fae974be606d75fa2c2d5d872690e2ac0466e",
+    "bf16_chunk256_b1_eq_b256": true,
+    "xla_bf16_batch_flips_K14336xN1024": {
+      "1": {
+        "f32_flips": 0,
+        "bf16_flips": 0
+      },
+      "2": {
+        "f32_flips": 0,
+        "bf16_flips": 0
+      },
+      "4": {
+        "f32_flips": 0,
+        "bf16_flips": 0
+      },
+      "6": {
+        "f32_flips": 0,
+        "bf16_flips": 0
+      },
+      "8": {
+        "f32_flips": 0,
+        "bf16_flips": 0
+      },
+      "12": {
+        "f32_flips": 0,
+        "bf16_flips": 0
+      },
+      "16": {
+        "f32_flips": 0,
+        "bf16_flips": 0
+      },
+      "32": {
+        "f32_flips": 0,
+        "bf16_flips": 0
+      },
+      "64": {
+        "f32_flips": 0,
+        "bf16_flips": 0
+      },
+      "128": {
+        "f32_flips": 0,
+        "bf16_flips": 0
+      },
+      "256": {
+        "f32_flips": 0,
+        "bf16_flips": 0
+      },
+      "512": {
+        "f32_flips": 0,
+        "bf16_flips": 0
+      },
+      "1024": {
+        "f32_flips": 0,
+        "bf16_flips": 0
+      }
+    },
+    "mxint8_bridge": {
+      "raw_i32_256x1024_sha256": "68a54ebc125786ad8063d2d54bf7ed4fa7d5a0099c9a6aa609f0bf0c40a9bb14",
+      "mxint8_chunk64_row0_f32_sha256": "5e1f23b96f30c03273dabc6a0057d2eb259b452401b50e8235b9d83f4a1d4bcd",
+      "b1_eq_b256_zero_flips": true,
+      "intra_chunk_perm_zero_flips": true
+    },
+    "wide_bf16_b1_f32_sha256": "31977823285a12a79b1b031be0dfac9fb4eb0fe0a6154f513dee771cd1c3dee5",
+    "xla_wide_bf16_batch_flips_K14336xN1024": {
+      "1": {
+        "f32_flips": 0,
+        "bf16_flips": 0
+      },
+      "2": {
+        "f32_flips": 920,
+        "bf16_flips": 0
+      },
+      "4": {
+        "f32_flips": 920,
+        "bf16_flips": 0
+      },
+      "6": {
+        "f32_flips": 920,
+        "bf16_flips": 0
+      },
+      "8": {
+        "f32_flips": 920,
+        "bf16_flips": 0
+      },
+      "12": {
+        "f32_flips": 920,
+        "bf16_flips": 0
+      },
+      "16": {
+        "f32_flips": 920,
+        "bf16_flips": 0
+      },
+      "32": {
+        "f32_flips": 920,
+        "bf16_flips": 0
+      },
+      "64": {
+        "f32_flips": 920,
+        "bf16_flips": 0
+      },
+      "128": {
+        "f32_flips": 920,
+        "bf16_flips": 0
+      },
+      "256": {
+        "f32_flips": 920,
+        "bf16_flips": 0
+      },
+      "512": {
+        "f32_flips": 920,
+        "bf16_flips": 0
+      },
+      "1024": {
+        "f32_flips": 920,
+        "bf16_flips": 0
+      }
+    }
+  },
+  "l4": {
+    "device_name": "NVIDIA L4",
+    "cc": "sm_89",
+    "torch_version": "2.15.0+cu132",
+    "swap_probe": {
+      "stride_1": {
+        "cancel_first": 1.0,
+        "add_small_first": 1.0,
+        "order_free": true
+      },
+      "stride_2": {
+        "cancel_first": 1.0,
+        "add_small_first": 1.0,
+        "order_free": true
+      },
+      "stride_4": {
+        "cancel_first": 1.0,
+        "add_small_first": 0.0,
+        "order_free": false
+      },
+      "stride_8": {
+        "cancel_first": 1.0,
+        "add_small_first": 0.0,
+        "order_free": false
+      },
+      "stride_16": {
+        "cancel_first": 1.0,
+        "add_small_first": 0.0,
+        "order_free": false
+      },
+      "stride_32": {
+        "cancel_first": 1.0,
+        "add_small_first": 0.0,
+        "order_free": false
+      }
+    },
+    "window_probe": {
+      "cancel_2^-0": 1.0,
+      "cancel_2^-1": 0.0,
+      "cancel_2^-2": 0.0,
+      "tie_even_1_plus_half_ulp_minus_1": 0.0,
+      "tie_odd_1p1ulp_plus_half_ulp_minus_1": 1.1920928955078125e-07,
+      "three_quarter_ulp_minus_1": 0.0
+    },
+    "bf16_stock_b1_row0_f32_sha256": "432c588c1c0047e5f0dc446fc21fae974be606d75fa2c2d5d872690e2ac0466e",
+    "bf16_stock_b256_row0_f32_sha256": "432c588c1c0047e5f0dc446fc21fae974be606d75fa2c2d5d872690e2ac0466e",
+    "bf16_chunk256_b1_row0_f32_sha256": "432c588c1c0047e5f0dc446fc21fae974be606d75fa2c2d5d872690e2ac0466e",
+    "bf16_b1_vs_b256_f32_flips": 0,
+    "mxint8_bridge": {
+      "raw_i32_256x1024_sha256": "68a54ebc125786ad8063d2d54bf7ed4fa7d5a0099c9a6aa609f0bf0c40a9bb14",
+      "mxint8_chunk64_row0_f32_sha256": "5e1f23b96f30c03273dabc6a0057d2eb259b452401b50e8235b9d83f4a1d4bcd",
+      "b1_eq_b256_zero_flips": true,
+      "intra_chunk_perm_zero_flips": true
+    }
+  },
+  "h100": {
+    "device_name": "NVIDIA H100 80GB HBM3",
+    "cc": "sm_90",
+    "torch_version": "2.15.0+cu132",
+    "swap_probe": {
+      "stride_1": {
+        "cancel_first": 1.0,
+        "add_small_first": 1.0,
+        "order_free": true
+      },
+      "stride_2": {
+        "cancel_first": 1.0,
+        "add_small_first": 1.0,
+        "order_free": true
+      },
+      "stride_4": {
+        "cancel_first": 1.0,
+        "add_small_first": 1.0,
+        "order_free": true
+      },
+      "stride_8": {
+        "cancel_first": 1.0,
+        "add_small_first": 0.0,
+        "order_free": false
+      },
+      "stride_16": {
+        "cancel_first": 1.0,
+        "add_small_first": 0.0,
+        "order_free": false
+      },
+      "stride_32": {
+        "cancel_first": 1.0,
+        "add_small_first": 0.0,
+        "order_free": false
+      }
+    },
+    "window_probe": {
+      "cancel_2^-0": 1.0,
+      "cancel_2^-1": 0.5,
+      "cancel_2^-2": 0.0,
+      "tie_even_1_plus_half_ulp_minus_1": 0.0,
+      "tie_odd_1p1ulp_plus_half_ulp_minus_1": 1.1920928955078125e-07,
+      "three_quarter_ulp_minus_1": 0.0
+    },
+    "bf16_stock_b1_row0_f32_sha256": "432c588c1c0047e5f0dc446fc21fae974be606d75fa2c2d5d872690e2ac0466e",
+    "bf16_stock_b256_row0_f32_sha256": "432c588c1c0047e5f0dc446fc21fae974be606d75fa2c2d5d872690e2ac0466e",
+    "bf16_chunk256_b1_row0_f32_sha256": "432c588c1c0047e5f0dc446fc21fae974be606d75fa2c2d5d872690e2ac0466e",
+    "bf16_b1_vs_b256_f32_flips": 0,
+    "mxint8_bridge": {
+      "raw_i32_256x1024_sha256": "68a54ebc125786ad8063d2d54bf7ed4fa7d5a0099c9a6aa609f0bf0c40a9bb14",
+      "mxint8_chunk64_row0_f32_sha256": "5e1f23b96f30c03273dabc6a0057d2eb259b452401b50e8235b9d83f4a1d4bcd",
+      "b1_eq_b256_zero_flips": true,
+      "intra_chunk_perm_zero_flips": true
+    }
+  },
+  "b200": {
+    "device_name": "NVIDIA B200",
+    "cc": "sm_100",
+    "torch_version": "2.15.0+cu132",
+    "swap_probe": {
+      "stride_1": {
+        "cancel_first": 1.0,
+        "add_small_first": 1.0,
+        "order_free": true
+      },
+      "stride_2": {
+        "cancel_first": 1.0,
+        "add_small_first": 1.0,
+        "order_free": true
+      },
+      "stride_4": {
+        "cancel_first": 1.0,
+        "add_small_first": 1.0,
+        "order_free": true
+      },
+      "stride_8": {
+        "cancel_first": 1.0,
+        "add_small_first": 0.0,
+        "order_free": false
+      },
+      "stride_16": {
+        "cancel_first": 1.0,
+        "add_small_first": 0.0,
+        "order_free": false
+      },
+      "stride_32": {
+        "cancel_first": 1.0,
+        "add_small_first": 0.0,
+        "order_free": false
+      }
+    },
+    "window_probe": {
+      "cancel_2^-0": 1.0,
+      "cancel_2^-1": 0.5,
+      "cancel_2^-2": 0.0,
+      "tie_even_1_plus_half_ulp_minus_1": 0.0,
+      "tie_odd_1p1ulp_plus_half_ulp_minus_1": 1.1920928955078125e-07,
+      "three_quarter_ulp_minus_1": 0.0
+    },
+    "bf16_stock_b1_row0_f32_sha256": "432c588c1c0047e5f0dc446fc21fae974be606d75fa2c2d5d872690e2ac0466e",
+    "bf16_stock_b256_row0_f32_sha256": "432c588c1c0047e5f0dc446fc21fae974be606d75fa2c2d5d872690e2ac0466e",
+    "bf16_chunk256_b1_row0_f32_sha256": "432c588c1c0047e5f0dc446fc21fae974be606d75fa2c2d5d872690e2ac0466e",
+    "bf16_b1_vs_b256_f32_flips": 0,
+    "mxint8_bridge": {
+      "raw_i32_256x1024_sha256": "68a54ebc125786ad8063d2d54bf7ed4fa7d5a0099c9a6aa609f0bf0c40a9bb14",
+      "mxint8_chunk64_row0_f32_sha256": "5e1f23b96f30c03273dabc6a0057d2eb259b452401b50e8235b9d83f4a1d4bcd",
+      "b1_eq_b256_zero_flips": true,
+      "intra_chunk_perm_zero_flips": true
+    }
+  },
+  "x86_cpu": {
+    "raw_i32_256x1024_sha256": "68a54ebc125786ad8063d2d54bf7ed4fa7d5a0099c9a6aa609f0bf0c40a9bb14",
+    "mxint8_chunk64_row0_f32_sha256": "5e1f23b96f30c03273dabc6a0057d2eb259b452401b50e8235b9d83f4a1d4bcd"
+  }
+}

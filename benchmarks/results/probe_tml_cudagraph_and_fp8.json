@@ -1,0 +1,343 @@
+{
+  "fp8_h100": {
+    "device_name": "NVIDIA H100 80GB HBM3",
+    "compute_capability": "sm_90",
+    "exact_fp64_sum": 3.46875,
+    "perm_num_distinct_u32": 1,
+    "perm_first_val": 3.46875,
+    "perm_first_u32": "0x405e0000",
+    "perm_all_u32": [
+      "0x405e0000",
+      "0x405e0000",
+      "0x405e0000",
+      "0x405e0000",
+      "0x405e0000",
+      "0x405e0000",
+      "0x405e0000",
+      "0x405e0000",
+      "0x405e0000",
+      "0x405e0000",
+      "0x405e0000",
+      "0x405e0000",
+      "0x405e0000",
+      "0x405e0000",
+      "0x405e0000",
+      "0x405e0000"
+    ],
+    "truncation_sweep": [
+      {
+        "k": 0,
+        "small": 1.0,
+        "triton_val": 0.0,
+        "triton_u32": "0x00000000",
+        "scaled_mm_bf16_val": 0.0,
+        "scaled_mm_u16": "0x0000"
+      },
+      {
+        "k": 1,
+        "small": 0.5,
+        "triton_val": 0.0,
+        "triton_u32": "0x00000000",
+        "scaled_mm_bf16_val": 0.0,
+        "scaled_mm_u16": "0x0000"
+      },
+      {
+        "k": 2,
+        "small": 0.25,
+        "triton_val": 0.0,
+        "triton_u32": "0x00000000",
+        "scaled_mm_bf16_val": 0.0,
+        "scaled_mm_u16": "0x0000"
+      },
+      {
+        "k": 3,
+        "small": 0.125,
+        "triton_val": 0.0,
+        "triton_u32": "0x00000000",
+        "scaled_mm_bf16_val": 0.0,
+        "scaled_mm_u16": "0x0000"
+      },
+      {
+        "k": 4,
+        "small": 0.0625,
+        "triton_val": 0.0,
+        "triton_u32": "0x00000000",
+        "scaled_mm_bf16_val": 0.0,
+        "scaled_mm_u16": "0x0000"
+      },
+      {
+        "k": 5,
+        "small": 0.03125,
+        "triton_val": 0.0,
+        "triton_u32": "0x00000000",
+        "scaled_mm_bf16_val": 0.0,
+        "scaled_mm_u16": "0x0000"
+      },
+      {
+        "k": 6,
+        "small": 0.015625,
+        "triton_val": 0.0,
+        "triton_u32": "0x00000000",
+        "scaled_mm_bf16_val": 0.0,
+        "scaled_mm_u16": "0x0000"
+      },
+      {
+        "k": 7,
+        "small": 0.0078125,
+        "triton_val": 0.0,
+        "triton_u32": "0x00000000",
+        "scaled_mm_bf16_val": 0.0,
+        "scaled_mm_u16": "0x0000"
+      },
+      {
+        "k": 8,
+        "small": 0.00390625,
+        "triton_val": 0.0,
+        "triton_u32": "0x00000000",
+        "scaled_mm_bf16_val": 0.0,
+        "scaled_mm_u16": "0x0000"
+      },
+      {
+        "k": 9,
+        "small": 0.001953125,
+        "triton_val": 0.0,
+        "triton_u32": "0x00000000",
+        "scaled_mm_bf16_val": 0.0,
+        "scaled_mm_u16": "0x0000"
+      }
+    ]
+  },
+  "fp8_b200": {
+    "device_name": "NVIDIA B200",
+    "compute_capability": "sm_100",
+    "exact_fp64_sum": 3.46875,
+    "perm_num_distinct_u32": 1,
+    "perm_first_val": 3.46875,
+    "perm_first_u32": "0x405e0000",
+    "perm_all_u32": [
+      "0x405e0000",
+      "0x405e0000",
+      "0x405e0000",
+      "0x405e0000",
+      "0x405e0000",
+      "0x405e0000",
+      "0x405e0000",
+      "0x405e0000",
+      "0x405e0000",
+      "0x405e0000",
+      "0x405e0000",
+      "0x405e0000",
+      "0x405e0000",
+      "0x405e0000",
+      "0x405e0000",
+      "0x405e0000"
+    ],
+    "truncation_sweep": [
+      {
+        "k": 0,
+        "small": 1.0,
+        "triton_val": 1.0,
+        "triton_u32": "0x3f800000",
+        "scaled_mm_bf16_val": 1.0,
+        "scaled_mm_u16": "0x3f80"
+      },
+      {
+        "k": 1,
+        "small": 0.5,
+        "triton_val": 0.5,
+        "triton_u32": "0x3f000000",
+        "scaled_mm_bf16_val": 0.5,
+        "scaled_mm_u16": "0x3f00"
+      },
+      {
+        "k": 2,
+        "small": 0.25,
+        "triton_val": 0.25,
+        "triton_u32": "0x3e800000",
+        "scaled_mm_bf16_val": 0.25,
+        "scaled_mm_u16": "0x3e80"
+      },
+      {
+        "k": 3,
+        "small": 0.125,
+        "triton_val": 0.125,
+        "triton_u32": "0x3e000000",
+        "scaled_mm_bf16_val": 0.125,
+        "scaled_mm_u16": "0x3e00"
+      },
+      {
+        "k": 4,
+        "small": 0.0625,
+        "triton_val": 0.0625,
+        "triton_u32": "0x3d800000",
+        "scaled_mm_bf16_val": 0.0625,
+        "scaled_mm_u16": "0x3d80"
+      },
+      {
+        "k": 5,
+        "small": 0.03125,
+        "triton_val": 0.03125,
+        "triton_u32": "0x3d000000",
+        "scaled_mm_bf16_val": 0.03125,
+        "scaled_mm_u16": "0x3d00"
+      },
+      {
+        "k": 6,
+        "small": 0.015625,
+        "triton_val": 0.015625,
+        "triton_u32": "0x3c800000",
+        "scaled_mm_bf16_val": 0.015625,
+        "scaled_mm_u16": "0x3c80"
+      },
+      {
+        "k": 7,
+        "small": 0.0078125,
+        "triton_val": 0.0078125,
+        "triton_u32": "0x3c000000",
+        "scaled_mm_bf16_val": 0.0078125,
+        "scaled_mm_u16": "0x3c00"
+      },
+      {
+        "k": 8,
+        "small": 0.00390625,
+        "triton_val": 0.00390625,
+        "triton_u32": "0x3b800000",
+        "scaled_mm_bf16_val": 0.00390625,
+        "scaled_mm_u16": "0x3b80"
+      },
+      {
+        "k": 9,
+        "small": 0.001953125,
+        "triton_val": 0.001953125,
+        "triton_u32": "0x3b000000",
+        "scaled_mm_bf16_val": 0.001953125,
+        "scaled_mm_u16": "0x3b00"
+      }
+    ]
+  },
+  "fp8_cross_chip_match_count": 0,
+  "fp8_cross_chip_total": 10,
+  "fp8_comparison": [
+    {
+      "k": 0,
+      "match": false,
+      "h100_val": 0.0,
+      "b200_val": 1.0
+    },
+    {
+      "k": 1,
+      "match": false,
+      "h100_val": 0.0,
+      "b200_val": 0.5
+    },
+    {
+      "k": 2,
+      "match": false,
+      "h100_val": 0.0,
+      "b200_val": 0.25
+    },
+    {
+      "k": 3,
+      "match": false,
+      "h100_val": 0.0,
+      "b200_val": 0.125
+    },
+    {
+      "k": 4,
+      "match": false,
+      "h100_val": 0.0,
+      "b200_val": 0.0625
+    },
+    {
+      "k": 5,
+      "match": false,
+      "h100_val": 0.0,
+      "b200_val": 0.03125
+    },
+    {
+      "k": 6,
+      "match": false,
+      "h100_val": 0.0,
+      "b200_val": 0.015625
+    },
+    {
+      "k": 7,
+      "match": false,
+      "h100_val": 0.0,
+      "b200_val": 0.0078125
+    },
+    {
+      "k": 8,
+      "match": false,
+      "h100_val": 0.0,
+      "b200_val": 0.00390625
+    },
+    {
+      "k": 9,
+      "match": false,
+      "h100_val": 0.0,
+      "b200_val": 0.001953125
+    }
+  ],
+  "tp2_cudagraph_10step": {
+    "device": "NVIDIA H100 80GB HBM3",
+    "stock": {
+      "label": "stock_cudagraph_tp2",
+      "cudagraph_captured": true,
+      "mean_decode_128_ms": 1069.856,
+      "mean_decode_ms_per_tok": 8.358,
+      "all_steps_ms": [
+        1069.06,
+        1072.29,
+        1070.55,
+        1068.45,
+        1069.31,
+        1070.13,
+        1069.47,
+        1068.75,
+        1067.16,
+        1070.82,
+        1071.63
+      ]
+    },
+    "tml": {
+      "label": "tml_cudagraph_tp2",
+      "cudagraph_captured": true,
+      "mean_decode_128_ms": 1770.67,
+      "mean_decode_ms_per_tok": 13.833,
+      "all_steps_ms": [
+        1771.85,
+        1769.62,
+        1770.51,
+        1770.96,
+        1770.64,
+        1771.01,
+        1770.1,
+        1770.23,
+        1770.71,
+        1771.33,
+        1771.57
+      ]
+    },
+    "ours": {
+      "label": "ours_cudagraph_tp2",
+      "cudagraph_captured": true,
+      "mean_decode_128_ms": 1158.224,
+      "mean_decode_ms_per_tok": 9.049,
+      "all_steps_ms": [
+        1158.49,
+        1158.25,
+        1158.26,
+        1158.25,
+        1158.35,
+        1158.29,
+        1158.29,
+        1158.25,
+        1158.21,
+        1158.13,
+        1157.96
+      ]
+    }
+  },
+  "wall_seconds": 399.4
+}
