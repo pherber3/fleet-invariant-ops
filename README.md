@@ -2,7 +2,7 @@
 
 Bit-exact batch-, 5D-parallel- (`DP`, `PP`, `CP`, `TP`, `EP`), multi-node-, and cross-chip (`H100 == H200 == B200`) invariant GPU operators for PyTorch, `vLLM`, Triton, and Blackwell `tcgen05`.
 
-For the $\mathbb{F}_2$ layout theory, hardware-atom probes, and full experimental walkthrough, see the companion writeup *(link TBD)*.
+For the $\mathbb{F}_2$ layout theory, hardware-atom probes, and full experimental walkthrough, see the companion write-up: **[Deterministic LLMs, From a Register to a Fleet](https://pherber3.github.io/fleet-invariant-ops/writeup/)**.
 
 ---
 
