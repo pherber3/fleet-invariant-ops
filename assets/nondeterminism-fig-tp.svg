@@ -1,0 +1,188 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 620">
+<rect width="1100" height="620" fill="#fff"/>
+<line x1="300" y1="24" x2="326" y2="24" stroke="#6b6b6b" stroke-width="2" stroke-dasharray="5 4"/>
+<text x="333" y="28.5" font-size="13.5" fill="#393939" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">NCCL AllReduce</text>
+<line x1="500" y1="24" x2="526" y2="24" stroke="#5a850c" stroke-width="2.6"/>
+<circle cx="513" cy="24" r="3.5" fill="#5a850c"/>
+<text x="533" y="28.5" font-size="13.5" fill="#393939" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">Fleet-invariant (CUDA-IPC butterfly)</text>
+<line x1="550" y1="58" x2="550" y2="420" stroke="#ececec" stroke-width="1"/>
+<text x="289.5" y="62" font-size="18" fill="#393939" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">TP = 2 (2× H100 NVLink)</text>
+<line x1="82" y1="371.0" x2="497" y2="371.0" stroke="#d8d8d8" stroke-width="1"/>
+<text x="72" y="375.5" font-size="12" fill="#7a7a7a" text-anchor="end" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">10</text>
+<line x1="82" y1="322.3" x2="497" y2="322.3" stroke="#ececec" stroke-width="1"/>
+<text x="72" y="326.8" font-size="12" fill="#7a7a7a" text-anchor="end" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">20</text>
+<line x1="82" y1="257.9" x2="497" y2="257.9" stroke="#ececec" stroke-width="1"/>
+<text x="72" y="262.4" font-size="12" fill="#7a7a7a" text-anchor="end" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">50</text>
+<line x1="82" y1="209.1" x2="497" y2="209.1" stroke="#ececec" stroke-width="1"/>
+<text x="72" y="213.6" font-size="12" fill="#7a7a7a" text-anchor="end" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">100</text>
+<line x1="82" y1="160.4" x2="497" y2="160.4" stroke="#ececec" stroke-width="1"/>
+<text x="72" y="164.9" font-size="12" fill="#7a7a7a" text-anchor="end" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">200</text>
+<line x1="82" y1="96.0" x2="497" y2="96.0" stroke="#ececec" stroke-width="1"/>
+<text x="72" y="100.5" font-size="12" fill="#7a7a7a" text-anchor="end" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">500</text>
+<text x="34" y="233.5" font-size="13" fill="#7a7a7a" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif" font-style="italic" transform="rotate(-90 34 233.5)">Latency (µs)</text>
+<line x1="82.0" y1="371" x2="82.0" y2="376" stroke="#b8b8b8" stroke-width="1"/>
+<text x="82.0" y="392" font-size="11.5" fill="#7a7a7a" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">16 KB</text>
+<line x1="151.2" y1="371" x2="151.2" y2="376" stroke="#b8b8b8" stroke-width="1"/>
+<text x="151.2" y="392" font-size="11.5" fill="#7a7a7a" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">64 KB</text>
+<line x1="220.3" y1="371" x2="220.3" y2="376" stroke="#b8b8b8" stroke-width="1"/>
+<text x="220.3" y="392" font-size="11.5" fill="#7a7a7a" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">256 KB</text>
+<line x1="289.5" y1="371" x2="289.5" y2="376" stroke="#b8b8b8" stroke-width="1"/>
+<text x="289.5" y="392" font-size="11.5" fill="#7a7a7a" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">1 MB</text>
+<line x1="358.7" y1="371" x2="358.7" y2="376" stroke="#b8b8b8" stroke-width="1"/>
+<text x="358.7" y="392" font-size="11.5" fill="#7a7a7a" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">4 MB</text>
+<line x1="427.8" y1="371" x2="427.8" y2="376" stroke="#b8b8b8" stroke-width="1"/>
+<text x="427.8" y="392" font-size="11.5" fill="#7a7a7a" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">16 MB</text>
+<line x1="497.0" y1="371" x2="497.0" y2="376" stroke="#b8b8b8" stroke-width="1"/>
+<text x="497.0" y="392" font-size="11.5" fill="#7a7a7a" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">64 MB</text>
+<text x="289.5" y="415" font-size="13" fill="#7a7a7a" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif" font-style="italic">Payload</text>
+<polygon points="82.0,273.7 151.2,277.3 220.3,276.1 289.5,274.3 358.7,245.2 427.8,209.1 452.2,184.1 427.8,213.2 358.7,266.8 289.5,304.1 220.3,312.4 151.2,314.6 82.0,313.1" fill="#5a850c" fill-opacity="0.08" stroke="none"/>
+<polyline points="82.0,273.7 151.2,277.3 220.3,276.1 289.5,274.3 358.7,245.2 427.8,209.1 497.0,138.3" fill="none" stroke="#6b6b6b" stroke-width="1.8" stroke-dasharray="5 4" stroke-linejoin="round"/>
+<polyline points="82.0,313.1 151.2,314.6 220.3,312.4 289.5,304.1 358.7,266.8 427.8,213.2 497.0,130.1" fill="none" stroke="#5a850c" stroke-width="2.6" stroke-linejoin="round"/>
+<circle cx="82.0" cy="273.7" r="2.8" fill="#fff" stroke="#6b6b6b" stroke-width="1.4"/>
+<circle cx="82.0" cy="313.1" r="3.6" fill="#5a850c"/>
+<circle cx="151.2" cy="277.3" r="2.8" fill="#fff" stroke="#6b6b6b" stroke-width="1.4"/>
+<circle cx="151.2" cy="314.6" r="3.6" fill="#5a850c"/>
+<circle cx="220.3" cy="276.1" r="2.8" fill="#fff" stroke="#6b6b6b" stroke-width="1.4"/>
+<circle cx="220.3" cy="312.4" r="3.6" fill="#5a850c"/>
+<circle cx="289.5" cy="274.3" r="2.8" fill="#fff" stroke="#6b6b6b" stroke-width="1.4"/>
+<circle cx="289.5" cy="304.1" r="3.6" fill="#5a850c"/>
+<circle cx="358.7" cy="245.2" r="2.8" fill="#fff" stroke="#6b6b6b" stroke-width="1.4"/>
+<circle cx="358.7" cy="266.8" r="3.6" fill="#5a850c"/>
+<circle cx="427.8" cy="209.1" r="2.8" fill="#fff" stroke="#6b6b6b" stroke-width="1.4"/>
+<circle cx="427.8" cy="213.2" r="3.6" fill="#5a850c"/>
+<circle cx="497.0" cy="138.3" r="2.8" fill="#fff" stroke="#6b6b6b" stroke-width="1.4"/>
+<circle cx="497.0" cy="130.1" r="3.6" fill="#5a850c"/>
+<text x="839.5" y="62" font-size="18" fill="#393939" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">TP = 4 (4× H100 NVLink)</text>
+<line x1="632" y1="371.0" x2="1047" y2="371.0" stroke="#d8d8d8" stroke-width="1"/>
+<text x="622" y="375.5" font-size="12" fill="#7a7a7a" text-anchor="end" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">20</text>
+<line x1="632" y1="292.7" x2="1047" y2="292.7" stroke="#ececec" stroke-width="1"/>
+<text x="622" y="297.2" font-size="12" fill="#7a7a7a" text-anchor="end" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">50</text>
+<line x1="632" y1="233.5" x2="1047" y2="233.5" stroke="#ececec" stroke-width="1"/>
+<text x="622" y="238.0" font-size="12" fill="#7a7a7a" text-anchor="end" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">100</text>
+<line x1="632" y1="174.3" x2="1047" y2="174.3" stroke="#ececec" stroke-width="1"/>
+<text x="622" y="178.8" font-size="12" fill="#7a7a7a" text-anchor="end" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">200</text>
+<line x1="632" y1="96.0" x2="1047" y2="96.0" stroke="#ececec" stroke-width="1"/>
+<text x="622" y="100.5" font-size="12" fill="#7a7a7a" text-anchor="end" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">500</text>
+<text x="584" y="233.5" font-size="13" fill="#7a7a7a" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif" font-style="italic" transform="rotate(-90 584 233.5)">Latency (µs)</text>
+<line x1="632.0" y1="371" x2="632.0" y2="376" stroke="#b8b8b8" stroke-width="1"/>
+<text x="632.0" y="392" font-size="11.5" fill="#7a7a7a" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">16 KB</text>
+<line x1="701.2" y1="371" x2="701.2" y2="376" stroke="#b8b8b8" stroke-width="1"/>
+<text x="701.2" y="392" font-size="11.5" fill="#7a7a7a" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">64 KB</text>
+<line x1="770.3" y1="371" x2="770.3" y2="376" stroke="#b8b8b8" stroke-width="1"/>
+<text x="770.3" y="392" font-size="11.5" fill="#7a7a7a" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">256 KB</text>
+<line x1="839.5" y1="371" x2="839.5" y2="376" stroke="#b8b8b8" stroke-width="1"/>
+<text x="839.5" y="392" font-size="11.5" fill="#7a7a7a" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">1 MB</text>
+<line x1="908.7" y1="371" x2="908.7" y2="376" stroke="#b8b8b8" stroke-width="1"/>
+<text x="908.7" y="392" font-size="11.5" fill="#7a7a7a" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">4 MB</text>
+<line x1="977.8" y1="371" x2="977.8" y2="376" stroke="#b8b8b8" stroke-width="1"/>
+<text x="977.8" y="392" font-size="11.5" fill="#7a7a7a" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">16 MB</text>
+<line x1="1047.0" y1="371" x2="1047.0" y2="376" stroke="#b8b8b8" stroke-width="1"/>
+<text x="1047.0" y="392" font-size="11.5" fill="#7a7a7a" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">64 MB</text>
+<text x="839.5" y="415" font-size="13" fill="#7a7a7a" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif" font-style="italic">Payload</text>
+<polygon points="632.0,312.0 701.2,314.4 770.3,313.7 839.5,300.4 908.7,268.9 944.1,240.2 908.7,271.5 839.5,312.6 770.3,335.2 701.2,339.0 632.0,339.6" fill="#5a850c" fill-opacity="0.08" stroke="none"/>
+<polyline points="632.0,312.0 701.2,314.4 770.3,313.7 839.5,300.4 908.7,268.9 977.8,212.8 1047.0,127.9" fill="none" stroke="#6b6b6b" stroke-width="1.8" stroke-dasharray="5 4" stroke-linejoin="round"/>
+<polyline points="632.0,339.6 701.2,339.0 770.3,335.2 839.5,312.6 908.7,271.5 977.8,210.2 1047.0,111.0" fill="none" stroke="#5a850c" stroke-width="2.6" stroke-linejoin="round"/>
+<circle cx="632.0" cy="312.0" r="2.8" fill="#fff" stroke="#6b6b6b" stroke-width="1.4"/>
+<circle cx="632.0" cy="339.6" r="3.6" fill="#5a850c"/>
+<circle cx="701.2" cy="314.4" r="2.8" fill="#fff" stroke="#6b6b6b" stroke-width="1.4"/>
+<circle cx="701.2" cy="339.0" r="3.6" fill="#5a850c"/>
+<circle cx="770.3" cy="313.7" r="2.8" fill="#fff" stroke="#6b6b6b" stroke-width="1.4"/>
+<circle cx="770.3" cy="335.2" r="3.6" fill="#5a850c"/>
+<circle cx="839.5" cy="300.4" r="2.8" fill="#fff" stroke="#6b6b6b" stroke-width="1.4"/>
+<circle cx="839.5" cy="312.6" r="3.6" fill="#5a850c"/>
+<circle cx="908.7" cy="268.9" r="2.8" fill="#fff" stroke="#6b6b6b" stroke-width="1.4"/>
+<circle cx="908.7" cy="271.5" r="3.6" fill="#5a850c"/>
+<circle cx="977.8" cy="212.8" r="2.8" fill="#fff" stroke="#6b6b6b" stroke-width="1.4"/>
+<circle cx="977.8" cy="210.2" r="3.6" fill="#5a850c"/>
+<circle cx="1047.0" cy="127.9" r="2.8" fill="#fff" stroke="#6b6b6b" stroke-width="1.4"/>
+<circle cx="1047.0" cy="111.0" r="3.6" fill="#5a850c"/>
+<line x1="40" y1="438" x2="1060" y2="438" stroke="#e5e5e5" stroke-width="1"/>
+<text x="550.0" y="464" font-size="15" fill="#393939" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">Bitwise match vs TP = 1, B = 1</text>
+<text x="413.0" y="494" font-size="12.5" fill="#393939" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">TP = 1</text>
+<text x="342.5" y="576.0" font-size="10.5" fill="#7a7a7a" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">B = 1</text>
+<text x="483.5" y="576.0" font-size="10.5" fill="#7a7a7a" text-anchor="end" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">2,048</text>
+<text x="580.0" y="494" font-size="12.5" fill="#393939" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">TP = 2</text>
+<text x="509.5" y="576.0" font-size="10.5" fill="#7a7a7a" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">B = 1</text>
+<text x="650.5" y="576.0" font-size="10.5" fill="#7a7a7a" text-anchor="end" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">2,048</text>
+<text x="747.0" y="494" font-size="12.5" fill="#393939" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">TP = 4</text>
+<text x="676.5" y="576.0" font-size="10.5" fill="#7a7a7a" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">B = 1</text>
+<text x="817.5" y="576.0" font-size="10.5" fill="#7a7a7a" text-anchor="end" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">2,048</text>
+<text x="330.5" y="516.0" font-size="12.5" fill="#393939" text-anchor="end" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">Stock cuBLAS + NCCL</text>
+<rect x="342.5" y="504.0" width="15" height="15" rx="2" fill="#cfe0a0"/>
+<rect x="360.5" y="504.0" width="15" height="15" rx="2" fill="#cfe0a0"/>
+<rect x="378.5" y="504.0" width="15" height="15" rx="2" fill="#cfe0a0"/>
+<rect x="396.5" y="504.0" width="15" height="15" rx="2" fill="#cfe0a0"/>
+<rect x="414.5" y="504.0" width="15" height="15" rx="2" fill="#f7b8b4"/>
+<rect x="432.5" y="504.0" width="15" height="15" rx="2" fill="#f7b8b4"/>
+<rect x="450.5" y="504.0" width="15" height="15" rx="2" fill="#f7b8b4"/>
+<rect x="468.5" y="504.0" width="15" height="15" rx="2" fill="#f7b8b4"/>
+<rect x="509.5" y="504.0" width="15" height="15" rx="2" fill="#f7b8b4"/>
+<rect x="527.5" y="504.0" width="15" height="15" rx="2" fill="#f7b8b4"/>
+<rect x="545.5" y="504.0" width="15" height="15" rx="2" fill="#f7b8b4"/>
+<rect x="563.5" y="504.0" width="15" height="15" rx="2" fill="#f7b8b4"/>
+<rect x="581.5" y="504.0" width="15" height="15" rx="2" fill="#f7b8b4"/>
+<rect x="599.5" y="504.0" width="15" height="15" rx="2" fill="#f7b8b4"/>
+<rect x="617.5" y="504.0" width="15" height="15" rx="2" fill="#f7b8b4"/>
+<rect x="635.5" y="504.0" width="15" height="15" rx="2" fill="#f7b8b4"/>
+<rect x="676.5" y="504.0" width="15" height="15" rx="2" fill="#f7b8b4"/>
+<rect x="694.5" y="504.0" width="15" height="15" rx="2" fill="#f7b8b4"/>
+<rect x="712.5" y="504.0" width="15" height="15" rx="2" fill="#f7b8b4"/>
+<rect x="730.5" y="504.0" width="15" height="15" rx="2" fill="#f7b8b4"/>
+<rect x="748.5" y="504.0" width="15" height="15" rx="2" fill="#f7b8b4"/>
+<rect x="766.5" y="504.0" width="15" height="15" rx="2" fill="#f7b8b4"/>
+<rect x="784.5" y="504.0" width="15" height="15" rx="2" fill="#f7b8b4"/>
+<rect x="802.5" y="504.0" width="15" height="15" rx="2" fill="#f7b8b4"/>
+<text x="831.5" y="516.0" font-size="12.5" fill="#ea3b40" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">4 / 24 exact</text>
+<text x="330.5" y="534.0" font-size="12.5" fill="#393939" text-anchor="end" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">Fixed tiles + NCCL</text>
+<rect x="342.5" y="522.0" width="15" height="15" rx="2" fill="#cfe0a0"/>
+<rect x="360.5" y="522.0" width="15" height="15" rx="2" fill="#cfe0a0"/>
+<rect x="378.5" y="522.0" width="15" height="15" rx="2" fill="#cfe0a0"/>
+<rect x="396.5" y="522.0" width="15" height="15" rx="2" fill="#cfe0a0"/>
+<rect x="414.5" y="522.0" width="15" height="15" rx="2" fill="#cfe0a0"/>
+<rect x="432.5" y="522.0" width="15" height="15" rx="2" fill="#cfe0a0"/>
+<rect x="450.5" y="522.0" width="15" height="15" rx="2" fill="#cfe0a0"/>
+<rect x="468.5" y="522.0" width="15" height="15" rx="2" fill="#cfe0a0"/>
+<rect x="509.5" y="522.0" width="15" height="15" rx="2" fill="#f7b8b4"/>
+<rect x="527.5" y="522.0" width="15" height="15" rx="2" fill="#f7b8b4"/>
+<rect x="545.5" y="522.0" width="15" height="15" rx="2" fill="#f7b8b4"/>
+<rect x="563.5" y="522.0" width="15" height="15" rx="2" fill="#f7b8b4"/>
+<rect x="581.5" y="522.0" width="15" height="15" rx="2" fill="#f7b8b4"/>
+<rect x="599.5" y="522.0" width="15" height="15" rx="2" fill="#f7b8b4"/>
+<rect x="617.5" y="522.0" width="15" height="15" rx="2" fill="#f7b8b4"/>
+<rect x="635.5" y="522.0" width="15" height="15" rx="2" fill="#f7b8b4"/>
+<rect x="676.5" y="522.0" width="15" height="15" rx="2" fill="#f7b8b4"/>
+<rect x="694.5" y="522.0" width="15" height="15" rx="2" fill="#f7b8b4"/>
+<rect x="712.5" y="522.0" width="15" height="15" rx="2" fill="#f7b8b4"/>
+<rect x="730.5" y="522.0" width="15" height="15" rx="2" fill="#f7b8b4"/>
+<rect x="748.5" y="522.0" width="15" height="15" rx="2" fill="#f7b8b4"/>
+<rect x="766.5" y="522.0" width="15" height="15" rx="2" fill="#f7b8b4"/>
+<rect x="784.5" y="522.0" width="15" height="15" rx="2" fill="#f7b8b4"/>
+<rect x="802.5" y="522.0" width="15" height="15" rx="2" fill="#f7b8b4"/>
+<text x="831.5" y="534.0" font-size="12.5" fill="#ea3b40" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">8 / 24 exact</text>
+<text x="330.5" y="552.0" font-size="12.5" fill="#393939" text-anchor="end" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif" font-weight="bold">Fleet-invariant</text>
+<rect x="342.5" y="540.0" width="15" height="15" rx="2" fill="#cfe0a0"/>
+<rect x="360.5" y="540.0" width="15" height="15" rx="2" fill="#cfe0a0"/>
+<rect x="378.5" y="540.0" width="15" height="15" rx="2" fill="#cfe0a0"/>
+<rect x="396.5" y="540.0" width="15" height="15" rx="2" fill="#cfe0a0"/>
+<rect x="414.5" y="540.0" width="15" height="15" rx="2" fill="#cfe0a0"/>
+<rect x="432.5" y="540.0" width="15" height="15" rx="2" fill="#cfe0a0"/>
+<rect x="450.5" y="540.0" width="15" height="15" rx="2" fill="#cfe0a0"/>
+<rect x="468.5" y="540.0" width="15" height="15" rx="2" fill="#cfe0a0"/>
+<rect x="509.5" y="540.0" width="15" height="15" rx="2" fill="#cfe0a0"/>
+<rect x="527.5" y="540.0" width="15" height="15" rx="2" fill="#cfe0a0"/>
+<rect x="545.5" y="540.0" width="15" height="15" rx="2" fill="#cfe0a0"/>
+<rect x="563.5" y="540.0" width="15" height="15" rx="2" fill="#cfe0a0"/>
+<rect x="581.5" y="540.0" width="15" height="15" rx="2" fill="#cfe0a0"/>
+<rect x="599.5" y="540.0" width="15" height="15" rx="2" fill="#cfe0a0"/>
+<rect x="617.5" y="540.0" width="15" height="15" rx="2" fill="#cfe0a0"/>
+<rect x="635.5" y="540.0" width="15" height="15" rx="2" fill="#cfe0a0"/>
+<rect x="676.5" y="540.0" width="15" height="15" rx="2" fill="#cfe0a0"/>
+<rect x="694.5" y="540.0" width="15" height="15" rx="2" fill="#cfe0a0"/>
+<rect x="712.5" y="540.0" width="15" height="15" rx="2" fill="#cfe0a0"/>
+<rect x="730.5" y="540.0" width="15" height="15" rx="2" fill="#cfe0a0"/>
+<rect x="748.5" y="540.0" width="15" height="15" rx="2" fill="#cfe0a0"/>
+<rect x="766.5" y="540.0" width="15" height="15" rx="2" fill="#cfe0a0"/>
+<rect x="784.5" y="540.0" width="15" height="15" rx="2" fill="#cfe0a0"/>
+<rect x="802.5" y="540.0" width="15" height="15" rx="2" fill="#cfe0a0"/>
+<text x="831.5" y="552.0" font-size="12.5" fill="#5a850c" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif" font-weight="bold">24 / 24 exact</text>
+</svg>

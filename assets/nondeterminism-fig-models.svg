@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 246">
+<rect width="1060" height="246" fill="#fff"/>
+<text x="530.0" y="30" font-size="15" fill="#393939" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">Bitwise match, three architectures</text>
+<text x="250.0" y="58" font-size="13" fill="#393939" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">Qwen3-8B · vLLM</text>
+<line x1="137.0" y1="65" x2="363.0" y2="65" stroke="#d8d8d8" stroke-width="1"/>
+<text x="151.0" y="106" font-size="10.5" fill="#7a7a7a" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">H100</text>
+<text x="217.0" y="106" font-size="10.5" fill="#7a7a7a" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">B200</text>
+<text x="283.0" y="106" font-size="10.5" fill="#7a7a7a" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">H100 = B200</text>
+<text x="349.0" y="93" font-size="10.5" fill="#7a7a7a" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">decode =</text>
+<text x="349.0" y="106" font-size="10.5" fill="#7a7a7a" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">prefill</text>
+<text x="540.0" y="58" font-size="13" fill="#393939" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">Inkling-2-Mini</text>
+<line x1="427.0" y1="65" x2="653.0" y2="65" stroke="#d8d8d8" stroke-width="1"/>
+<text x="441.0" y="106" font-size="10.5" fill="#7a7a7a" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">H100</text>
+<text x="507.0" y="106" font-size="10.5" fill="#7a7a7a" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">B200</text>
+<text x="573.0" y="106" font-size="10.5" fill="#7a7a7a" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">H100 = B200</text>
+<text x="639.0" y="93" font-size="10.5" fill="#7a7a7a" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">decode =</text>
+<text x="639.0" y="106" font-size="10.5" fill="#7a7a7a" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">prefill</text>
+<text x="830.0" y="58" font-size="13" fill="#393939" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">Qwen3.5-9B</text>
+<line x1="717.0" y1="65" x2="943.0" y2="65" stroke="#d8d8d8" stroke-width="1"/>
+<text x="731.0" y="106" font-size="10.5" fill="#7a7a7a" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">H100</text>
+<text x="797.0" y="106" font-size="10.5" fill="#7a7a7a" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">B200</text>
+<text x="863.0" y="106" font-size="10.5" fill="#7a7a7a" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">H100 = B200</text>
+<text x="929.0" y="93" font-size="10.5" fill="#7a7a7a" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">decode =</text>
+<text x="929.0" y="106" font-size="10.5" fill="#7a7a7a" text-anchor="middle" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">prefill</text>
+<text x="125.0" y="138.5" font-size="12.5" fill="#393939" text-anchor="end" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">Stock</text>
+<rect x="137.0" y="120.0" width="28" height="28" rx="2" fill="#f7b8b4"/>
+<rect x="203.0" y="120.0" width="28" height="28" rx="2" fill="#f7b8b4"/>
+<rect x="269.0" y="120.0" width="28" height="28" rx="2" fill="#f7b8b4"/>
+<rect x="335.0" y="120.0" width="28" height="28" rx="2" fill="#f7b8b4"/>
+<rect x="427.0" y="120.0" width="28" height="28" rx="2" fill="#f7b8b4"/>
+<rect x="493.0" y="120.0" width="28" height="28" rx="2" fill="#f7b8b4"/>
+<rect x="559.0" y="120.0" width="28" height="28" rx="2" fill="#f7b8b4"/>
+<rect x="625.0" y="120.0" width="28" height="28" rx="2" fill="#f7b8b4"/>
+<rect x="717.0" y="120.0" width="28" height="28" rx="2" fill="#f7b8b4"/>
+<rect x="783.0" y="120.0" width="28" height="28" rx="2" fill="#f7b8b4"/>
+<rect x="849.0" y="120.0" width="28" height="28" rx="2" fill="#f7b8b4"/>
+<rect x="915.0" y="120.0" width="28" height="28" rx="2" fill="#f7b8b4"/>
+<text x="959.0" y="138.5" font-size="12.5" fill="#ea3b40" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">0 / 12 exact</text>
+<text x="125.0" y="172.5" font-size="12.5" fill="#393939" text-anchor="end" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">Fixed tiles</text>
+<rect x="137.0" y="154.0" width="28" height="28" rx="2" fill="#cfe0a0"/>
+<rect x="203.0" y="154.0" width="28" height="28" rx="2" fill="#cfe0a0"/>
+<rect x="269.0" y="154.0" width="28" height="28" rx="2" fill="#f7b8b4"/>
+<rect x="335.0" y="154.0" width="28" height="28" rx="2" fill="#f7b8b4"/>
+<rect x="427.0" y="154.0" width="28" height="28" rx="2" fill="#f7b8b4"/>
+<rect x="493.0" y="154.0" width="28" height="28" rx="2" fill="#f7b8b4"/>
+<rect x="559.0" y="154.0" width="28" height="28" rx="2" fill="#f7b8b4"/>
+<rect x="625.0" y="154.0" width="28" height="28" rx="2" fill="#f7b8b4"/>
+<rect x="717.0" y="154.0" width="28" height="28" rx="2" fill="#cfe0a0"/>
+<rect x="783.0" y="154.0" width="28" height="28" rx="2" fill="#cfe0a0"/>
+<rect x="849.0" y="154.0" width="28" height="28" rx="2" fill="#f7b8b4"/>
+<rect x="915.0" y="154.0" width="28" height="28" rx="2" fill="#f7b8b4"/>
+<text x="959.0" y="172.5" font-size="12.5" fill="#ea3b40" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif">4 / 12 exact</text>
+<text x="125.0" y="206.5" font-size="12.5" fill="#393939" text-anchor="end" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif" font-weight="bold">Fleet-invariant</text>
+<rect x="137.0" y="188.0" width="28" height="28" rx="2" fill="#cfe0a0"/>
+<rect x="203.0" y="188.0" width="28" height="28" rx="2" fill="#cfe0a0"/>
+<rect x="269.0" y="188.0" width="28" height="28" rx="2" fill="#cfe0a0"/>
+<rect x="335.0" y="188.0" width="28" height="28" rx="2" fill="#cfe0a0"/>
+<rect x="427.0" y="188.0" width="28" height="28" rx="2" fill="#cfe0a0"/>
+<rect x="493.0" y="188.0" width="28" height="28" rx="2" fill="#cfe0a0"/>
+<rect x="559.0" y="188.0" width="28" height="28" rx="2" fill="#cfe0a0"/>
+<rect x="625.0" y="188.0" width="28" height="28" rx="2" fill="#cfe0a0"/>
+<rect x="717.0" y="188.0" width="28" height="28" rx="2" fill="#cfe0a0"/>
+<rect x="783.0" y="188.0" width="28" height="28" rx="2" fill="#cfe0a0"/>
+<rect x="849.0" y="188.0" width="28" height="28" rx="2" fill="#cfe0a0"/>
+<rect x="915.0" y="188.0" width="28" height="28" rx="2" fill="#cfe0a0"/>
+<text x="959.0" y="206.5" font-size="12.5" fill="#5a850c" font-family="'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif" font-weight="bold">12 / 12 exact</text>
+</svg>
