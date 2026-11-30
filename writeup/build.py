@@ -1,0 +1,262 @@
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["markdown-it-py>=3", "mdit-py-plugins>=0.4"]
+# ///
+"""Build index.html from the post's Obsidian markdown.
+
+    uv run build.py
+
+Handles the Obsidian-specific pieces of the draft: `![[file.svg|width]]`
+embeds (with a following `**Figure (...).**` line as the caption), `[^n]`
+footnotes (rendered as margin notes), `$...$` / `$$...$$` math (typeset by
+KaTeX in the browser), and the author/repo lines at the top.
+"""
+
+from __future__ import annotations
+
+import html
+import re
+from pathlib import Path
+
+from markdown_it import MarkdownIt
+from mdit_py_plugins.dollarmath import dollarmath_plugin
+
+HERE = Path(__file__).resolve().parent
+SOURCE = HERE / "Deterministic LLMs, From a Register to a Fleet.md"
+OUT = HERE / "index.html"
+TEMPLATE = HERE / "template.html"
+ASSETS = HERE.parent / "assets"  # figures are shared with the README
+PUBLISHED = (2026, 11)  # year, month used in the citation block
+PAGE_URL = "https://pherber3.github.io/fleet-invariant-ops/writeup/"  # where the post is hosted (GitHub Pages)
+
+ALT = {
+    "nondeterminism-visual-2.svg": "Layout matrix over register, lane, and warp bits: the diagonal and upper triangle may hold ones, everything below the diagonal must be zero.",
+    "nondeterminism-visual-4.svg": "Chains, trees, and hardware atoms compared by which reorderings of their inputs keep the bits identical.",
+    "nondeterminism-visual-5.svg": "Fixed K chunks: prefill walks the chunks in order on one SM, decode computes them on separate SMs and adds the partial sums from chunk 0 upward.",
+    "nondeterminism-visual-6.svg": "One fixed binary reduction tree over four chunks; with more GPUs, more of its additions cross NVLink.",
+    "nondeterminism-visual-7.svg": "The same reduction tree on one GPU, one node of four GPUs, and two nodes of two GPUs; only the top addition crosses the network.",
+    "nondeterminism-visual-8.svg": "An NVFP4 atom of 64 elements in four scale blocks, with which moves keep the bits and the ladder of allowed matrices from chain to unscaled atom.",
+    "nondeterminism-fig-gemm.svg": "BF16 GEMM throughput and bit flips across batch sizes on H100 and B200 for cuBLAS, fixed tiles, and fleet-invariant kernels.",
+    "nondeterminism-fig-tp.svg": "AllReduce latency on 2 and 4 H100s for NCCL and the fixed butterfly, with a parity strip across TP sizes and batch sizes.",
+    "nondeterminism-fig-5d.svg": "Bitwise parity against one GPU for DP, PP, CP, TP, and EP on 1x2, 1x4, and 2x2 H100 layouts.",
+    "nondeterminism-fig-models.svg": "Parity grid for Qwen3-8B, Inkling-2-Mini, and Qwen3.5-9B: batch invariance on H100 and B200, H100 equals B200, and decode equals prefill.",
+    "nondeterminism-fig-rlvr.svg": "Cross-fleet RLVR over 300 steps: share of flipped tokens per arm and reward curves.",
+}
+
+EMBED = re.compile(r"^!\[\[([^|\]]+)(?:\|(\d+))?\]\]\s*$")
+CAPTION = re.compile(r"^\*\*Figure\b")
+FOOTDEF = re.compile(r"^\[\^([^\]]+)\]:\s*(.*)$")
+EPIGRAPH = re.compile(r'^\*(".+")\*\s*$')
+
+
+def slugify(text: str) -> str:
+    text = re.sub(r"[`*_$\\'’]", "", text).lower()
+    return re.sub(r"[^a-z0-9]+", "-", text).strip("-")
+
+
+def make_md() -> MarkdownIt:
+    md = MarkdownIt("commonmark", {"html": True, "typographer": True})
+    md.enable(["table", "strikethrough", "smartquotes"])  # curly quotes only; no other replacements
+
+    def math(content: str, options: dict) -> str:
+        display = options.get("display_mode", False)
+        tag = "div" if display else "span"
+        cls = "tex tex-display" if display else "tex"
+        return f'<{tag} class="{cls}">{html.escape(content.strip())}</{tag}>'
+
+    dollarmath_plugin(md, allow_space=True, allow_digits=False, double_inline=True, renderer=math)
+    return md
+
+
+def build() -> None:
+    md = make_md()
+    lines = SOURCE.read_text(encoding="utf-8").splitlines()
+
+    # Byline: "*Name*" then "[label](url)" before the first heading.
+    author, repo, repo_label = "", "", ""
+    while lines and not lines[0].startswith("#"):
+        line = lines.pop(0).strip()
+        if m := re.fullmatch(r"\*(.+)\*", line):
+            author = m.group(1)
+        elif m := re.fullmatch(r"\[([^\]]*)\]\((.+)\)", line):
+            repo_label, repo = m.group(1), m.group(2)
+
+    notes: dict[str, str] = {}
+    body: list[str] = []
+    blocks: dict[str, str] = {}
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if line.strip() == "---":  # section rules: headings already separate sections
+            i += 1
+            continue
+        if m := FOOTDEF.match(line):
+            notes[m.group(1)] = m.group(2)
+            i += 1
+            continue
+        if line.strip() == "# Intro":
+            i += 1
+            continue
+        if m := EPIGRAPH.match(line):
+            key = f"@@BLOCK{len(blocks)}@@"
+            blocks[key] = f'<blockquote class="epigraph"><p>{md.renderInline(m.group(1))}</p></blockquote>'
+            body.append(key)
+            i += 1
+            continue
+        if m := EMBED.match(line):
+            name, width = m.group(1), m.group(2)
+            caption = ""
+            if i + 1 < len(lines) and CAPTION.match(lines[i + 1]):
+                caption = lines[i + 1]
+                i += 1
+            svg_path = ASSETS / name
+            if not svg_path.is_file():
+                raise SystemExit(f"figure not found in {ASSETS}: {name}")
+            native = re.search(r'<svg\b[^>]*?\sviewBox="[\d.\s-]+?\s([\d.]+)\s[\d.]+"', svg_path.read_text(encoding="utf-8"))
+            native_attr = f' data-native-width="{native.group(1)}"' if native else ""
+            src = html.escape(f"../assets/{name}")
+            width_attr = f' width="{width}"' if width else ""
+            alt = html.escape(ALT.get(name, ""), quote=True)
+            fig = (
+                f'<figure><a class="fig-link" href="{src}" title="Zoom in">'
+                f'<img src="{src}"{width_attr}{native_attr} alt="{alt}" loading="lazy" decoding="async"></a>'
+            )
+            if caption:
+                fig += f"<figcaption>{md.renderInline(caption)}</figcaption>"
+            fig += "</figure>"
+            key = f"@@BLOCK{len(blocks)}@@"
+            blocks[key] = fig
+            body.append(key)
+            i += 1
+            continue
+        if line.startswith("#"):
+            line = "#" + line  # the post title is the only <h1>
+        body.append(line)
+        i += 1
+
+    # Footnotes become margin notes, numbered in order of first reference.
+    order: list[str] = []
+
+    def ref(m: re.Match) -> str:
+        label = m.group(1)
+        if label not in order:
+            order.append(label)
+        return f"@@NOTE{order.index(label) + 1}@@"
+
+    text = re.sub(r"\[\^([^\]]+)\]", ref, "\n".join(body))
+    missing = [label for label in order if label not in notes]
+    if missing:
+        raise SystemExit(f"footnotes referenced but not defined: {missing}")
+
+    env: dict = {}
+    tokens = md.parse(text, env)
+    toc: list[tuple[int, str, str]] = [(2, "intro", "Introduction")]
+    used: set[str] = {"intro"}
+    for idx, tok in enumerate(tokens):
+        if tok.type == "heading_open":
+            inline = tokens[idx + 1]
+            title = inline.content
+            slug = base = slugify(title)
+            n = 2
+            while slug in used:
+                slug, n = f"{base}-{n}", n + 1
+            used.add(slug)
+            tok.attrSet("id", slug)
+            toc.append((int(tok.tag[1]), slug, md.renderInline(title)))
+    article = md.renderer.render(tokens, md.options, env)
+    # Keep punctuation on the same line as the inline formula before it.
+    article = re.sub(
+        r'(<span class="math inline"><span class="tex">[^<]*</span></span>)([,.;:)])',
+        r'<span class="nobr">\1\2</span>',
+        article,
+    )
+
+    for key, block in blocks.items():
+        article = article.replace(f"<p>{key}</p>", block)
+    for n, label in enumerate(order, 1):
+        note = md.renderInline(notes[label])
+        article = article.replace(
+            f"@@NOTE{n}@@",
+            f'<label class="sn-ref" for="sn-{n}" aria-label="Note {n}">{n}</label>'
+            f'<input type="checkbox" class="sn-toggle" id="sn-{n}">'
+            f'<span class="sidenote" role="note"><span class="sn-num">{n}</span>{note}</span>',
+        )
+    leftover = re.findall(r"@@(?:BLOCK|NOTE)\d+@@", article)
+    if leftover:
+        raise SystemExit(f"unplaced blocks: {leftover}")
+
+    title = SOURCE.stem
+    article += citation_section(author, title, PAGE_URL)
+    toc.append((2, "citation", "Citation"))
+    toc_html = ['<ol class="toc-list">']
+    open_sub = False
+    for level, slug, label in toc:
+        if level == 2:
+            if open_sub:
+                toc_html.append("</ol></li>")
+                open_sub = False
+            elif len(toc_html) > 1:
+                toc_html.append("</li>")
+            toc_html.append(f'<li><a href="#{slug}" data-target="{slug}">{label}</a>')
+        else:
+            if not open_sub:
+                toc_html.append("<ol>")
+                open_sub = True
+            toc_html.append(f'<li><a href="#{slug}" data-target="{slug}">{label}</a></li>')
+    toc_html.append("</ol></li></ol>" if open_sub else "</li></ol>")
+
+    first_para = re.search(r"<p>(?!<)(.+?)</p>", article)
+    description = re.sub(r"<[^>]+>", "", first_para.group(1)) if first_para else title
+
+    byline = html.escape(author)
+    if repo:
+        byline += (
+            f' <span class="sep" aria-hidden="true">·</span> '
+            f'<a href="{html.escape(repo)}">{html.escape(repo_label)}</a>'
+        )
+
+    page = (
+        TEMPLATE.read_text(encoding="utf-8")
+        .replace("{{title}}", html.escape(title))
+        .replace("{{description}}", html.escape(description, quote=True))
+        .replace("{{author}}", html.escape(author))
+        .replace("{{url}}", html.escape(PAGE_URL))
+        .replace("{{byline}}", byline)
+        .replace("{{toc}}", "".join(toc_html))
+        .replace("{{article}}", article)
+    )
+    OUT.write_text(page, encoding="utf-8")
+    print(f"wrote {OUT.name}: {len(toc)} sections, {len(blocks)} blocks, {len(order)} notes")
+
+
+def citation_section(author: str, title: str, url: str) -> str:
+    year, month = PUBLISHED
+    first, _, last = author.rpartition(" ")
+    month_name = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")[month - 1]
+    key = f"{last.lower()}{year}{re.sub(r'[^a-z]', '', title.split()[0].lower())}"
+    plain = f'{last}, {first}, "{title}", {month_name} {year}.'
+    if url:
+        plain += f"\n{url}"
+    bibtex = "\n".join(
+        [
+            f"@misc{{{key},",
+            f"  author = {{{author}}},",
+            f"  title = {{{title}}},",
+            f"  year = {{{year}}},",
+            f"  month = {{{month_name.lower()}}},",
+            *([f"  url = {{{url}}}"] if url else []),
+            "}",
+        ]
+    )
+    block = '<div class="cite-block"><button type="button" class="copy" aria-label="Copy">Copy</button><pre><code>{}</code></pre></div>'
+    return (
+        '\n<section class="citation">\n<h2 id="citation">Citation</h2>\n'
+        "<p>Please cite this work as:</p>\n"
+        f"{block.format(html.escape(plain))}\n"
+        "<p>Or use the BibTeX citation:</p>\n"
+        f"{block.format(html.escape(bibtex))}\n</section>\n"
+    )
+
+
+if __name__ == "__main__":
+    build()

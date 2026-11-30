@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import math
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +21,13 @@ OUT_DIR = Path(__file__).resolve().parent / "out"
 SVG_DIR = OUT_DIR / "svg"
 HTML_DIR = OUT_DIR / "html"
 
-FONT = "'Iowan Old Style BT','Iowan Old Style','Palatino Linotype',Georgia,serif"
+sys.path.insert(0, str(REPO_ROOT / "assets" / "fonts"))
+from svg_font import FONT_STACK as FONT, embed  # noqa: E402  (Newsreader, embedded into every SVG)
+
+
+def write_svg(path: Path, lines: list[str]) -> None:
+    path.write_text(embed("\n".join(lines)), encoding="utf-8")
+
 # Palette shared with the blog figures: olive = ours / same bits, grey dashed = stock,
 # amber = fixed tiles (TML's batch-invariant kernels), plum = stock + TIS. Red stays reserved for "bits cross".
 C_OURS = "#5a850c"
@@ -263,7 +270,7 @@ def render_gemm_svg(shape: str, h_rows: list[dict[str, float]], b_rows: list[dic
         gemm_panel_svg(b_rows, "B200", flips_markup(b_flips), 632, 122, 362, 285),
         "</svg>",
     ]
-    out_path.write_text("\n".join(svg), encoding="utf-8")
+    write_svg(out_path, svg)
 
 
 def render_gemm_2x2(rows_by_shape: dict[str, tuple], out_path: Path) -> None:
@@ -288,7 +295,7 @@ def render_gemm_2x2(rows_by_shape: dict[str, tuple], out_path: Path) -> None:
         svg.append(gemm_panel_svg(h_rows, "H100", flips_markup(h_flips), 82, top + 100, 362, 240))
         svg.append(gemm_panel_svg(b_rows, "B200", flips_markup(b_flips), 632, top + 100, 362, 240))
     svg.append("</svg>")
-    out_path.write_text("\n".join(svg), encoding="utf-8")
+    write_svg(out_path, svg)
 
 
 def generate_all_gemm_figures(h100: dict, b200: dict) -> None:
@@ -544,7 +551,7 @@ def generate_tp_figure(tp_data: dict) -> None:
         parity_strip(452),
         "</svg>",
     ]
-    (SVG_DIR / "fig3_tp_allreduce_butterfly.svg").write_text("\n".join(svg), encoding="utf-8")
+    write_svg(SVG_DIR / "fig3_tp_allreduce_butterfly.svg", svg)
 
     # Plotly HTML
     traces = []
@@ -646,7 +653,7 @@ def generate_5d_multinode_figure(d5: dict) -> None:
         sx_end = x_cells + len(axes) * gw + (len(axes) - 1) * ggap + 14
         svg.append(f'<text x="{sx_end:.1f}" y="{ry + cs/2 + 4.5:.1f}" font-size="12.5" fill="{col}" font-family="{FONT}"{weight}>{exact} / {total} exact</text>')
     svg.append("</svg>")
-    (SVG_DIR / "fig3b_5d_multinode.svg").write_text("\n".join(svg), encoding="utf-8")
+    write_svg(SVG_DIR / "fig3b_5d_multinode.svg", svg)
 
 def generate_models_parity_figure(serving: dict, modern: dict) -> None:
     """Exact-match grid for three architectures: batch stability per chip and H100 == B200."""
@@ -735,7 +742,7 @@ def generate_models_parity_figure(serving: dict, modern: dict) -> None:
         col = C_OURS if exact == total else C_CROSS
         svg.append(f'<text x="{starts[-1] + gws[-1] + 16:.1f}" y="{ry + cs/2 + 4.5:.1f}" font-size="12.5" fill="{col}" font-family="{FONT}"{weight}>{exact} / {total} exact</text>')
     svg.append("</svg>")
-    (SVG_DIR / "fig6_models_parity.svg").write_text("\n".join(svg), encoding="utf-8")
+    write_svg(SVG_DIR / "fig6_models_parity.svg", svg)
 
 
 
@@ -841,7 +848,7 @@ def generate_rlvr_figure(rl_data: dict) -> None:
     svg.append(f'<text x="{x0:.1f}" y="{bot_y0-10:.1f}" font-size="12.5" fill="{C_OURS}" font-style="italic" font-family="{FONT}">Fleet-invariant: KL = 0</text>')
 
     svg.append("</svg>")
-    (SVG_DIR / "fig5_rlvr_300steps.svg").write_text("\n".join(svg), encoding="utf-8")
+    write_svg(SVG_DIR / "fig5_rlvr_300steps.svg", svg)
 
     # Plotly HTML (stacked 2-row layout matching TML Fig. 16)
     traces = []

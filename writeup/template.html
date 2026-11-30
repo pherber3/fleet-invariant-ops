@@ -1,0 +1,649 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{title}}</title>
+<meta name="author" content="{{author}}">
+<meta name="description" content="{{description}}">
+<meta property="og:title" content="{{title}}">
+<meta property="og:description" content="{{description}}">
+<meta property="og:type" content="article">
+<meta property="og:url" content="{{url}}">
+<link rel="canonical" href="{{url}}">
+<link rel="preload" href="../assets/fonts/Newsreader-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous">
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
+<script>
+  // Apply a saved light/dark choice before first paint; otherwise the system setting applies.
+  try { const t = localStorage.getItem('theme'); if (t) document.documentElement.dataset.theme = t; } catch {}
+</script>
+<style>
+@font-face {
+  font-family: 'Newsreader';
+  font-style: normal;
+  font-weight: 200 800;
+  font-display: swap;
+  src: url('../assets/fonts/Newsreader-latin.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'Newsreader';
+  font-style: italic;
+  font-weight: 200 800;
+  font-display: swap;
+  src: url('../assets/fonts/Newsreader-latin-italic.woff2') format('woff2');
+}
+
+:root {
+  --bg: #fff;
+  --ink: #1e1e1c;
+  --muted: #66655f;
+  --faint: #9b9a94;
+  --sub: #85847d;
+  --rule: #e5e3dc;
+  --wash: #f5f4f0;
+  --accent: #5a850c;
+  --select: #e3ecd0;
+  --dim: rgba(28, 28, 26, 0.6);
+  --serif: 'Newsreader', Georgia, serif;
+  --mono: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  --toc: 228px;
+  --text: 720px;
+  --margin: 300px;
+  --note: 252px;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #161615; --ink: #e7e5de; --muted: #aaa89f; --faint: #78766f; --sub: #8e8c85;
+    --rule: #2f2e2b; --wash: #242421; --accent: #9cc35a; --select: #3a4a22; --dim: rgba(0, 0, 0, 0.72);
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #161615; --ink: #e7e5de; --muted: #aaa89f; --faint: #78766f; --sub: #8e8c85;
+  --rule: #2f2e2b; --wash: #242421; --accent: #9cc35a; --select: #3a4a22; --dim: rgba(0, 0, 0, 0.72);
+  color-scheme: dark;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html { font-size: 112.5%; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+@media (prefers-reduced-motion: no-preference) { html { scroll-behavior: smooth; } }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font: 1.1111rem/1.6 var(--serif);
+  font-kerning: normal;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+}
+
+::selection { background: var(--select); }
+
+a {
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.18em;
+  text-decoration-color: color-mix(in srgb, var(--accent) 50%, transparent);
+}
+a:hover { text-decoration-color: var(--accent); }
+a:focus-visible, label:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
+
+/* ---------- layout ---------- */
+
+.page {
+  display: grid;
+  grid-template-columns: var(--toc) var(--text) var(--margin);
+  justify-content: center;
+  padding: 0 1.5rem;
+}
+main { grid-column: 2; min-width: 0; }
+
+/* ---------- table of contents ---------- */
+
+.toc {
+  grid-column: 1;
+  grid-row: 1;
+  position: sticky;
+  top: 0;
+  align-self: start;
+  max-height: 100vh;
+  overflow-y: auto;
+  padding: 6.4rem 2.6rem 2rem 0;
+  scrollbar-width: none;
+}
+.toc::-webkit-scrollbar { display: none; }
+
+.toc-label {
+  margin: 0 0 0.9rem;
+  font-size: 0.8rem;
+  color: var(--faint);
+}
+
+.toc-list, .toc-list ol { list-style: none; margin: 0; padding: 0; }
+.toc-list > li { margin: 0 0 0.55rem; }
+.toc-list ol { margin: 0.3rem 0 0.2rem; }
+.toc-list ol li { margin: 0.18rem 0; }
+
+.toc a {
+  display: block;
+  padding-left: 0.85rem;
+  border-left: 2px solid transparent;
+  color: var(--muted);
+  font-size: 0.86rem;
+  line-height: 1.38;
+  text-decoration: none;
+  transition: color 0.15s, border-color 0.15s;
+}
+.toc ol ol a { padding-left: 1.7rem; font-size: 0.8rem; color: var(--sub); }
+.toc a:hover { color: var(--ink); }
+.toc a.in-section { color: var(--ink); }
+.toc a[aria-current="location"] { color: var(--ink); border-left-color: var(--accent); }
+
+.toc-inline { display: none; }
+
+/* ---------- header ---------- */
+
+.post-header { padding: 6rem 0 0; }
+.post-header h1 {
+  margin: 0;
+  font-size: 2.55rem;
+  line-height: 1.12;
+  font-weight: 600;
+  letter-spacing: -0.012em;
+  text-wrap: balance;
+}
+.byline { margin: 1.1rem 0 0; color: var(--muted); font-size: 0.98rem; }
+.byline .sep { margin: 0 0.35em; color: var(--faint); }
+
+/* light/dark switch: fixed in the top-right corner */
+.theme-toggle {
+  position: fixed;
+  top: 1rem;
+  right: 1.1rem;
+  z-index: 5;
+  display: grid;
+  place-items: center;
+  width: 2.1rem;
+  height: 2.1rem;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 50%;
+  background: var(--bg);
+  color: var(--faint);
+  cursor: pointer;
+  transition: color 0.15s, border-color 0.15s;
+}
+.theme-toggle:hover { color: var(--ink); border-color: var(--rule); }
+.theme-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.theme-toggle svg { width: 1.05rem; height: 1.05rem; }
+.theme-toggle .sun { display: none; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .theme-toggle .sun { display: block; }
+  :root:not([data-theme="light"]) .theme-toggle .moon { display: none; }
+}
+:root[data-theme="dark"] .theme-toggle .sun { display: block; }
+:root[data-theme="dark"] .theme-toggle .moon { display: none; }
+
+/* ---------- article ---------- */
+
+article { display: flow-root; padding-bottom: 2rem; }
+
+article p { margin: 0 0 1.15rem; hanging-punctuation: first; }
+
+h2, h3 { scroll-margin-top: 2rem; text-wrap: balance; }
+article h2 {
+  margin: 3.8rem 0 1rem;
+  font-size: 1.62rem;
+  line-height: 1.22;
+  font-weight: 600;
+  letter-spacing: -0.006em;
+}
+article h3 {
+  margin: 2.6rem 0 0.7rem;
+  font-size: 1.2rem;
+  line-height: 1.3;
+  font-weight: 600;
+}
+
+.epigraph {
+  margin: 2.6rem 0 2.4rem;
+  padding: 0;
+  text-align: center;
+  font-style: italic;
+  color: var(--muted);
+  font-size: 1.06rem;
+}
+.epigraph p { margin: 0; }
+
+strong { font-weight: 600; }
+
+article ul, article ol { margin: 0 0 1.2rem; padding-left: 1.35rem; }
+article li { margin: 0 0 0.35rem; padding-left: 0.15rem; }
+article li::marker { color: var(--faint); }
+
+code {
+  font-family: var(--mono);
+  font-size: 0.78em;
+  padding: 0.06em 0.22em;
+  border-radius: 3px;
+  background: var(--wash);
+  white-space: nowrap;
+}
+
+/* tables: two rules and a header line, nothing else */
+article table {
+  display: block;
+  width: max-content;
+  max-width: 100%;
+  overflow-x: auto;
+  margin: 1.7rem auto 1.9rem;
+  border-collapse: collapse;
+  font-size: 0.92rem;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+}
+article thead { border-top: 1px solid var(--ink); border-bottom: 1px solid var(--ink); }
+article tbody { border-bottom: 1px solid var(--ink); }
+article th, article td { padding: 0.42rem 1.4rem 0.42rem 0; text-align: left; vertical-align: baseline; }
+article th:last-child, article td:last-child { padding-right: 0; }
+article th { font-weight: 600; }
+article tbody tr + tr td { border-top: 1px solid var(--rule); }
+
+/* math */
+.tex-display {
+  margin: 1.5rem 0 1.6rem;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.25rem 0;
+}
+.katex { font-size: 1.08em; }
+.katex-display { margin: 0; }
+.tex:not(.katex-ready) { font-family: var(--mono); font-size: 0.85em; color: var(--muted); }
+.nobr { white-space: nowrap; }
+
+/* figures stay within the text column; the margin belongs to notes */
+figure {
+  margin: 2.4rem 0 2.6rem;
+}
+figure img { display: block; max-width: 100%; height: auto; margin: 0 auto; }
+.fig-link { display: block; cursor: zoom-in; }
+
+/* zoomed figure: grows from its place in the text over a dimmed page */
+html { scrollbar-gutter: stable; }
+html.zoom-open { overflow: hidden; }
+.zoom {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: transparent;
+  cursor: zoom-out;
+  transition: background-color 0.3s ease;
+}
+.zoom.is-open { background: var(--dim); }
+.zoom-card {
+  position: absolute;
+  margin: 0;
+  padding: 22px 24px 20px;
+  background: var(--bg);
+  border-radius: 3px;
+  box-shadow: 0 12px 48px rgba(0, 0, 0, 0.25);
+  transform-origin: 0 0;
+  transition: transform 0.32s cubic-bezier(0.2, 0.7, 0.2, 1);
+}
+.zoom-card img { display: block; width: 100%; max-width: none; height: auto; }
+.zoom-card figcaption { max-width: 780px; }
+@media (max-width: 699px) {
+  .zoom-card { padding: 14px; }
+  /* the figure pans sideways; keep the caption on screen while it does */
+  .zoom-card figcaption { position: sticky; left: 14px; max-width: calc(100vw - 52px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .zoom, .zoom-card { transition: none; }
+}
+figcaption {
+  margin-top: 1rem;
+  font-size: 0.86rem;
+  line-height: 1.52;
+  color: var(--muted);
+}
+figcaption strong { color: var(--ink); font-weight: 600; }
+figcaption code { font-size: 0.85em; }
+
+/* ---------- margin notes ---------- */
+
+.sn-toggle { display: none; }
+.sn-ref {
+  font-size: 0.68em;
+  line-height: 0;
+  vertical-align: super;
+  padding: 0 0.12em;
+  color: var(--accent);
+  font-weight: 600;
+  font-variant-numeric: lining-nums;
+}
+.sidenote {
+  float: right;
+  clear: right;
+  width: var(--note);
+  margin: 0.3rem calc(-1 * var(--margin)) 1.2rem 0;
+  font-size: 0.82rem;
+  line-height: 1.5;
+  color: var(--muted);
+  transition: color 0.15s;
+}
+.sidenote code { font-size: 0.85em; }
+.sn-num { margin-right: 0.4em; color: var(--accent); font-weight: 600; }
+.sn-ref:hover ~ .sidenote { color: var(--ink); }
+
+/* ---------- citation ---------- */
+
+.citation { margin-top: 1rem; }
+.cite-block { position: relative; margin: 0 0 1.4rem; }
+.cite-block pre {
+  margin: 0;
+  padding: 0.9rem 4.5rem 0.9rem 1rem;
+  overflow-x: auto;
+  background: var(--wash);
+  border-radius: 4px;
+  font-size: 0.8rem;
+  line-height: 1.55;
+}
+.cite-block code { padding: 0; background: none; font-size: inherit; white-space: pre; }
+.copy {
+  position: absolute;
+  top: 0.55rem;
+  right: 0.55rem;
+  padding: 0.15rem 0.55rem;
+  border: 1px solid var(--rule);
+  border-radius: 3px;
+  background: var(--bg);
+  color: var(--muted);
+  font: 0.75rem var(--serif);
+  cursor: pointer;
+}
+.copy:hover { color: var(--ink); border-color: var(--faint); }
+.copy:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* ---------- footer ---------- */
+
+.post-footer {
+  margin: 2.5rem 0 5rem;
+  padding-top: 1.2rem;
+  border-top: 1px solid var(--rule);
+  color: var(--muted);
+  font-size: 0.9rem;
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+/* ---------- narrower screens ---------- */
+
+@media (max-width: 1319px) {
+  .page { grid-template-columns: var(--text) var(--margin); }
+  main { grid-column: 1; }
+  .toc { display: none; }
+  .toc-inline { display: block; }
+}
+
+@media (max-width: 1079px) {
+  :root { --margin: 0px; }
+  .page { grid-template-columns: minmax(0, var(--text)); padding: 0 1.25rem; }
+  html { font-size: 106.25%; }
+  .post-header { padding-top: 3.2rem; }
+  .post-header h1 { font-size: 2.05rem; }
+  .sidenote { display: none; }
+  code { white-space: normal; }
+  .sn-ref { cursor: pointer; padding: 0 0.25em; }
+  .sn-ref::before { content: "["; }
+  .sn-ref::after { content: "]"; }
+  .sn-toggle:checked + .sidenote {
+    display: block;
+    float: none;
+    width: auto;
+    margin: 0.7rem 0 0.9rem;
+    padding: 0.7rem 0.9rem;
+    background: var(--wash);
+    border-radius: 4px;
+    color: var(--ink);
+  }
+}
+
+.toc-inline {
+  margin: 2.2rem 0 0;
+  border-top: 1px solid var(--rule);
+  border-bottom: 1px solid var(--rule);
+}
+.toc-inline summary {
+  padding: 0.65rem 0;
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 0.92rem;
+  list-style: none;
+}
+.toc-inline summary::-webkit-details-marker { display: none; }
+.toc-inline summary::after { content: " +"; color: var(--faint); }
+.toc-inline[open] summary::after { content: " \2212"; }
+.toc-inline .toc-list { padding: 0 0 0.9rem; }
+.toc-inline a { font-size: 0.92rem; padding-left: 0; border: 0; }
+.toc-inline ol ol a { padding-left: 1rem; font-size: 0.86rem; }
+
+@media print {
+  .toc, .toc-inline { display: none; }
+  .page { display: block; }
+  figure { width: 100%; break-inside: avoid; }
+  .sidenote { float: none; display: block; width: auto; margin: 0.5rem 0; }
+}
+</style>
+</head>
+<body>
+<button type="button" class="theme-toggle" aria-label="Switch to dark mode" title="Switch to dark mode">
+  <svg class="moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/></svg>
+  <svg class="sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M5.3 18.7l1.6-1.6M17.1 6.9l1.6-1.6"/></svg>
+</button>
+<div class="page">
+  <nav class="toc" aria-label="Contents">
+    <p class="toc-label">Contents</p>
+    {{toc}}
+  </nav>
+  <main>
+    <header class="post-header" id="intro">
+      <h1>{{title}}</h1>
+      <p class="byline">{{byline}}</p>
+    </header>
+    <details class="toc-inline">
+      <summary>Contents</summary>
+      {{toc}}
+    </details>
+    <article>
+{{article}}
+    </article>
+    <footer class="post-footer">
+      <span>{{byline}}</span>
+      <a href="#intro">Back to top</a>
+    </footer>
+  </main>
+</div>
+<script>
+document.addEventListener('DOMContentLoaded', () => {
+  if (window.katex) {
+    for (const el of document.querySelectorAll('.tex')) {
+      katex.render(el.textContent, el, {
+        displayMode: el.classList.contains('tex-display'),
+        throwOnError: false,
+      });
+      el.classList.add('katex-ready');
+    }
+  }
+
+  // Clicking a figure zooms it in place over a dimmed page.
+  const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
+  let zoom = null;
+
+  function openZoom(fig) {
+    const img = fig.querySelector('img');
+    const from = fig.getBoundingClientRect();
+    const ratio = img.getBoundingClientRect().height / img.getBoundingClientRect().width;
+    const natural = Number(img.dataset.nativeWidth) || from.width;
+    const vw = document.documentElement.clientWidth, vh = innerHeight;
+    const phone = vw < 700;
+    const pad = phone ? 12 : 40;
+
+    const overlay = document.createElement('div');
+    overlay.className = 'zoom';
+    const card = document.createElement('figure');
+    card.className = 'zoom-card';
+    const big = img.cloneNode();
+    big.removeAttribute('width');
+    big.removeAttribute('loading');
+    card.append(big);
+    const caption = fig.querySelector('figcaption');
+    if (caption) card.append(caption.cloneNode(true));
+    overlay.append(card);
+    card.style.visibility = 'hidden';
+    document.body.append(overlay);
+
+    // Size the card: as large as the screen allows (image plus caption), never beyond 1.4x native.
+    const frame = parseFloat(getComputedStyle(card).paddingLeft) * 2;
+    const measure = w => { card.style.width = `${w}px`; return card.offsetHeight; };
+    let w;
+    if (phone) {
+      w = Math.min(Math.max(natural, vw - 2 * pad - frame), 1000) + frame;  // readable size; pan to see it all
+    } else {
+      w = Math.min(vw - 2 * pad, natural * 1.4 + frame);
+      const extra = measure(w) - (w - frame) * ratio;  // caption and padding height
+      w = Math.min(w, (vh - 2 * pad - extra) / ratio + frame);
+    }
+    w = Math.max(w, from.width);
+    const h = measure(w);
+    const left = Math.max(pad, (vw - w) / 2), top = Math.max(pad, (vh - h) / 2);
+    Object.assign(card.style, { left: `${left}px`, top: `${top}px`, visibility: '' });
+    card.style.transform = `translate(${from.left - left}px, ${from.top - top}px) scale(${from.width / w})`;
+
+    document.documentElement.classList.add('zoom-open');
+    fig.style.visibility = 'hidden';
+    overlay.getBoundingClientRect();  // commit the start state before animating
+    overlay.classList.add('is-open');
+    card.style.transform = 'none';
+    overlay.addEventListener('click', closeZoom);
+    overlay.addEventListener('wheel', () => {
+      if (overlay.scrollHeight <= overlay.clientHeight && overlay.scrollWidth <= overlay.clientWidth) closeZoom();
+    }, { passive: true });
+    zoom = { fig, overlay, card };
+  }
+
+  function closeZoom() {
+    if (!zoom) return;
+    const { fig, overlay, card } = zoom;
+    zoom = null;
+    const to = fig.getBoundingClientRect();
+    const left = parseFloat(card.style.left) - overlay.scrollLeft;
+    const top = parseFloat(card.style.top) - overlay.scrollTop;
+    overlay.classList.remove('is-open');
+    card.style.transform = `translate(${to.left - left}px, ${to.top - top}px) scale(${to.width / card.offsetWidth})`;
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      overlay.remove();
+      fig.style.visibility = '';
+      document.documentElement.classList.remove('zoom-open');
+    };
+    if (reduceMotion.matches) return finish();
+    card.addEventListener('transitionend', finish, { once: true });
+    setTimeout(finish, 450);
+  }
+
+  for (const link of document.querySelectorAll('.fig-link')) {
+    link.addEventListener('click', e => {
+      if (e.metaKey || e.ctrlKey || e.shiftKey) return;  // modified clicks still open the SVG in a tab
+      e.preventDefault();
+      openZoom(link.closest('figure'));
+    });
+  }
+  addEventListener('keydown', e => { if (e.key === 'Escape') closeZoom(); });
+  addEventListener('resize', closeZoom);
+
+  // Light/dark: follow the system until the reader picks; a pick matching the system clears the override.
+  const themeButton = document.querySelector('.theme-toggle');
+  const systemDark = matchMedia('(prefers-color-scheme: dark)');
+  const currentTheme = () => document.documentElement.dataset.theme || (systemDark.matches ? 'dark' : 'light');
+  const labelTheme = () => {
+    const label = currentTheme() === 'dark' ? 'Switch to light mode' : 'Switch to dark mode';
+    themeButton.setAttribute('aria-label', label);
+    themeButton.title = label;
+  };
+  themeButton.addEventListener('click', () => {
+    const next = currentTheme() === 'dark' ? 'light' : 'dark';
+    const followsSystem = next === (systemDark.matches ? 'dark' : 'light');
+    try {
+      if (followsSystem) localStorage.removeItem('theme'); else localStorage.setItem('theme', next);
+    } catch {}
+    if (followsSystem) delete document.documentElement.dataset.theme;
+    else document.documentElement.dataset.theme = next;
+    labelTheme();
+  });
+  systemDark.addEventListener('change', labelTheme);
+  labelTheme();
+
+  for (const button of document.querySelectorAll('.copy')) {
+    button.addEventListener('click', async () => {
+      const code = button.nextElementSibling;
+      try {
+        await navigator.clipboard.writeText(code.textContent);
+        button.textContent = 'Copied';
+        setTimeout(() => { button.textContent = 'Copy'; }, 1500);
+      } catch {
+        // No clipboard access (e.g. plain http): select the text so Ctrl/Cmd+C works.
+        getSelection().selectAllChildren(code);
+      }
+    });
+  }
+
+  // Highlight the section being read in the table of contents.
+  const links = [...document.querySelectorAll('a[data-target]')];
+  const ids = [...new Set(links.map(a => a.dataset.target))];
+  const targets = ids.map(id => document.getElementById(id)).filter(Boolean);
+  const parentLink = a => a.parentElement.parentElement.closest('li')?.querySelector(':scope > a');
+  let current = null;
+
+  function update() {
+    const line = window.innerHeight * 0.3;
+    let active = targets[0];
+    for (const t of targets) {
+      if (t.getBoundingClientRect().top <= line) active = t; else break;
+    }
+    if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 2) {
+      active = targets[targets.length - 1];
+    }
+    if (active === current) return;
+    current = active;
+    for (const a of links) {
+      a.removeAttribute('aria-current');
+      a.classList.remove('in-section');
+    }
+    for (const a of links) {
+      if (a.dataset.target !== active.id) continue;
+      a.setAttribute('aria-current', 'location');
+      parentLink(a)?.classList.add('in-section');
+    }
+  }
+
+  let queued = false;
+  addEventListener('scroll', () => {
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(() => { queued = false; update(); });
+  }, { passive: true });
+  addEventListener('resize', update);
+  update();
+});
+</script>
+</body>
+</html>
