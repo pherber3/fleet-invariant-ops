@@ -372,7 +372,7 @@ This run does not try to reproduce RL collapse. TML already showed collapse arou
 ---
 # What's next
 
-The [code](https://github.com/pherber3/fleet-invariant-ops/tree/main) is open source, and these kernels are far from the speed ceiling. Anyone can write faster Triton, CuTe, or PTX kernels, plug them into the same $\mathbb{F}_2$ coset check and fixed-chunk / butterfly contract, and keep exact parity across batches, TP ranks, and chip generations. Even in vLLM serving today, my fixed-page Triton attention on H100 is already within 6% of FlashAttention-3. Closing the rest of the GPU-time gap (10.65 s vs. 8.84 s on H100, 7.34 s vs. 5.16 s on B200) is mostly more GPU engineering (e.g., 2-CTA cluster TMA multicast in GEMMs and a native `tcgen05` persistent paged-attention kernel on B200), none of which alters the reduction tree.
+The [code](https://github.com/pherber3/fleet-invariant-ops/tree/main) is open source, and these kernels still have room to improve. Anyone can write faster Triton, CuTe, or PTX kernels, plug them into the same $\mathbb{F}_2$ coset check and fixed-chunk / butterfly contract, and keep exact parity across batches, TP ranks, and chip generations. Even in vLLM serving today, my fixed-page Triton attention on H100 is already within 6% of FlashAttention-3. Closing the rest of the GPU-time gap (10.65 s vs. 8.84 s on H100, 7.34 s vs. 5.16 s on B200) is mostly more GPU engineering (e.g., 2-CTA cluster TMA multicast in GEMMs and a native `tcgen05` persistent paged-attention kernel on B200), none of which alters the reduction tree.
 
 The bigger question is whether a compiler can do this automatically instead of hand-writing kernels, repairing any layout that drops a 1 below the diagonal. Three things get in the way today:
 
