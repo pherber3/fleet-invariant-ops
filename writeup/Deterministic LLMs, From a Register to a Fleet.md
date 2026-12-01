@@ -275,7 +275,7 @@ Block-scaled formats split the green square into blocks. NVFP4 attaches an E4M3 
 
 $$\begin{pmatrix} G_{\text{within}} & * \\ 0 & G_{\text{block}} \end{pmatrix}$$
 
-Both diagonal blocks can be any invertible matrix, and the upper-right corner is free. The lower-left corner must stay zero: which block an element lands in can depend on its original block, never on its offset inside that block. That gives us four levels of freedom: a chain allows only the identity, a tree allows the unit upper triangle, an NVFP4 atom allows this block upper triangle, and an unscaled atom allows any invertible matrix.
+Both diagonal blocks can be any invertible matrix, and the upper-right corner is free. The lower-left corner must stay zero: which block an element lands in can depend on its original block, never on its offset inside that block. That gives us four levels of freedom: a chain allows only the identity, a tree allows the unit upper triangle, an NVFP4 atom allows this block upper triangle, and an unscaled atom allows any invertible matrix.[^algebra]
 
 ![[nondeterminism-visual-8.svg|949]]
 
@@ -306,6 +306,7 @@ Kernel benchmarks only prove one layer at a time. To test whole models end to en
 
 [^1]: At startup (~22 ms), a [probe](https://github.com/pherber3/fleet-invariant-ops/blob/820b8823d7c25be971fbd8108344bbd080882db3/src/fleet_invariant_ops/gemm.py#L900) runs permuted 16-element bf16 dot products across 26 tile configurations (LDG, TMA, and `tcgen05`) and hashes their outputs. H100, H200, B200, and RTX Pro 6000 all land in the same single atom class (16-element bf16 sum on a 25-bit grid, single final rounding), while Ada (L4) splits into an 8-element, 24-bit class. The fp8 check in *Atomic habits* uses the same permutation-and-cancellation probe strategy on a 64×32×64 `float8_e4m3fn` dot product.
 [^2]: In full-model eager Hugging Face sweeps, the fleet-invariant Inkling-2-Mini and Qwen3.5-9B stacks also run 1.39×–1.92× faster than stock Hugging Face. That gap comes from fusing unfused Python MoE and linear-attention loops into Triton kernels; a non-invariant fused kernel would get the same speedup, so the apples-to-apples speed comparisons are the cold-L2 kernel numbers and vLLM V1 run above.
+[^algebra]: *For algebraists: unit upper-triangular matrices over $\mathbb{F}_2$ form the Borel subgroup $B_d(\mathbb{F}_2)$ stabilizing the complete flag of reduction levels, the block upper-triangular `NVFP4` matrices form a parabolic subgroup, and the layouts matching $A$ are the left coset $A \cdot B_d(\mathbb{F}_2)$. View the [flag algebra here](https://github.com/pherber3/fleet-invariant-ops/blob/main/src/fleet_invariant_ops/verify/f2_flag_algebra.py).*
 
 ---
 # From one chip to a fleet
