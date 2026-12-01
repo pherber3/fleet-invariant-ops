@@ -1,0 +1,49 @@
+{
+  "device_name": "NVIDIA B200",
+  "compute_capability": "sm_100",
+  "torch_version": "2.11.0+cu128",
+  "triton_version": "3.6.0",
+  "mxfp8": {
+    "status": "ok",
+    "total_outputs": 16384,
+    "within_block_flips_8_perms": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "whole_block_flips_3_perms": [
+      39,
+      101,
+      56
+    ],
+    "cross_block_flips": 16345,
+    "scale_scope_1x32_row_strip_row0_flips": 0,
+    "scale_scope_32x32_square_tile_row0_flips": 0
+  },
+  "nvfp4": {
+    "status": "ok",
+    "total_outputs": 16384,
+    "within_block_flips_8_perms": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "whole_block_flips_3_perms": [
+      0,
+      0,
+      0
+    ],
+    "cross_block_flips": 15048
+  },
+  "wall_seconds": 122.5
+}
