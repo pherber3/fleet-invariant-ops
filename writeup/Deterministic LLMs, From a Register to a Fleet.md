@@ -210,7 +210,7 @@ $$
 
 Against the identity, both matrices put a 1 below the diagonal, so both look broken. Yet both return 0.0. **We do not care whether $B$ agrees with $I$; we only need $B$ to agree with $A$.**
 
-Stop measuring against $I$. Because $A$ is invertible, $A^{-1}$ reverses it, sending each tensor element back to the hardware location where $A$ kept it. Multiply $A^{-1}$ by $B$, and $A^{-1}B$ maps $B$'s hardware locations straight into $A$'s:
+Stop measuring against $I$. We already showed $A$ must be invertible, so $A^{-1}$ exists and reverses the mapping, sending each tensor element back to the hardware location where $A$ kept it. Multiply $A^{-1}$ by $B$, and $A^{-1}B$ maps $B$'s hardware locations straight into $A$'s:
 
 $$
 A^{-1} = \begin{pmatrix} 0 & 1 \\ 1 & 0 \end{pmatrix}, \qquad A^{-1}B = \begin{pmatrix} 1 & 1 \\ 0 & 1 \end{pmatrix} \text{ over } \mathbb{F}_2
@@ -287,7 +287,7 @@ A 1×32 row strip spans 5 feature bits and nothing else, so it passes. A 32×32 
 
 Every scale block also has to fit inside the fixed $K$ chunks. The canonical chunk is 64 elements, a multiple of both 32 and 16, so the outer chain over chunks never cuts through a scale block.
 
-Hopper still cannot match Blackwell in 4-bit or 8-bit: it has no MXFP8 or NVFP4 instructions in silicon. Exact H100 = B200 parity requires 16-bit execution, which is why low-bit checkpoints like Inkling-2-Mini unpack to bf16 on load in the cross-chip benchmarks below. Across an all-Blackwell fleet, native block-scaled kernels can still stay batch- and parallel-invariant as long as both rules hold: scales never span tokens, and atom routing keeps each scale block together.
+Hopper still cannot match Blackwell in 4-bit or 8-bit: it has no MXFP8 or NVFP4 instructions in silicon. Exact H100 = B200 parity requires 16-bit execution, which is why low-bit checkpoints like Inkling-2-Mini unpack to bf16 on load in the cross-chip benchmarks below. Across an all-Blackwell fleet, the same algebra predicts that native block-scaled kernels can stay batch- and parallel-invariant as long as both rules hold (scales never span tokens, and atom routing keeps each scale block together), though I have only checked that against a software `tcgen05` oracle, not in runtime 4-bit kernels.
 
 ## Full models under real traffic
 
@@ -316,7 +316,7 @@ The fix turns that shard boundary into one more level of the same tree. Instead 
 
 ![[nondeterminism-visual-6.svg|949]]
 
-That fixed binary tree is a butterfly reduction, and locking it lets the kernel bypass NCCL altogether. Instead of launching separate NCCL stages, each GPU reads its peers' partial sums directly over CUDA-IPC pointers and finishes the sum in registers. Direct CUDA-IPC all-reduce is a known low-latency trick (serving engines like vLLM use non-deterministic versions of it too); fixing its reduction tree keeps that decode-payload speed win while guaranteeing bit-exact parity across TP = 1, 2, 4.
+That fixed binary tree is a butterfly reduction, and locking it lets the kernel bypass NCCL altogether. Instead of launching separate NCCL stages, each GPU reads its peers' partial sums directly over CUDA-IPC pointers and finishes the sum in registers. Direct CUDA-IPC all-reduce is a known low-latency trick (serving engines like [vLLM](https://github.com/vllm-project/vllm/blob/main/csrc/custom_all_reduce.cuh) use non-deterministic versions of it too); fixing its reduction tree keeps that decode-payload speed win while guaranteeing bit-exact parity across TP = 1, 2, 4.
 
 ![[nondeterminism-fig-tp.svg|947]]
 **Figure (TP AllReduce).** AllReduce latency on 2× and 4× H100 over NVLink, both axes log scale; shading marks payloads where the CUDA-IPC butterfly is faster than NCCL. Strip: each cell compares the row-0 log-softmax (32,000 fp32 values) at one TP size and batch size against TP = 1, B = 1. Green means bitwise identical, red means it differs.
@@ -373,7 +373,7 @@ Solving those inside the compiler stack is a much bigger project than a kernel l
 
 The same $\mathbb{F}_2$ layout math works inside AMD (MI300X, 64-lane waves instead of 32-lane warps) or Google TPUs. TPUs drift across batch sizes too: on a TPU v5e, a 14,336 × 1,024 bf16 matmul holds steady from B = 2 to 1,024, then flips 920 of 1,024 outputs at B = 1 when XLA drops off its batched MXU path. 
 
-Matching bf16 across vendors is a different story, since Hopper and Blackwell's 16-wide, 25-bit round-toward-zero atom, MI300X's 24-bit round-to-nearest-even atom ([Khattak et al., 2026](https://arxiv.org/abs/2609.14845)), Ada's 8-wide atom, and TPU v5e's 4-input systolic adder ([Jouppi et al., 2021](https://dl.acm.org/doi/10.1109/ISCA52012.2021.00010)) all round differently. Google hasn't disclosed whether v6e's 256×256 MXU keeps that same 4-input adder; if it does, 256-wide chunks will make v5e match v6e in bf16 while still differing from NVIDIA and AMD.
+Matching bf16 across vendors is a different story, since Hopper and Blackwell's 16-wide, 25-bit round-toward-zero atom, MI300X's 24-bit round-to-nearest-even atom ([Khattak et al., 2026](https://arxiv.org/abs/2609.14845)), Ada's 8-wide atom, and TPU v5e's 4-input systolic adder ([Jouppi et al., 2021](https://dl.acm.org/doi/10.1109/ISCA52012.2021.00010)) all round differently. Google hasn't disclosed whether v6e's 256×256 MXU keeps that same 4-input adder, and I couldn't get a v6e on Colab to probe it myself; if it does, 256-wide chunks will make v5e match v6e in bf16 while still differing from NVIDIA and AMD.
 
 One format already shares an exact atom across all of them: int8, where every vendor's matrix unit accumulates into exact int32 with no intermediate rounding. Slicing a 4,096 × 1,024 int8 matmul into 64-element chunks with shared power-of-two (E8M0) scales returned the exact same SHA-256 hash on a TPU v5e, an Ada L4, an H100, a B200, and an x86 CPU using stock XLA and PyTorch calls. If you ever want one RL fleet mixing TPUs and GPUs (or AMD and NVIDIA), bf16 cannot get you there natively, while block-scaled int8 already can (at least in theory, and you know what they say about that).
 
@@ -383,7 +383,7 @@ Batch-size drift also shows up in places that have nothing to do with server tra
 
 As the batch shrinks, stock cuBLAS drifts (shifting Pass 3's selected KV keys on roughly half of Inkling-2-Mini's tokens) and fixed tiles slow down, where compacting 112 rows down to 16 runs 1.5× to 1.8× *slower* than computing all 112 (and mixed-pass MoE routing still flips around 90% of Inkling-2-Mini's logits). Fleet-invariant kernels switch to a small Split-K schedule on the same reduction tree, holding zero bit flips across H100 and B200 while running compacted projections 2.1× to 3.0× faster than fixed tiles.
 
-The same repo also speeds up 32K speculative decoding by 1.49× using a small draft model that reads only the top KV blocks chosen from scores FlashAttention already computes. Verifying a 5-token draft widens the target pass from 1 token to 6, causing stock cuBLAS to corrupt 4 of 40 rollouts, whereas fleet-invariant verification keeps all 40 exact. I will write that up next... after a break.
+The same repo also speeds up speculative decoding by 1.49× using a small draft model that reads only the top KV blocks chosen from scores FlashAttention already computes. Verifying a 5-token draft widens the target pass from 1 token to 6, causing stock cuBLAS to corrupt 4 of 40 rollouts, whereas fleet-invariant verification keeps all 40 exact. I will write that up next... after a break.
 
 ---
 *Thanks to Horace He and Thinking Machines Lab for [Defeating Nondeterminism in LLM Inference](https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/) and for open-sourcing `batch_invariant_ops`, which inspired this work and served as the baseline and API throughout. Thanks also to Keren Zhou et al. for Triton's [Linear Layouts](https://arxiv.org/abs/2505.23819) formulation.*
