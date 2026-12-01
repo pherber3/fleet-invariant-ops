@@ -14,7 +14,7 @@ That lock also shuts off everything dynamic in the stack, dropping autotuners an
 
 Those guarantees also stop at the edge of one GPU, right where reinforcement learning needs them most. During RL, one pool of GPUs samples rollouts while another scores them to update weights. A small rounding gap between the two sides pulls their log-probabilities apart. TML showed that this drift can push KL upward until reward collapses, and that matching sampler and trainer bit for bit drops the KL curve to zero. Shard a model across four chips with tensor parallelism, though, and NCCL swaps its own reduction trees as tensors change size. Sample rollouts on H100s while training on B200s, and the two generations can return different bits.
 
-All of these limits come from trying to get determinism out of one frozen shape. It turns out you don't have to freeze a single tile size to keep floating-point bits identical. Any schedule that preserves the same pairings along the reduction tree produces the exact same bits. Once you know which schedules share a tree, the autotuner can move freely again. It stays within ~20% of cuBLAS on one GPU (beating it on some shapes), beats NCCL on decode-sized all-reduces across tensor-parallel GPUs, and produces the exact same bits on H100 and B200.
+All of these limits come from trying to get determinism out of one frozen shape. It turns out you don't have to freeze a single tile size to keep floating-point bits identical. Any schedule that preserves the same pairings along the reduction tree produces the exact same bits. Once you know which schedules share a tree, the autotuner can move freely again. It stays within ~20% of cuBLAS on one GPU (beating it on some shapes) and beats NCCL on decode-sized all-reduces across tensor-parallel GPUs. Put together, it runs a 300-step RL loop across separate nodes, chip generations (H100 and B200), tensor-parallel sizes, and batch shapes with exactly zero KL between sampler and learner.
 
 ---
 # What floats actually care about
@@ -359,7 +359,7 @@ I ran four arms:
 
 Three of the four arms train on a slightly different policy than the one that sampled the rollouts. Over 300 steps, the chosen token's log-probability differed between H100 and B200 on 26.1% of tokens under stock kernels, 23.0% with importance sampling, and 17.8% with fixed tiles. Importance sampling reweights the mismatch without removing it. Fixed tiles hold bits steady across batch sizes on one GPU, but break across chips and TP sizes.
 
-The fleet-invariant arm flipped zero of its 2,457,600 chosen tokens. KL stayed at exact zero on every step, and the full log-probability slice hashed identically on both sides across all 300 weight updates (182 million fp32 values in a row). Because the importance ratio is 1 everywhere, the run is on-policy by construction.
+The fleet-invariant arm flipped zero of its 2,457,600 chosen tokens. KL stayed at exactly zero on every step, and the full log-probability slice hashed identically on both sides across all 300 weight updates (182 million fp32 values in a row). Because the importance ratio is 1 everywhere, the run is on-policy by construction.
 
 On the same 2× H100 TP = 2 setup with CUDA Graphs enabled on all three stacks (B = 64, 128-token decode), steady-state decode runs at 8.36 ms/tok for stock, 13.83 ms/tok for fixed tiles, and 9.05 ms/tok for fleet-invariant: 92% of stock speed and 1.53× faster than fixed tiles, with zero chosen-token flips.
 
