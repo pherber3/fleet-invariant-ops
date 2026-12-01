@@ -1,9 +1,14 @@
-# Build the write-up from its markdown and publish it to GitHub Pages on every push to main.
+# Build the write-up from its markdown and publish it to GitHub Pages when site files change on main.
 name: Pages
 
 on:
   push:
     branches: [main]
+    paths:
+      - "writeup/**"
+      - "assets/**"
+      - "index.html"
+      - ".github/workflows/pages.yml"
   workflow_dispatch:
 
 permissions:
