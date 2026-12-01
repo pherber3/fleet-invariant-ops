@@ -54,6 +54,8 @@
   --wash: #f5f4f0;
   --accent: #5a850c;
   --fixed: #b8740a;
+  --card: #fbfaf7;
+  --card-shadow: 0 1px 2px rgba(40, 36, 28, 0.05), 0 6px 20px rgba(40, 36, 28, 0.06);
   --select: #e3ecd0;
   --dim: rgba(28, 28, 26, 0.6);
   --serif: 'Newsreader', Georgia, serif;
@@ -68,12 +70,14 @@
   :root:not([data-theme="light"]) {
     --bg: #161615; --ink: #e7e5de; --muted: #aaa89f; --faint: #78766f; --sub: #8e8c85;
     --rule: #2f2e2b; --wash: #242421; --accent: #9cc35a; --fixed: #e0a43a; --select: #3a4a22; --dim: rgba(0, 0, 0, 0.72);
+    --card: #1e1e1c; --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 6px 20px rgba(0, 0, 0, 0.3);
     color-scheme: dark;
   }
 }
 :root[data-theme="dark"] {
   --bg: #161615; --ink: #e7e5de; --muted: #aaa89f; --faint: #78766f; --sub: #8e8c85;
   --rule: #2f2e2b; --wash: #242421; --accent: #9cc35a; --fixed: #e0a43a; --select: #3a4a22; --dim: rgba(0, 0, 0, 0.72);
+  --card: #1e1e1c; --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 6px 20px rgba(0, 0, 0, 0.3);
   color-scheme: dark;
 }
 
@@ -327,15 +331,32 @@ figcaption strong { color: var(--ink); font-weight: 600; }
 figcaption code { font-size: 0.85em; }
 
 /* text divergence card: one shared prefix, then the continuations each stack produced */
-.divergence { margin: 2.2rem 0 2.4rem; }
-.dv-prefix { margin: 0 0 0.7rem; color: var(--muted); }
+.divergence { margin: 2.4rem 0 2.6rem; }
+.dv-card {
+  padding: 1.25rem 1.5rem 1.15rem;
+  background: var(--card);
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+  box-shadow: var(--card-shadow);
+}
+.dv-prefix { margin: 0 0 0.8rem; color: var(--muted); }
 .dv-group { margin: 0 0 0.6rem 0.15rem; padding: 0.1rem 0 0.1rem 1.1rem; border-left: 2px solid var(--dv); }
+.dv-group:last-child { margin-bottom: 0; }
 .dv-fixed { --dv: var(--fixed); }
 .dv-ours { --dv: var(--accent); }
 .dv-head { margin: 0 0 0.1rem; font-size: 0.86rem; color: var(--dv); font-weight: 600; }
 .dv-row { display: grid; grid-template-columns: 7.5rem 1fr auto; align-items: baseline; gap: 0 1rem; padding: 0.15rem 0; }
 .dv-label { font-size: 0.86rem; font-style: italic; color: var(--muted); }
 .dv-text { color: var(--dv); }
+.dv-stem { color: var(--faint); }
+.dv-blank {
+  display: inline-block;
+  width: 4.5em;
+  height: 1em;
+  margin-left: 0.15em;
+  vertical-align: -0.12em;
+  border-bottom: 1.5px dashed var(--faint);
+}
 .dv-hash { padding: 0; background: none; color: var(--dv); font-size: 0.76rem; }
 .divergence figcaption { margin-top: 0.9rem; }
 
@@ -419,6 +440,7 @@ figcaption code { font-size: 0.85em; }
 @media (max-width: 1079px) {
   .dv-row { grid-template-columns: 1fr auto; }
   .dv-label { grid-column: 1 / -1; }
+  .dv-card { padding: 1rem 1.1rem 0.95rem; }
   :root { --margin: 0px; }
   .page { grid-template-columns: minmax(0, var(--text)); padding: 0 1.25rem; }
   html { font-size: 106.25%; }
