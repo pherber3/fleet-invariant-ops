@@ -827,22 +827,30 @@ def generate_rlvr_figure(rl_data: dict) -> None:
         svg.append(f'<text x="{xx:.1f}" y="{bot_y0+bot_h+21}" font-size="12" fill="{C_MUTED}" text-anchor="middle" font-family="{FONT}">{xt}</text>')
     svg.append(f'<text x="{x0+pw/2:.1f}" y="{bot_y0+bot_h+44}" font-size="13" fill="{C_MUTED}" text-anchor="middle" font-family="{FONT}" font-style="italic">Step</text>')
 
+    # Spikes above the axis run off the top edge (clipped by the frame, not flattened onto it);
+    # each run of consecutive off-scale steps gets one caret at the top edge.
+    svg.append(f'<clipPath id="klclip"><rect x="{x0}" y="{bot_y0}" width="{pw}" height="{bot_h + 2}"/></clipPath>')
     clipped = False
     for key, _, col, sw, dash in reversed(arm_meta):
         sc = arms[key]["step_curve"]
         pts = " ".join(
-            f"{sx(p['step']):.1f},{bot_y0 + bot_h - min(kl_max, max(0.0, p['mean_kl_sampler_learner']))/kl_max*bot_h:.1f}"
+            f"{sx(p['step']):.1f},{bot_y0 + bot_h - max(0.0, p['mean_kl_sampler_learner'])/kl_max*bot_h:.1f}"
             for p in sc
         )
         op = "1" if key == "ours_true_onpolicy" else "0.75"
         width = sw if key == "ours_true_onpolicy" else "1.1"
-        svg.append(f'<polyline points="{pts}" fill="none" stroke="{col}" stroke-width="{width}" stroke-opacity="{op}" stroke-linejoin="round"/>')
-        # Spikes above the axis are clipped; mark each with a small caret at the top edge.
+        svg.append(f'<polyline points="{pts}" fill="none" stroke="{col}" stroke-width="{width}" stroke-opacity="{op}" stroke-linejoin="round" clip-path="url(#klclip)"/>')
+        runs: list[list[int]] = []
         for p in sc:
             if p["mean_kl_sampler_learner"] > kl_max:
-                clipped = True
-                xx = sx(p["step"])
-                svg.append(f'<path d="M{xx-3.5:.1f} {bot_y0-1:.1f} L{xx:.1f} {bot_y0-7:.1f} L{xx+3.5:.1f} {bot_y0-1:.1f} z" fill="{col}"/>')
+                if runs and p["step"] == runs[-1][-1] + 1:
+                    runs[-1].append(p["step"])
+                else:
+                    runs.append([p["step"]])
+        for run in runs:
+            clipped = True
+            xx = (sx(run[0]) + sx(run[-1])) / 2
+            svg.append(f'<path d="M{xx-3.5:.1f} {bot_y0-1:.1f} L{xx:.1f} {bot_y0-7:.1f} L{xx+3.5:.1f} {bot_y0-1:.1f} z" fill="{col}"/>')
     if clipped:
         svg.append(f'<text x="{x0+pw:.1f}" y="{bot_y0-10:.1f}" font-size="11.5" fill="{C_MUTED}" text-anchor="end" font-style="italic" font-family="{FONT}">▴ clipped</text>')
     svg.append(f'<text x="{x0:.1f}" y="{bot_y0-10:.1f}" font-size="12.5" fill="{C_OURS}" font-style="italic" font-family="{FONT}">Fleet-invariant: KL = 0</text>')
