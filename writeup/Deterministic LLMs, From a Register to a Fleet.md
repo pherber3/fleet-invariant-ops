@@ -14,7 +14,7 @@ That lock also shuts off everything dynamic in the stack, dropping autotuners an
 
 Those guarantees also stop at the edge of one GPU, right where reinforcement learning needs them most. During RL, one pool of GPUs samples rollouts while another scores them to update weights. A small rounding gap between the two sides pulls their log-probabilities apart. TML showed that this drift can push KL upward until reward collapses, and that matching sampler and trainer bit for bit drops the KL curve to zero. Shard a model across four chips with tensor parallelism, though, and NCCL swaps its own reduction trees as tensors change size. Sample rollouts on H100s while training on B200s, and the two generations can return different bits.
 
-All of these limits come from trying to get determinism out of one frozen shape. It turns out you don't have to freeze a single tile size to keep floating-point bits identical. Any schedule that preserves the same pairings along the reduction tree produces the exact same bits. Once you know which schedules share a tree, the autotuner can move freely again. It stays within ~20% of cuBLAS on one GPU (beating it on some shapes) and beats NCCL on decode-sized all-reduces across tensor-parallel GPUs. Put together, it runs a 300-step RL loop across separate nodes, chip generations (H100 and B200), tensor-parallel sizes, and batch shapes with exactly zero KL between sampler and learner.
+All of these limits come from one frozen shape. It turns out this is an unnecessary constraint: any schedule that preserves the same pairings along the reduction tree produces the exact same bits. Once you know which schedules share a tree, the autotuner can move freely again. It stays within ~20% of cuBLAS on one GPU (beating it on some shapes) and beats NCCL on decode-sized all-reduces across tensor-parallel GPUs. Put together, it runs a 300-step RL loop across separate nodes, chip generations (H100 and B200), tensor-parallel sizes, and batch shapes with exactly zero KL between sampler and learner.
 
 ---
 # What floats actually care about
@@ -23,7 +23,7 @@ Suppose you have four floating-point numbers to add: `[a, b, c, d]`. Write out `
 
 Take `[2^30, -2^30, 1, 0]` in fp32. Under `(a + b) + (c + d)`, the left pair cancels to 0, the right sums to 1, and the final sum is 1.0. Pair `2^30` with 1 instead, and `2^30 + 1` rounds back to `2^30`. Subtract `2^30`, and you get 0.0.
 
-On a real GPU, compilers rearrange positions constantly. Kernels XOR thread and element indices to avoid bank conflicts in shared memory, a trick called swizzling. When batch sizes change, Triton shifts how elements land across registers, threads, and warps. Every move permutes the order in which numbers enter the sum. Some reach across the parentheses. How do you tell which ones?
+On a GPU, compilers rearrange positions constantly. Kernels XOR thread and element indices to avoid bank conflicts in shared memory, a trick called swizzling. When batch sizes change, Triton shifts how elements land across registers, threads, and warps. Every move permutes the order in which numbers enter the sum. Some reach across the parentheses. How do you tell which ones?
 
 ## Parentheses are hardware
 
@@ -172,7 +172,7 @@ A real kernel just has more bits. Take a $32 \times 32$ tile of fp32 split acros
 
 $$\overbrace{\underbrace{0\,1}_{\text{warp (4)}}\;\big|\;\underbrace{0\,0\,1\,1\,0}_{\text{lane (32)}}\;\big|\;\underbrace{0\,1\,1}_{\text{reg (8)}}}^{\text{hardware index (10 bits)}} \quad\xrightarrow{\text{layout}}\quad \overbrace{\underbrace{0\,1\,0\,0\,1}_{\text{row (32)}}\;\big|\;\underbrace{1\,0\,0\,1\,1}_{\text{col (32)}}}^{\text{logical index (10 bits)}}$$
 
-Here, both sides read `0100110011`. Real kernels rarely use the identity. Triton picks an optimized layout to fit the instructions and memory accesses it emits, and that layout changes whenever the tile shape changes.
+Here, both sides read `0100110011`. Kernels rarely use the identity, though: Triton picks an optimized layout to fit the instructions and memory accesses it emits, and that layout changes whenever the tile shape changes.
 
 ## Losing our identity
 
@@ -188,7 +188,7 @@ r_1 & b & d
 \end{array}
 $$
 
-Real prefill and decode tiles rarely land in tensor order. Suppose a 128-row prefill tile $A$ puts `[a, c]` in lane 0 and `[b, d]` in lane 1, while a 16-row decode tile $B$ puts `[a, c]` in lane 0 and `[d, b]` in lane 1:
+Suppose a 128-row prefill tile $A$ puts `[a, c]` in lane 0 and `[b, d]` in lane 1, while a 16-row decode tile $B$ puts `[a, c]` in lane 0 and `[d, b]` in lane 1:
 
 $$
 A = \begin{pmatrix} 0 & 1 \\ 1 & 0 \end{pmatrix}
@@ -208,7 +208,7 @@ r_1 & c & b
 \end{array}
 $$
 
-Against the identity, both matrices put a 1 below the diagonal, so both look broken. Yet both return 0.0. **We do not care whether $B$ agrees with $I$; we only need $B$ to agree with $A$.**
+Against the identity, both matrices put a 1 below the diagonal, so both look broken. Yet both return 0.0. **We only need $B$ to agree with $A$.**
 
 Stop measuring against $I$. We already showed $A$ must be invertible, so $A^{-1}$ exists and reverses the mapping, sending each tensor element back to the hardware location where $A$ kept it. Multiply $A^{-1}$ by $B$, and $A^{-1}B$ maps $B$'s hardware locations straight into $A$'s:
 
@@ -238,7 +238,7 @@ And when a faster decode tile puts a 1 below the diagonal, that matrix shows whi
 
 Zooming out from single bits to whole Reg, Lane, and Warp blocks, each grey block on the diagonal hides one of three ways a GPU adds: chains, trees, and hardware atoms. They differ in how freely you can reorder their inputs without changing the bits. Trees like `(a + b) + (c + d)` sit between the two extremes.
 
-At the rigid end sit **chains**. When one thread adds four registers in a loop, or walks down the shared dimension $K$ of a matrix multiply, each number piles onto the running total: `(((a + b) + c) + d)`. Almost every tree swap breaks a chain. Flip the halves into `(((c + d) + a) + b)`, and the bits shift. Swap `c` with `d`, and they shift again, because every step rounds against the running total before it. A chain has no green upper triangle and no XOR freedom. Split a $K$ loop across SMs (Split-K) differently, or step through tiles out of order, and parity breaks.
+At the rigid end sit **chains**. When one thread adds four registers in a loop, or walks down the shared dimension $K$ of a matrix multiply, each number piles onto the running total: `(((a + b) + c) + d)`. Almost every tree swap breaks a chain. Flip the halves into `(((c + d) + a) + b)`, and the bits shift. Swap `c` with `d`, and they shift again, because every step rounds against the running total before it. A chain has no green upper triangle and no XOR freedom.
 
 At the free end sit **hardware atoms**. Inside a Tensor Core, each output of one MMA instruction sums 16 products (in bf16). The hardware aligns all 16 onto a shared 25-bit integer grid, adds them exactly, and rounds once at the end. Integer addition is associative, so parentheses vanish: `(a + b) + (c + d)`, `(a + c) + (b + d)`, and `(((a + b) + c) + d)` all return the same bits. Inside an atom, the entire square turns green. Every permutation and every XOR swizzle across those 16 elements survives.
 
@@ -250,7 +250,7 @@ $$C_{i,j} = \sum_{k=0}^{K-1} A_{i,k} B_{k,j}$$
 
 A single output uses two of the three mechanisms: Tensor Cores reduce 16 elements of $K$ at a time, and the loop down $K$ chains those atoms onto a running total. Trees show up wherever partial sums meet across threads and warps, as in RMSNorm or Split-K.
 
-That outer chain is why deterministic inference normally shuts Split-K off. During prefill, one SM walks down $K$ in sequence, folding chunk 0, then 1, then 2 onto its running total. A 4-token decode batch leaves most of the chip's SMs idle, so a fast kernel slices $K$ across separate SMs and merges their partial sums afterward. Slice $K$ differently, or merge the partial sums out of order, and you break the prefill chain. Profiling cuBLAS across 20 batch sizes confirms this: the output bits change at the exact batch sizes where cuBLAS changes its Split-K partition from the B = 1 launch. Tile shapes changed many times while $K$ stayed unsplit, and never flipped a single bit.
+That outer chain is why deterministic inference normally shuts Split-K off. During prefill, one SM walks down $K$ in sequence, folding chunk 0, then 1, then 2 onto its running total. A 4-token decode batch leaves most of the chip's SMs idle, so a fast kernel slices $K$ across separate SMs (Split-K) and merges their partial sums afterward. Slice $K$ differently, or merge the partial sums out of order, and you break the prefill chain. Profiling cuBLAS across 20 batch sizes confirms this: the output bits change at the exact batch sizes where cuBLAS changes its Split-K partition from the B = 1 launch. Tile shapes changed many times while $K$ stayed unsplit, and never flipped a single bit.
 
 Prefill and decode match as soon as they share that outer chain. Pick one fixed chunk width along $K$, a multiple of the 16-element hardware atom, and accumulate each chunk on its own before adding it to the running total. Prefill walks through those chunks sequentially on one SM. Decode computes the exact same chunks in parallel across idle SMs, then adds their partial sums strictly from chunk 0 upward. The outer chain stays locked while everything underneath moves freely for speed.
 
@@ -267,7 +267,7 @@ With the autotuner free again, the speed comes back. Across batches 1 to 4,096, 
 
 ## Atomic habits
 
-Inside a hardware atom, the whole square is green: any invertible matrix and any XOR offset on those $K$ bits return the same result. Which bits belong inside that square, and how the atom rounds, depend on the silicon datapath, not just the instruction name. For bf16 on Hopper and Blackwell, one MMA sums 16 products, covering the first 4 bits of $K$. Ada also issues a 16-element bf16 MMA, but its datapath adds it in two 8-element passes, so only 3 bits of $K$ fall inside the green square. For two chips to match, checking $A^{-1}B$ is not enough: both chips must share the same green square. Between Ada and Hopper, the fourth bit of $K$ is free on Hopper and fixed on Ada, so a reordering that is harmless on one chip flips bits on the other.
+Which bits belong inside the green square, and how the atom rounds, depend on the silicon datapath, not just the instruction name. For bf16 on Hopper and Blackwell, one MMA sums 16 products, covering the first 4 bits of $K$. Ada also issues a 16-element bf16 MMA, but its datapath adds it in two 8-element passes, so only 3 bits of $K$ fall inside the green square. For two chips to match, checking $A^{-1}B$ is not enough: both chips must share the same green square. Between Ada and Hopper, the fourth bit of $K$ is free on Hopper and fixed on Ada, so a reordering that is harmless on one chip flips bits on the other.
 
 Lower precision changes the atom again. Hopper's fp8 `wgmma` sums 32 products (5 bits of $K$), aligning them to the largest exponent and truncating the low bits before adding. Probing a 64×32×64 `float8_e4m3fn` dot product on both chips confirms that addition stays order-free inside those 32 elements on both H100 and B200, yet the two chips disagree on rounding: given `[+448², -448², 2^-k]` for `k = 0..9`, H100 `wgmma` truncates all 10 outputs to 0.0, while B200 `tcgen05` returns the exact `2^-k` on all 10. Hopper and Blackwell do not share an fp8 atom.
 
@@ -295,7 +295,7 @@ Probing live B200 silicon via Triton's scaled `tcgen05` dot confirms the block u
 
 Kernel benchmarks only prove one layer at a time. To test whole models end to end on both H100 and B200, I ran Qwen3-8B in vLLM V1 on a 1,000-request serving workload inspired by TML's Feynman test, and checked two newer non-dense architectures (Inkling-2-Mini and Qwen3.5-9B) across multi-batch sweeps, greedy rollouts, and apples-to-apples cold-L2 kernel benchmarks.[^2]
 
-**Dense GQA in vLLM V1 (Qwen3-8B).** I interleaved 100 identical greedy prompts asking about Richard Feynman among 900 variable-length background requests (`max_num_seqs = 256`, CUDA Graphs on for all three stacks, 123,462 output tokens). Under stock vLLM, all 100 probes drifted from the solo baseline in first-token log-probabilities on both chips, and the generated text itself changed on 5 of 100 probes on H100 (3 distinct completions) and 1 of 100 on B200 (2 distinct completions). Fixed tiles stopped batch drift on each chip on its own, returning one completion on H100 and one on B200. Yet H100 and B200 still returned **different completions**, not just different low-order bits. Fleet-invariant kernels returned the exact same completion and bit-identical first-token log-probabilities on both chips. On H100, serving ran at 9,557 tok/s (83% of stock vLLM's 11,539 tok/s and 1.24× fixed tiles' 7,697 tok/s); on B200, it reached 16,132 tok/s (1.89× fixed tiles' 8,554 tok/s, with pure GPU kernel time of 7.34 s vs. 5.16 s for stock FlashInfer).
+**Dense GQA in vLLM V1 (Qwen3-8B).** I interleaved 100 identical greedy prompts asking about Richard Feynman among 900 variable-length background requests (`max_num_seqs = 256`, CUDA Graphs on for all three stacks, 123,462 output tokens). Under stock vLLM, all 100 probes drifted from the solo baseline in first-token log-probabilities on both chips, and the generated text itself changed on 5 of 100 probes on H100 (3 distinct completions) and 1 of 100 on B200 (2 distinct completions). Fixed tiles stopped batch drift on each chip on its own, returning one completion on H100 and one on B200, but they were two totally **different completions**, not just different low-order bits. Fleet-invariant kernels returned the exact same completion and bit-identical first-token log-probabilities on both chips. On H100, serving ran at 9,557 tok/s (83% of stock vLLM's 11,539 tok/s and 1.24× fixed tiles' 7,697 tok/s); on B200, it reached 16,132 tok/s (1.89× fixed tiles' 8,554 tok/s, with pure GPU kernel time of 7.34 s vs. 5.16 s for stock FlashInfer).
 
 <figure class="divergence">
 <div class="dv-card">
@@ -364,7 +364,7 @@ The fleet-invariant arm flipped zero of its 2,457,600 chosen tokens. KL stayed a
 
 On the same 2× H100 TP = 2 setup with CUDA Graphs enabled on all three stacks (B = 64, 128-token decode), steady-state decode runs at 8.36 ms/tok for stock, 13.83 ms/tok for fixed tiles, and 9.05 ms/tok for fleet-invariant: 92% of stock speed and 1.53× faster than fixed tiles, with zero chosen-token flips.
 
-This run does not try to reproduce RL collapse. TML already showed collapse around step 318 on rollouts up to 4,096 tokens without importance weighting; this 300-step run uses 128-token rollouts, so all four arms keep learning with overlapping reward curves. The point here is simpler: the sampler–learner mismatch disappears completely across heterogeneous chips and TP topologies, without paying a large speed penalty.
+This run does not try to reproduce RL collapse. TML already showed collapse around step 318 on rollouts up to 4,096 tokens without importance weighting; this 300-step run uses 128-token rollouts, so all four arms keep learning with overlapping reward curves. What it does show is zero mismatch across different chips and TP sizes at a small speed penalty.
 
 ![[nondeterminism-fig-rlvr.svg|949]]
 **Figure (cross-fleet RLVR).** 300 steps of RLVR on Qwen3-8B, with 2× H100 at TP = 2 sampling and 1× B200 at TP = 1 learning. "Flipped" is the share of 2,457,600 chosen tokens per arm whose fp32 log-probability differs between sampler and learner. Reward is a 10-step moving average. IS is importance sampling, or weighting.
@@ -372,7 +372,7 @@ This run does not try to reproduce RL collapse. TML already showed collapse arou
 ---
 # What's next
 
-The [code](https://github.com/pherber3/fleet-invariant-ops/tree/main) is open source, and these kernels still have room to improve. Anyone can write faster Triton, CuTe, or PTX kernels, plug them into the same $\mathbb{F}_2$ coset check and fixed-chunk / butterfly contract, and keep exact parity across batches, TP ranks, and chip generations. Even in vLLM serving today, my fixed-page Triton attention on H100 is already within 6% of FlashAttention-3. Closing the rest of the GPU-time gap (10.65 s vs. 8.84 s on H100, 7.34 s vs. 5.16 s on B200) is mostly more GPU engineering (e.g., 2-CTA cluster TMA multicast in GEMMs and a native `tcgen05` persistent paged-attention kernel on B200), none of which alters the reduction tree.
+The [code](https://github.com/pherber3/fleet-invariant-ops/tree/main) is open source, and these kernels still have room to improve. Anyone can write faster Triton, CuTe, or PTX kernels, plug them into the same $\mathbb{F}_2$ coset check and fixed-chunk / butterfly contract, and keep exact parity across batches, TP ranks, and chip generations. In vLLM serving today, my fixed-page Triton attention on H100 is already within 6% of FlashAttention-3. Closing the rest of the GPU-time gap (10.65 s vs. 8.84 s on H100, 7.34 s vs. 5.16 s on B200) is mostly more GPU engineering (e.g., 2-CTA cluster TMA multicast in GEMMs and a native `tcgen05` persistent paged-attention kernel on B200), none of which alters the reduction tree.
 
 The bigger question is whether a compiler can do this automatically instead of hand-writing kernels, repairing any layout that drops a 1 below the diagonal. Three things get in the way today:
 
@@ -388,7 +388,7 @@ The same $\mathbb{F}_2$ layout math works inside AMD (MI300X, 64-lane waves inst
 
 Matching bf16 across vendors is a different story, since Hopper and Blackwell's 16-wide, 25-bit round-toward-zero atom, MI300X's 24-bit round-to-nearest-even atom ([Khattak et al., 2026](https://arxiv.org/abs/2609.14845)), Ada's 8-wide atom, and TPU v5e's 4-input systolic adder ([Jouppi et al., 2021](https://dl.acm.org/doi/10.1109/ISCA52012.2021.00010)) all round differently. Google hasn't disclosed whether v6e's 256×256 MXU keeps that same 4-input adder, and I couldn't get a v6e on Colab to probe it myself; if it does, 256-wide chunks will make v5e match v6e in bf16 while still differing from NVIDIA and AMD.
 
-One format already shares an exact atom across all of them: int8, where every vendor's matrix unit accumulates into exact int32 with no intermediate rounding. Slicing a 4,096 × 1,024 int8 matmul into 64-element chunks with shared power-of-two (E8M0) scales returned the exact same SHA-256 hash on a TPU v5e, an Ada L4, an H100, a B200, and an x86 CPU using stock XLA and PyTorch calls. If you ever want one RL fleet mixing TPUs and GPUs (or AMD and NVIDIA), bf16 cannot get you there natively, while block-scaled int8 already can (at least in theory, and you know what they say about that).
+One format shares an exact atom across all of them: int8, where every vendor's matrix unit accumulates into int32 with no intermediate rounding. Slicing a 4,096 × 1,024 int8 matmul into 64-element chunks with shared power-of-two (E8M0) scales returned the same SHA-256 hash on a TPU v5e, an Ada L4, an H100, a B200, and an x86 CPU using stock XLA and PyTorch calls. If you ever want one RL fleet mixing TPUs and GPUs (or AMD and NVIDIA), bf16 cannot get you there natively, while block-scaled int8 already can (at least in theory, and you know what they say about that).
 
 ## Looped transformers and speculative decoding
 
