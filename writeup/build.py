@@ -27,7 +27,6 @@ SOURCE = HERE / "Deterministic LLMs, From a Register to a Fleet.md"
 OUT = HERE / "index.html"
 TEMPLATE = HERE / "template.html"
 ASSETS = HERE.parent / "assets"  # figures are shared with the README
-PUBLISHED = (2026, 11)  # year, month used in the citation block
 PAGE_URL = "https://pherber3.github.io/fleet-invariant-ops/writeup/"  # where the post is hosted (GitHub Pages)
 
 ALT = {
@@ -187,8 +186,6 @@ def build() -> None:
         raise SystemExit(f"unplaced blocks: {leftover}")
 
     title = SOURCE.stem
-    article += citation_section(author, title, PAGE_URL)
-    toc.append((2, "citation", "Citation"))
     toc_html = ['<ol class="toc-list">']
     open_sub = False
     for level, slug, label in toc:
@@ -235,35 +232,6 @@ def build() -> None:
     )
     OUT.write_text(page, encoding="utf-8")
     print(f"wrote {OUT.name}: {len(toc)} sections, {len(blocks)} blocks, {len(order)} notes")
-
-
-def citation_section(author: str, title: str, url: str) -> str:
-    year, month = PUBLISHED
-    first, _, last = author.rpartition(" ")
-    month_name = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")[month - 1]
-    key = f"{last.lower()}{year}{re.sub(r'[^a-z]', '', title.split()[0].lower())}"
-    plain = f'{last}, {first}, "{title}", {month_name} {year}.'
-    if url:
-        plain += f"\n{url}"
-    bibtex = "\n".join(
-        [
-            f"@misc{{{key},",
-            f"  author = {{{author}}},",
-            f"  title = {{{title}}},",
-            f"  year = {{{year}}},",
-            f"  month = {{{month_name.lower()}}},",
-            *([f"  url = {{{url}}}"] if url else []),
-            "}",
-        ]
-    )
-    block = '<div class="cite-block"><button type="button" class="copy" aria-label="Copy">Copy</button><pre><code>{}</code></pre></div>'
-    return (
-        '\n<section class="citation">\n<h2 id="citation">Citation</h2>\n'
-        "<p>Please cite this work as:</p>\n"
-        f"{block.format(html.escape(plain))}\n"
-        "<p>Or use the BibTeX citation:</p>\n"
-        f"{block.format(html.escape(bibtex))}\n</section>\n"
-    )
 
 
 def og_image_url() -> str:
