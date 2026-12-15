@@ -89,3 +89,8 @@ ignore = [
     "PERF203", # try-except inside loop for optional probing
     "SIM300",  # matrix dimension names (M, N, K, B, V) are variables, not constants
 ]
+
+[tool.ruff.lint.per-file-ignores]
+"benchmarks/figures/generate_figures.py" = ["RUF001"]
+"paper/replot_figures.py" = ["RUF001"]
+"writeup/build.py" = ["RUF001"]

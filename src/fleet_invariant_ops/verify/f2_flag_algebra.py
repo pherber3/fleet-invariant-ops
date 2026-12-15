@@ -121,21 +121,17 @@ def f2_same_subspace(cols1: Sequence[int], cols2: Sequence[int]) -> bool:
     return f2_rref_basis(cols1) == f2_rref_basis(cols2)
 
 
-def f2_solve_transition(c1_cols: Sequence[int], c2_cols: Sequence[int]) -> tuple[int, ...] | None:
-    """
-    Solve C1 @ M = C2 over F2 where C1, C2 each have d linearly independent columns.
-    Returns M_cols (d columns in F2^d) if span(C1) == span(C2) and rank == d, else None.
-    """
-    d = len(c1_cols)
-    if len(c2_cols) != d:
-        return None
-    if d == 0:
-        return ()
-
-    # Maintain incremental echelon basis of C1 carrying coordinate combinations in F2^d
-    pivots: dict[int, tuple[int, int]] = {}  # pivot_bit -> (vec_val, coeff_mask_in_F2^d)
-    for j, v in enumerate(c1_cols):
-        cur = v
+def _f2_augmented_rref(
+    cols: Sequence[int],
+    *,
+    indices: Sequence[int] | None = None,
+    require_independent: bool = False,
+) -> dict[int, tuple[int, int]] | None:
+    """Build augmented RREF pivot table mapping top_bit -> (reduced_vec, domain_coeff_mask)."""
+    pivots: dict[int, tuple[int, int]] = {}
+    iter_idx = range(len(cols)) if indices is None else indices
+    for j in iter_idx:
+        cur = cols[j]
         coeff = 1 << j
         while cur:
             top = cur.bit_length() - 1
@@ -156,28 +152,51 @@ def f2_solve_transition(c1_cols: Sequence[int], c2_cols: Sequence[int]) -> tuple
                 pivots[top] = (cur, coeff)
                 break
         else:
-            # C1 is rank-deficient
-            return None
+            if require_independent:
+                return None
+    return pivots
 
-    # Express each column of C2 in the C1 basis
-    m_cols: list[int] = []
-    for w in c2_cols:
+
+def _f2_solve_many_in_pivots(
+    pivots: dict[int, tuple[int, int]],
+    targets: Sequence[int],
+) -> tuple[int, ...] | None:
+    """Express each vector in targets in the RREF pivot basis, or return None if any lies outside span."""
+    out: list[int] = []
+    for w in targets:
         cur = w
         coeff = 0
         while cur:
             top = cur.bit_length() - 1
             entry = pivots.get(top)
             if entry is None:
-                return None  # w not in span(C1)
+                return None
             p_vec, p_coeff = entry
             cur ^= p_vec
             coeff ^= p_coeff
-        m_cols.append(coeff)
+        out.append(coeff)
+    return tuple(out)
 
-    # Verify M is invertible (span(C2) == span(C1))
-    if f2_rank(m_cols) != d:
+
+def f2_solve_transition(c1_cols: Sequence[int], c2_cols: Sequence[int]) -> tuple[int, ...] | None:
+    """
+    Solve C1 @ M = C2 over F2 where C1, C2 each have d linearly independent columns.
+    Returns M_cols (d columns in F2^d) if span(C1) == span(C2) and rank == d, else None.
+    """
+    d = len(c1_cols)
+    if len(c2_cols) != d:
         return None
-    return tuple(m_cols)
+    if d == 0:
+        return ()
+
+    pivots = _f2_augmented_rref(c1_cols, require_independent=True)
+    if pivots is None:
+        return None
+
+    m_cols = _f2_solve_many_in_pivots(pivots, c2_cols)
+    if m_cols is None or f2_rank(m_cols) != d:
+        return None
+    return m_cols
 
 
 def f2_invert(cols: Sequence[int]) -> tuple[int, ...]:
@@ -204,12 +223,13 @@ def is_unit_upper_triangular_f2(m_cols: Sequence[int]) -> bool:
     return all((col >> j) == 1 for j, col in enumerate(m_cols))
 
 
-def is_parabolic_f2(m_cols: Sequence[int], d_carry: int) -> bool:
+def is_parabolic_f2(m_cols: Sequence[int], d_carry: int | Sequence[int]) -> bool:
     """
-    Check M in P_{d_carry, d - d_carry}(F2), the maximal parabolic subgroup
-    stabilizing span(e_0, ..., e_{d_carry - 1}): lower-left block is zero.
+    Check M in P_F(F2), the parabolic subgroup stabilizing the flag of prefixes
+    span(e_0, ..., e_{k - 1}) for each k in d_carry (1-step maximal parabolic when d_carry is an int).
     """
-    return all((m_cols[j] >> d_carry) == 0 for j in range(d_carry))
+    dims = (d_carry,) if isinstance(d_carry, int) else d_carry
+    return all((m_cols[j] >> k) == 0 for k in dims for j in range(k))
 
 
 def f2_right_inverse_min_weight(
@@ -224,32 +244,8 @@ def f2_right_inverse_min_weight(
     """
     if d_codomain == 0:
         return ()
-    n_dom = len(l_cols)
-    indices = list(range(n_dom)) if allowed_indices is None else list(allowed_indices)
-
-    pivots: dict[int, tuple[int, int]] = {}  # codomain_bit -> (codomain_vec, domain_mask)
-    for dom_idx in indices:
-        cur = l_cols[dom_idx]
-        dom_mask = 1 << dom_idx
-        while cur:
-            top = cur.bit_length() - 1
-            if top in pivots:
-                p_vec, p_dom = pivots[top]
-                cur ^= p_vec
-                dom_mask ^= p_dom
-            else:
-                for p_bit in list(pivots.keys()):
-                    if p_bit < top and ((cur >> p_bit) & 1):
-                        p_vec, p_dom = pivots[p_bit]
-                        cur ^= p_vec
-                        dom_mask ^= p_dom
-                for p_bit in list(pivots.keys()):
-                    if p_bit > top and ((pivots[p_bit][0] >> top) & 1):
-                        o_vec, o_dom = pivots[p_bit]
-                        pivots[p_bit] = (o_vec ^ cur, o_dom ^ dom_mask)
-                pivots[top] = (cur, dom_mask)
-                break
-
+    pivots = _f2_augmented_rref(l_cols, indices=allowed_indices)
+    assert pivots is not None
     if len(pivots) != d_codomain:
         raise ValueError(
             f"Layout L_out is not surjective onto F2^{d_codomain} from allowed hardware axes "
@@ -347,9 +343,14 @@ class LinearLayout:
 class ReductionStage:
     """
     A single typed stage (kappa_s, B_s) of a TypedReductionSchedule.
-    - kappa: combinator kind
+    - kappa: combinator kind ('Comb' = externally seeded chain across arbitrary incoming
+      accumulators; 'CombHeadless' = zero-initialized or unseeded chain; 'Butterfly' =
+      complete-flag pairwise tree; 'Atom_BlockScaled' = partial-flag parabolic block atom;
+      'Atom_UTCHMMA' = full affine integer-grid atom).
     - hw_basis: ordered tuple of hardware vectors b_{s,1}, ..., b_{s,d_s} in H (as bitmasks)
-    - d_carry: carry sub-block dimension for Atom_BlockScaled (1 <= d_carry <= d_s)
+    - d_carry: 1-step carry block dimension for Atom_BlockScaled (1 <= d_carry <= d_s)
+    - carry_flag_dims: optional multi-step partial flag dimensions (0 < k_1 < ... < k_r <= d_s)
+      stabilized by the general parabolic subgroup P_F(F2) (defaults to (d_carry,))
     - W_carry_explicit: optional explicit logical carry subspace basis in C_red
     """
 
@@ -357,6 +358,7 @@ class ReductionStage:
     hw_basis: tuple[int, ...]
     d_carry: int | None = None
     W_carry_explicit: tuple[int, ...] | None = None
+    carry_flag_dims: tuple[int, ...] | None = None
 
     @property
     def dim(self) -> int:
@@ -374,8 +376,9 @@ class _CompiledStage:
     swizzle_lin_cols: tuple[int, ...]  # Linear map C_out -> W_s (in C_red coordinates)
     swizzle_const: int               # Constant affine shift sigma_{0,s} in W_s
     swizzle_lin_nonzero: bool        # True iff exists y with L_red(h_out(y))|_s != 0
-    d_carry: int                     # Carry dimension for Atom_BlockScaled
-    W_carry_rref: tuple[int, ...]    # Canonical RREF basis of W_carry subset W_s
+    d_carry: int                     # Primary carry dimension for Atom_BlockScaled
+    carry_flag_dims: tuple[int, ...] = ()
+    W_carry_flag_rrefs: tuple[tuple[int, ...], ...] = ()
 
 
 class TypedReductionSchedule:
@@ -460,7 +463,15 @@ class TypedReductionSchedule:
 
         # Coalesce adjacent Butterfly stages so multi-level (Reg, Thr, Wrp) trees compare
         # canonically via their induced complete flag Fl(W_s).
-        merged_specs: list[tuple[CombinatorKind, list[int], int | None, tuple[int, ...] | None]] = []
+        merged_specs: list[
+            tuple[
+                CombinatorKind,
+                list[int],
+                int | None,
+                tuple[int, ...] | None,
+                tuple[int, ...] | None,
+            ]
+        ] = []
         for st, c_cols_s in zip(self.raw_stages, self.stage_C_cols, strict=True):
             if (
                 st.kappa == "Butterfly"
@@ -469,48 +480,79 @@ class TypedReductionSchedule:
             ):
                 merged_specs[-1][1].extend(c_cols_s)
             else:
-                merged_specs.append((st.kappa, list(c_cols_s), st.d_carry, st.W_carry_explicit))
+                merged_specs.append(
+                    (st.kappa, list(c_cols_s), st.d_carry, st.W_carry_explicit, st.carry_flag_dims)
+                )
 
         # Build projection onto direct sum (+)_s W_s inside span(all_logical_c)
         flat_c: list[int] = []
         ranges: list[tuple[int, int]] = []
         pos = 0
-        for _, c_list, _, _ in merged_specs:
+        for _, c_list, _, _, _ in merged_specs:
             ranges.append((pos, pos + len(c_list)))
             flat_c.extend(c_list)
             pos += len(c_list)
 
-        # Solve flat_c @ Coeff = v to decompose any v in span(flat_c) into stage components
+        # Solve flat_c @ Coeff = v once to decompose any nonzero swizzle vector into stage components
+        has_swizzle = any(self.swizzle_lin_cols) or self.swizzle_const != 0
+        if has_swizzle:
+            flat_pivots = _f2_augmented_rref(flat_c)
+            assert flat_pivots is not None
+            solved = _f2_solve_many_in_pivots(flat_pivots, (*self.swizzle_lin_cols, self.swizzle_const))
+            if solved is None:
+                raise ValueError("Swizzle vector lies outside span of reduction stages")
+            lin_coeffs = solved[:-1]
+            const_coeff = solved[-1]
+        else:
+            lin_coeffs = (0,) * len(self.swizzle_lin_cols)
+            const_coeff = 0
+
         compiled: list[_CompiledStage] = []
-        for (kappa, c_list, d_carry_opt, w_carry_exp), (lo, hi) in zip(merged_specs, ranges, strict=True):
+        for (kappa, c_list, d_carry_opt, w_carry_exp, flag_dims_opt), (lo, hi) in zip(
+            merged_specs, ranges, strict=True
+        ):
             c_tuple = tuple(c_list)
             d_s = len(c_tuple)
             w_rref = f2_rref_basis(c_tuple)
 
-            proj_lin = self._project_vectors_to_stage(flat_c, c_tuple, lo, hi, self.swizzle_lin_cols)
-            proj_const = self._project_vectors_to_stage(
-                flat_c, c_tuple, lo, hi, (self.swizzle_const,)
-            )[0]
+            if has_swizzle:
+                mask_stage = ((1 << (hi - lo)) - 1) << lo
+                proj_lin = tuple(f2_matvec(c_tuple, (cm & mask_stage) >> lo) for cm in lin_coeffs)
+                proj_const = f2_matvec(c_tuple, (const_coeff & mask_stage) >> lo)
+            else:
+                proj_lin = (0,) * len(self.swizzle_lin_cols)
+                proj_const = 0
 
             if kappa == "Atom_BlockScaled":
-                if w_carry_exp is not None:
+                if flag_dims_opt is not None:
+                    f_dims = tuple(int(x) for x in flag_dims_opt)
+                    if not f_dims or any(not (1 <= k <= d_s) for k in f_dims) or list(f_dims) != sorted(set(f_dims)):
+                        raise ValueError(
+                            f"carry_flag_dims must be strictly increasing in 1..{d_s}, got {flag_dims_opt}"
+                        )
+                    flag_rrefs = tuple(f2_rref_basis(c_tuple[:k]) for k in f_dims)
+                    d_c = f_dims[0]
+                elif w_carry_exp is not None:
                     w_carry_rref = f2_rref_basis(w_carry_exp)
                     d_c = len(w_carry_rref) if d_carry_opt is None else int(d_carry_opt)
-                    # Verify schedule's first d_c logical vectors span W_carry_explicit
                     if f2_rref_basis(c_tuple[:d_c]) != w_carry_rref:
                         raise ValueError(
                             "Schedule hardware carry basis does not span explicit W_carry"
                         )
+                    f_dims = (d_c,)
+                    flag_rrefs = (w_carry_rref,)
                 else:
                     if d_carry_opt is None or not (1 <= d_carry_opt <= d_s):
                         raise ValueError(
                             f"Atom_BlockScaled requires 1 <= d_carry <= {d_s}, got {d_carry_opt}"
                         )
                     d_c = int(d_carry_opt)
-                    w_carry_rref = f2_rref_basis(c_tuple[:d_c])
+                    f_dims = (d_c,)
+                    flag_rrefs = (f2_rref_basis(c_tuple[:d_c]),)
             else:
                 d_c = 0
-                w_carry_rref = ()
+                f_dims = ()
+                flag_rrefs = ()
 
             compiled.append(
                 _CompiledStage(
@@ -522,63 +564,12 @@ class TypedReductionSchedule:
                     swizzle_const=proj_const,
                     swizzle_lin_nonzero=any(col != 0 for col in proj_lin),
                     d_carry=d_c,
-                    W_carry_rref=w_carry_rref,
+                    carry_flag_dims=f_dims,
+                    W_carry_flag_rrefs=flag_rrefs,
                 )
             )
 
         self._compiled: tuple[_CompiledStage, ...] = tuple(compiled)
-
-    @staticmethod
-    def _project_vectors_to_stage(
-        flat_c: Sequence[int],
-        stage_c: Sequence[int],
-        lo: int,
-        hi: int,
-        vecs: Sequence[int],
-    ) -> tuple[int, ...]:
-        """Project C_red vectors onto W_s along the direct-sum complement (+)_(t != s) W_t."""
-        if not vecs:
-            return ()
-        # Build pivot table for flat_c once
-        pivots: dict[int, tuple[int, int]] = {}
-        for j, v in enumerate(flat_c):
-            cur = v
-            coeff = 1 << j
-            while cur:
-                top = cur.bit_length() - 1
-                if top in pivots:
-                    p_v, p_c = pivots[top]
-                    cur ^= p_v
-                    coeff ^= p_c
-                else:
-                    for pb in list(pivots.keys()):
-                        if pb < top and ((cur >> pb) & 1):
-                            pv, pc = pivots[pb]
-                            cur ^= pv
-                            coeff ^= pc
-                    for pb in list(pivots.keys()):
-                        if pb > top and ((pivots[pb][0] >> top) & 1):
-                            ov, oc = pivots[pb]
-                            pivots[pb] = (ov ^ cur, oc ^ coeff)
-                    pivots[top] = (cur, coeff)
-                    break
-
-        mask_stage = ((1 << (hi - lo)) - 1) << lo
-        out: list[int] = []
-        for w in vecs:
-            cur = w
-            coeff = 0
-            while cur:
-                top = cur.bit_length() - 1
-                entry = pivots.get(top)
-                if entry is None:
-                    raise ValueError("Swizzle vector lies outside span of reduction stages")
-                pv, pc = entry
-                cur ^= pv
-                coeff ^= pc
-            local_coeff = (coeff & mask_stage) >> lo
-            out.append(f2_matvec(stage_c, local_coeff))
-        return tuple(out)
 
     def swizzle_at(self, y_bits: int) -> int:
         """Total XOR swizzle sigma(y) = L_red(h_out(y)) ^ sigma_0 in C_red."""
@@ -630,9 +621,9 @@ def check_schedule_equivalence(
             continue
 
         if kappa == "Atom_BlockScaled":
-            if a.d_carry != b.d_carry:
+            if a.carry_flag_dims != b.carry_flag_dims:
                 return False
-            if a.W_carry_rref != b.W_carry_rref:
+            if a.W_carry_flag_rrefs != b.W_carry_flag_rrefs:
                 return False
             continue
 
@@ -652,30 +643,22 @@ def check_schedule_equivalence(
                 return False
 
         elif kappa == "CombHeadless":
+            if a.d_s == 1:
+                # 2-element unseeded addition is commutative under any shift or row swizzle in W_s
+                continue
             if a.swizzle_lin_nonzero or b.swizzle_lin_nonzero:
                 return False
-            m_cols = f2_solve_transition(a.C_cols, b.C_cols)
-            if m_cols is None:
-                return False
-            # Relative delta in basis a.C_cols: a.C_cols @ delta = a.swizzle_const ^ b.swizzle_const
             diff_vec = a.swizzle_const ^ b.swizzle_const
-            delta_cols = f2_solve_transition(
-                a.C_cols,
-                (diff_vec, *a.C_cols[1:]),
-            )
-            delta = 0 if diff_vec == 0 else (delta_cols[0] if delta_cols is not None else -1)
-            if a.d_s == 1:
-                # Stabilizer subgroup for d_s=1 requires unit transition and 1-bit shift
-                if m_cols != (1,) or delta not in (0, 1):
+            if a.d_s == 2:
+                # Order-2 stabilizer swapping the initial pair (x_0 + x_1): shear c_1 -> c_0 ^ c_1 with offset c_0
+                same = b.C_cols == a.C_cols and diff_vec == 0
+                head_swap = (
+                    b.C_cols == (a.C_cols[0], a.C_cols[0] ^ a.C_cols[1])
+                    and diff_vec == a.C_cols[0]
+                )
+                if not (same or head_swap):
                     return False
-            elif a.d_s == 2:
-                # Stabilizer subgroup of order 2 generated by upper-triangular shear + bit-0 flip
-                if not (
-                    (m_cols == (1, 2) and delta == 0)
-                    or (m_cols == (1, 3) and delta == 1)
-                ):
-                    return False
-            elif not is_identity_f2(m_cols) or diff_vec != 0:
+            elif b.C_cols != a.C_cols or diff_vec != 0:
                 return False
         else:
             raise ValueError(f"Unknown combinator {kappa}")
@@ -1138,7 +1121,6 @@ def synthesize_canonical_shuffle(
     # elimination over cur_reg_cols (free compile-time register index relabeling)
     # to maximize the number of columns with (col >> d_R) == 0.
     reg_mat = list(cur_reg_cols)
-    reg_xform = [1 << j for j in range(d_R)]  # Tracks new_reg_basis in terms of original reg_hw
 
     # Eliminate high bits (bits >= d_R) across reg_mat columns so maximal intersection has high bits == 0
     used_cols: set[int] = set()
@@ -1153,7 +1135,6 @@ def synthesize_canonical_shuffle(
             for j in range(d_R):
                 if j != piv and ((reg_mat[j] >> bit) & 1):
                     reg_mat[j] ^= reg_mat[piv]
-                    reg_xform[j] ^= reg_xform[piv]
 
     # Columns j not in used_cols have (reg_mat[j] >> d_R) == 0 -> they ALREADY lie in W_R^*!
     keep_in_reg = [j for j in range(d_R) if j not in used_cols]
@@ -1242,14 +1223,9 @@ def synthesize_canonical_shuffle(
 
     # Step B: Compute compile-time register permutation inside W_R^* so the Reg butterfly
     # evaluates the exact flag (e_0, e_1, ..., e_{d_R - 1}).
-    # Pre-exchange register coordinate change: u_stage1 = reg_xform^{-1} u_orig.
     # Post-exchange register logical basis is reg_mat in F2^{d_R}; inverting reg_mat aligns
     # register index r_new in [0..2^{d_R}-1] with e_0..e_{d_R-1} at zero SASS cost.
     P_post = f2_invert(reg_mat)
-
-    # Note: if reg_xform != I_{d_R}, pre-exchange register remapping is u_mid = reg_xform^{-1} u_orig;
-    # when reg_xform == I_{d_R} (always true when original C_src columns are distinct coordinate vectors,
-    # as in all distributed Triton layouts!), u_mid == u_orig and reg_perm_indices is pure post-exchange!
     reg_perm_indices = tuple(f2_matvec(P_post, r_idx) for r_idx in range(n_reg_elems))
 
     # Step C: Order post-register scalar Thr xor_shuffle masks to match quotient flag

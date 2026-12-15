@@ -54,6 +54,7 @@ from .tp_layers import (
     CanonicalTPTransformerBlock,
     ColumnParallelLinear,
     RowParallelLinear,
+    tp_slab_butterfly_linear,
 )
 
 __all__ = [
@@ -84,4 +85,5 @@ __all__ = [
     "make_distributed_tp_schedule",
     "make_hierarchical_nvlink_rdma_schedule",
     "run_pipeline_parallel_stages",
+    "tp_slab_butterfly_linear",
 ]

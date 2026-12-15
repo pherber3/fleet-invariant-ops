@@ -430,7 +430,7 @@ def _dtype_out_mode(dtype: torch.dtype) -> int:
     return 0
 
 
-def _tp_slab_bfly_gemm(
+def tp_slab_butterfly_linear(
     a: torch.Tensor,
     w_nk: torch.Tensor,
     n_local_slabs: int,
@@ -596,6 +596,9 @@ def _tp_slab_bfly_gemm(
     # Deterministic CPU / autograd fallback
     slabs = _exact_slab_matmul_fp32(a, w_nk, n_local_slabs=n_local_slabs, block_k=block_k)
     return canonical_butterfly_fold_slabs(slabs, out_dtype=out_dtype, bias=bias)
+
+
+_tp_slab_bfly_gemm = tp_slab_butterfly_linear
 
 
 def _exact_slab_matmul_fp32(

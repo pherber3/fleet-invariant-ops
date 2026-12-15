@@ -54,6 +54,7 @@ def _make_1d_schedule(
     cols: tuple[int, ...] | None = None,
     sig: int = 0,
     d_carry: int | None = None,
+    carry_flag_dims: tuple[int, ...] | None = None,
     name: str = "",
 ) -> TypedReductionSchedule:
     c_cols = cols if cols is not None else tuple(1 << i for i in range(d))
@@ -65,7 +66,12 @@ def _make_1d_schedule(
         L_red_cols=c_cols,
         affine_red_offset=sig,
     )
-    st = ReductionStage(combinator, tuple(1 << i for i in range(d)), d_carry=d_carry)  # type: ignore[arg-type]
+    st = ReductionStage(
+        combinator,  # type: ignore[arg-type]
+        tuple(1 << i for i in range(d)),
+        d_carry=d_carry,
+        carry_flag_dims=carry_flag_dims,
+    )
     return TypedReductionSchedule(lay, (st,), name=name)
 
 
@@ -224,7 +230,7 @@ def test_e2e_f2_verifier_schedules_scalescopes_and_1shot_witness() -> None:
 
     bf3_reps: list[TypedReductionSchedule] = []
     for s in enumerate_agl_schedules(3, "Butterfly"):
-        if s._compiled[0].swizzle_const == 0 and not any(check_schedule_equivalence(s, r) for r in bf3_reps):
+        if s.swizzle_const == 0 and not any(check_schedule_equivalence(s, r) for r in bf3_reps):
             bf3_reps.append(s)
     assert len(bf3_reps) == 21
     for r1 in bf3_reps[:6]:
@@ -526,11 +532,11 @@ def test_canonical_butterfly_allreduce_rank_and_topology_invariance() -> None:
     )
 
 
-@pytest.mark.parametrize("tp_size", [1, 2, 4, 8])
-def test_tp_linear_layers_forward_and_backward_bit_exact_with_tp1(tp_size: int, tmp_path: Path) -> None:
+@pytest.mark.parametrize("tp_size", [2, 4, 8])
+def test_tp_linear_layers_forward_and_backward_bit_exact_with_tp1(tp_size: int) -> None:
     """
     `ColumnParallelLinear`, `RowParallelLinear` (forward + backward), and `CanonicalTPTransformerBlock`
-    must match `TP=1` with 0 bit flips across `tp_size in (1, 2, 4, 8)`.
+    must match `TP=1` with 0 bit flips across `tp_size in (2, 4, 8)`.
     """
     torch.manual_seed(202611)
     B, T, D, FFN, H_q, H_kv = 2, 4, 64, 128, 8, 8
@@ -636,6 +642,63 @@ def test_tp_linear_layers_forward_and_backward_bit_exact_with_tp1(tp_size: int, 
     y_blk_tp = x_mid + canonical_butterfly_fold_slabs(d_partials, out_dtype=torch.float32)
     assert bit_equal(y_blk_ref, y_blk_tp)
 
-    if tp_size == 1 and sys.platform == "linux" and shutil.which("nvcc") is not None:
-        so_out = compile_oneshot_library(arch="sm_90", out_path=tmp_path / "liboneshot_test.so")
-        assert so_out.exists() and so_out.stat().st_size > 0
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or shutil.which("nvcc") is None,
+    reason="CUDA shared library compilation requires Linux + nvcc",
+)
+def test_compile_oneshot_library(tmp_path: Path) -> None:
+    so_out = compile_oneshot_library(arch="sm_90", out_path=tmp_path / "liboneshot_test.so")
+    assert so_out.exists() and so_out.stat().st_size > 0
+
+
+def test_partial_flag_parabolic_stabilizers_and_seeded_vs_zero_chains() -> None:
+    """Verify general partial-flag parabolic stabilizers P_F(F2) (1-step P_{4,2} and 2-step P_{2,2,2})
+    and externally seeded ('Comb') vs zero-initialized/unseeded ('CombHeadless') chain symmetry.
+    """
+    id_cols = tuple(1 << i for i in range(6))
+    # Swap bit 0 and bit 2 (inside 16-element V_4, breaks 4-element V_2):
+    swap_b0_b2 = (1 << 2, 1 << 1, 1 << 0, 1 << 3, 1 << 4, 1 << 5)
+    # Swap bit 0 and bit 4 (crosses 16-element V_4):
+    swap_b0_b4 = (1 << 4, 1 << 1, 1 << 2, 1 << 3, 1 << 0, 1 << 5)
+    # Keep V_2 = span(e_0, e_1) intact, swap bit 2 and bit 4 (breaks V_4):
+    swap_b2_b4 = (1 << 0, 1 << 1, 1 << 4, 1 << 3, 1 << 2, 1 << 5)
+
+    # Under 1-step maximal parabolic P_{4,2} (B200 tcgen05 NVFP4 silicon behavior):
+    s_ref_4 = _make_1d_schedule(6, "Atom_BlockScaled", cols=id_cols, carry_flag_dims=(4,))
+    assert check_schedule_equivalence(
+        s_ref_4, _make_1d_schedule(6, "Atom_BlockScaled", cols=swap_b0_b2, carry_flag_dims=(4,))
+    )
+    assert not check_schedule_equivalence(
+        s_ref_4, _make_1d_schedule(6, "Atom_BlockScaled", cols=swap_b0_b4, carry_flag_dims=(4,))
+    )
+
+    # Under 2-step partial-flag parabolic P_{2,2,2} (V_2 subset V_4 subset V_6):
+    s_ref_222 = _make_1d_schedule(6, "Atom_BlockScaled", cols=id_cols, carry_flag_dims=(2, 4))
+    s_in_v2 = _make_1d_schedule(
+        6, "Atom_BlockScaled", cols=(1 << 1, 1 << 0, 1 << 3, 1 << 2, 1 << 5, 1 << 4), carry_flag_dims=(2, 4)
+    )
+    s_break_v2 = _make_1d_schedule(6, "Atom_BlockScaled", cols=swap_b0_b2, carry_flag_dims=(2, 4))
+    s_break_v4 = _make_1d_schedule(6, "Atom_BlockScaled", cols=swap_b2_b4, carry_flag_dims=(2, 4))
+    assert check_schedule_equivalence(s_ref_222, s_in_v2)
+    assert not check_schedule_equivalence(s_ref_222, s_break_v2)
+    assert not check_schedule_equivalence(s_ref_222, s_break_v4)
+    assert not check_schedule_equivalence(s_ref_4, s_ref_222)
+
+    for s_lhs, s_rhs in ((s_ref_222, s_break_v2), (s_ref_222, s_break_v4), (s_ref_4, s_ref_222)):
+        wit = synthesize_divergence_witness(s_lhs, s_rhs)
+        assert eval_schedule_on_witness(s_lhs, wit)[0] != eval_schedule_on_witness(s_rhs, wit)[0]
+
+    # Externally seeded Comb (init_value != 0) distinguishes head-pair swap x_0 <-> x_1,
+    # whereas zero-initialized / unseeded CombHeadless equates x_0 <-> x_1 at d=2:
+    c_id_seeded = _make_1d_schedule(2, "Comb", cols=(1, 2), sig=0)
+    c_headswap_seeded = _make_1d_schedule(2, "Comb", cols=(1, 3), sig=1)
+    assert not check_schedule_equivalence(c_id_seeded, c_headswap_seeded)
+    w_seeded = synthesize_divergence_witness(c_id_seeded, c_headswap_seeded)
+    assert eval_schedule_on_witness(c_id_seeded, w_seeded) != eval_schedule_on_witness(
+        c_headswap_seeded, w_seeded
+    )
+
+    c_id_zero = _make_1d_schedule(2, "CombHeadless", cols=(1, 2), sig=0)
+    c_headswap_zero = _make_1d_schedule(2, "CombHeadless", cols=(1, 3), sig=1)
+    assert check_schedule_equivalence(c_id_zero, c_headswap_zero)

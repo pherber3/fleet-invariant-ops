@@ -176,6 +176,7 @@ def tcgen05_mma_oracle_u32(
     ab_format: Literal["tf32", "bf16"] = "tf32",
     d_carry: int | None = None,
     carry_guard_bits: int = 4,
+    carry_flag_dims: Sequence[int] | None = None,
 ) -> int:
     """
     Bit-exact integer software model of Blackwell B200 `tcgen05.mma` (`UTCHMMA`):
@@ -245,13 +246,18 @@ def tcgen05_mma_oracle_u32(
     if c_kind == "finite":
         total_int += _trunc_shift_signed(c_sign * c_mant, c_lsb - quantum_exp)
 
-    if d_carry is None:
+    flag_dims = (
+        tuple(carry_flag_dims)
+        if carry_flag_dims
+        else ((d_carry,) if d_carry is not None else ())
+    )
+    if not flag_dims:
         for p in products:
             if p is not None:
                 pm, plsb, _ = p
                 total_int += _trunc_shift_signed(pm, plsb - quantum_exp)
-    else:
-        grp_sz = 1 << d_carry
+    elif len(flag_dims) == 1:
+        grp_sz = 1 << flag_dims[0]
         fine_q = quantum_exp - carry_guard_bits
         for g_start in range(0, len(products), grp_sz):
             grp_fine_sum = 0
@@ -261,5 +267,22 @@ def tcgen05_mma_oracle_u32(
                     grp_fine_sum += _trunc_shift_signed(pm, plsb - fine_q)
             # Quantize group sum from fine_q to quantum_exp with truncation toward zero
             total_int += _trunc_shift_signed(grp_fine_sum, -carry_guard_bits)
+    else:
+        r_steps = len(flag_dims)
+        fine_q = quantum_exp - (r_steps - 1) - carry_guard_bits
+        cur_vals = [
+            0 if p is None else _trunc_shift_signed(p[0], p[1] - fine_q)
+            for p in products
+        ]
+        prev_k = 0
+        for step_idx, k_dim in enumerate(flag_dims):
+            fan_in = 1 << (k_dim - prev_k)
+            trunc_bits = carry_guard_bits if step_idx == 0 else 1
+            cur_vals = [
+                _trunc_shift_signed(sum(cur_vals[i : i + fan_in]), -trunc_bits)
+                for i in range(0, len(cur_vals), fan_in)
+            ]
+            prev_k = k_dim
+        total_int += sum(cur_vals)
 
     return _emit_f32_trunc_magnitude(total_int, quantum_exp)

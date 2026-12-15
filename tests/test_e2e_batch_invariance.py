@@ -520,10 +520,15 @@ def test_batch_invariant_swiglu_invariance_out_buf_and_autograd(dtype: torch.dty
 
 def test_readme_quickstart_executes_verbatim() -> None:
     """Compile and execute the Python quickstart snippet from `README.md`."""
+    from fleet_invariant_ops.vllm_backend import disable_vllm_fleet_invariant_mode
+
     readme_path = Path(__file__).resolve().parent.parent / "README.md"
     text = readme_path.read_text(encoding="utf-8")
     blocks = re.findall(r"```python\s*\n(.*?)```", text, flags=re.S)
     assert len(blocks) >= 1, "Expected at least one Python quickstart snippet in README.md"
-    for idx, code in enumerate(blocks):
-        ns: dict[str, object] = {}
-        exec(compile(code, f"README.md#quickstart-{idx}", "exec"), ns)
+    try:
+        for idx, code in enumerate(blocks):
+            ns: dict[str, object] = {}
+            exec(compile(code, f"README.md#quickstart-{idx}", "exec"), ns)
+    finally:
+        disable_vllm_fleet_invariant_mode()

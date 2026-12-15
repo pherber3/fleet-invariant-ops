@@ -27,6 +27,9 @@
   },
   "nvfp4": {
     "status": "ok",
+    "ptx_mma_instructions": [
+      "@%p5 tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.scale_vec::4X [ %r642 + 0 ], %rd54, %rd55, %r375, [ %r376 + 0 ], [ %r377 + 0 ], %p2;"
+    ],
     "total_outputs": 16384,
     "within_block_flips_8_perms": [
       0,
@@ -43,7 +46,72 @@
       0,
       0
     ],
-    "cross_block_flips": 15048
+    "cross_block_scale_ownership_flips": 15048,
+    "partial_flag_audit": {
+      "testA_product_dominant_V2_in_V4": {
+        "subquantum_1term_k0_only_f32": 0.0,
+        "subquantum_1term_k0_only_hex": "0x0",
+        "subquantum_2term_k0_k1_f32": 1.9073486328125e-06,
+        "subquantum_2term_k0_k1_hex": "0x36000000",
+        "calibrated_threshold_params": {
+          "sc0_byte": "0x1",
+          "sc1_byte": "0x78",
+          "abig_nib": "0x2",
+          "one_term_hex": "0x0",
+          "two_term_k0_k1_hex": "0x36000000",
+          "two_term_k0_k1_f32": 1.9073486328125e-06
+        },
+        "all_pairs_at_threshold_hex": {
+          "0_and_1": "0x36000000",
+          "0_and_2": "0x36000000",
+          "0_and_3": "0x36000000",
+          "0_and_4": "0x36000000",
+          "0_and_5": "0x36000000",
+          "0_and_6": "0x36000000",
+          "0_and_7": "0x36000000",
+          "0_and_8": "0x36000000",
+          "0_and_9": "0x36000000",
+          "0_and_10": "0x36000000",
+          "0_and_11": "0x36000000",
+          "0_and_12": "0x36000000",
+          "0_and_13": "0x36000000",
+          "0_and_14": "0x36000000",
+          "0_and_15": "0x36000000",
+          "0_and_32": "0x0",
+          "0_and_33": "0x0"
+        },
+        "within_block0_carry_count_of_15": 15,
+        "within_block0_zero_count_of_15": 0,
+        "p222_stabilizer_16_random_perms_flips": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "testB_c_dominant_equal_scales_V4_in_V6": {
+        "c_init_f32": 17179869184.0,
+        "c_init_hex": "0x50800000",
+        "all_block_scales": "1.0 (0x38)",
+        "k0_k1_same_4group_hex": "0x507fffff",
+        "k0_k4_diff_4group_same_16block_hex": "0x507fffff",
+        "k0_k16_split_16block_equal_scale_hex": "0x50800000",
+        "same_16block_matches_same_4group": true,
+        "split_16block_diverges_under_equal_scales": true
+      }
+    }
   },
-  "wall_seconds": 122.5
+  "wall_seconds": 6.2
 }

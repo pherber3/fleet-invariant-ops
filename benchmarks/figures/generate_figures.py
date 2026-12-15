@@ -22,7 +22,8 @@ SVG_DIR = OUT_DIR / "svg"
 HTML_DIR = OUT_DIR / "html"
 
 sys.path.insert(0, str(REPO_ROOT / "assets" / "fonts"))
-from svg_font import FONT_STACK as FONT, embed  # noqa: E402  (Newsreader, embedded into every SVG)
+from svg_font import FONT_STACK as FONT  # noqa: E402  (Newsreader, embedded into every SVG)
+from svg_font import embed  # noqa: E402
 
 
 def write_svg(path: Path, lines: list[str]) -> None:
@@ -233,7 +234,7 @@ def flips_markup(flips: tuple[int | None, int | None, int | None]) -> str:
     """Subtitle line: bit flips vs B = 1 per stack, nonzero counts in red."""
     names = ("cuBLAS", "fixed tiles", "fleet-invariant")
     bits = []
-    for name, n in zip(names, flips):
+    for name, n in zip(names, flips, strict=True):
         if n is None:
             continue
         col = C_CROSS if n else C_MUTED
@@ -250,7 +251,7 @@ def gemm_legend(cx: float, y: float) -> str:
     widths = [len(lbl) * 7.0 + 62 for _, lbl in entries]
     x = cx - sum(widths) / 2
     out = []
-    for (mark, lbl), w in zip(entries, widths):
+    for (mark, lbl), w in zip(entries, widths, strict=True):
         out.append(f'<g transform="translate({x:.1f} {y})">{mark}<text x="33" y="4.5" font-size="13.5" fill="{C_INK}" font-family="{FONT}">{lbl}</text></g>')
         x += w
     return "\n".join(out)
@@ -301,8 +302,8 @@ def render_gemm_2x2(rows_by_shape: dict[str, tuple], out_path: Path) -> None:
 def generate_all_gemm_figures(h100: dict, b200: dict) -> None:
     h_br, b_br = h100["benchmark_report"], b200["benchmark_report"]
     all_shapes: list[tuple[str, str]] = (
-        [("mm", k) for k in h_br["mm"].keys()]
-        + [("modern_2026_mm", k) for k in h_br["modern_2026_mm"].keys()]
+        [("mm", k) for k in h_br["mm"]]
+        + [("modern_2026_mm", k) for k in h_br["modern_2026_mm"]]
     )
 
     all_data_for_html: dict[str, Any] = {}
@@ -482,18 +483,18 @@ def generate_tp_figure(tp_data: dict) -> None:
 
         # Olive band only where the butterfly is ahead, closed at the interpolated crossover.
         n_win = cross if cross is not None else len(rows)
-        top = [(sx(k), sy(v)) for k, v in zip(kbs[:n_win], nccl[:n_win])]
-        bot = [(sx(k), sy(v)) for k, v in zip(kbs[:n_win], ours[:n_win])]
+        top = [(sx(k), sy(v)) for k, v in zip(kbs[:n_win], nccl[:n_win], strict=True)]
+        bot = [(sx(k), sy(v)) for k, v in zip(kbs[:n_win], ours[:n_win], strict=True)]
         if cross is not None:
             yc = sy(nccl[cross - 1]) + f * (sy(nccl[cross]) - sy(nccl[cross - 1]))
             top.append((xc, yc))
         band = " ".join(f"{x:.1f},{y:.1f}" for x, y in top + bot[::-1])
         parts.append(f'<polygon points="{band}" fill="{C_OURS}" fill-opacity="0.08" stroke="none"/>')
-        p_nccl = " ".join(f"{sx(k):.1f},{sy(v):.1f}" for k, v in zip(kbs, nccl))
-        p_ours = " ".join(f"{sx(k):.1f},{sy(v):.1f}" for k, v in zip(kbs, ours))
+        p_nccl = " ".join(f"{sx(k):.1f},{sy(v):.1f}" for k, v in zip(kbs, nccl, strict=True))
+        p_ours = " ".join(f"{sx(k):.1f},{sy(v):.1f}" for k, v in zip(kbs, ours, strict=True))
         parts.append(f'<polyline points="{p_nccl}" fill="none" stroke="{C_STOCK}" stroke-width="1.8" stroke-dasharray="5 4" stroke-linejoin="round"/>')
         parts.append(f'<polyline points="{p_ours}" fill="none" stroke="{C_OURS}" stroke-width="2.6" stroke-linejoin="round"/>')
-        for k, vn, vo in zip(kbs, nccl, ours):
+        for k, vn, vo in zip(kbs, nccl, ours, strict=True):
             xx = sx(k)
             parts.append(f'<circle cx="{xx:.1f}" cy="{sy(vn):.1f}" r="2.8" fill="#fff" stroke="{C_STOCK}" stroke-width="1.4"/>')
             parts.append(f'<circle cx="{xx:.1f}" cy="{sy(vo):.1f}" r="3.6" fill="{C_OURS}"/>')
@@ -714,7 +715,7 @@ def generate_models_parity_figure(serving: dict, modern: dict) -> None:
     hy, ty = 58, 106
     gx = x_cells
     starts = []
-    for (model, cols), gw in zip(groups, gws):
+    for (model, cols), gw in zip(groups, gws, strict=True):
         starts.append(gx)
         svg.append(f'<text x="{gx + gw/2:.1f}" y="{hy}" font-size="13" fill="{C_INK}" text-anchor="middle" font-family="{FONT}">{model}</text>')
         svg.append(f'<line x1="{gx:.1f}" y1="{hy + 7}" x2="{gx + gw:.1f}" y2="{hy + 7}" stroke="#d8d8d8" stroke-width="1"/>')
@@ -729,7 +730,7 @@ def generate_models_parity_figure(serving: dict, modern: dict) -> None:
         weight = ' font-weight="bold"' if st == "ours" else ""
         svg.append(f'<text x="{x_cells - 12:.1f}" y="{ry + cs/2 + 4.5:.1f}" font-size="12.5" fill="{C_INK}" text-anchor="end" font-family="{FONT}"{weight}>{name}</text>')
         exact = total = 0
-        for (_, cols), x0 in zip(groups, starts):
+        for (_, cols), x0 in zip(groups, starts, strict=True):
             for c, (_, res) in enumerate(cols):
                 x = x0 + c * col_w
                 if res[st] is None:
@@ -787,7 +788,7 @@ def generate_rlvr_figure(rl_data: dict) -> None:
         f'<rect width="{W}" height="{H}" fill="#fff"/>',
     ]
     # Legend as a 2 x 2 block: each arm with its share of flipped chosen tokens and its wall-clock.
-    for i, (key, label, col, sw, _) in enumerate(arm_meta):
+    for i, (key, label, col, _sw, _) in enumerate(arm_meta):
         lx = x0 + 40 + (i % 2) * (pw / 2)
         ly = 22 + (i // 2) * 22
         svg.append(f'<line x1="{lx:.1f}" y1="{ly}" x2="{lx+24:.1f}" y2="{ly}" stroke="{col}" stroke-width="{2.6 if key == "ours_true_onpolicy" else 2}"/>')
@@ -806,10 +807,10 @@ def generate_rlvr_figure(rl_data: dict) -> None:
         svg.append(f'<line x1="{x0}" y1="{yy:.1f}" x2="{x0+pw}" y2="{yy:.1f}" stroke="{C_AXIS if yt==0 else C_GRID}" stroke-width="1"/>')
         svg.append(f'<text x="{x0-10}" y="{yy+4:.1f}" font-size="12" fill="{C_MUTED}" text-anchor="end" font-family="{FONT}">{yt:.1f}</text>')
     svg.append(f'<text x="40" y="{top_y0+top_h/2:.1f}" font-size="13" fill="{C_MUTED}" text-anchor="middle" font-family="{FONT}" font-style="italic" transform="rotate(-90 40 {top_y0+top_h/2:.1f})">Mean reward</text>')
-    for key, _, col, sw, dash in reversed(arm_meta):
+    for key, _, col, sw, _dash in reversed(arm_meta):
         sc = arms[key]["step_curve"]
         rews = smooth([p["mean_reward"] for p in sc], win=reward_win)
-        pts = " ".join(f"{sx(p['step']):.1f},{top_y0 + top_h - r*top_h:.1f}" for p, r in zip(sc, rews))
+        pts = " ".join(f"{sx(p['step']):.1f},{top_y0 + top_h - r*top_h:.1f}" for p, r in zip(sc, rews, strict=True))
         op = "1" if key == "ours_true_onpolicy" else "0.8"
         svg.append(f'<polyline points="{pts}" fill="none" stroke="{col}" stroke-width="{sw}" stroke-opacity="{op}" stroke-linejoin="round"/>')
 
@@ -831,7 +832,7 @@ def generate_rlvr_figure(rl_data: dict) -> None:
     # each run of consecutive off-scale steps gets one caret at the top edge.
     svg.append(f'<clipPath id="klclip"><rect x="{x0}" y="{bot_y0}" width="{pw}" height="{bot_h + 2}"/></clipPath>')
     clipped = False
-    for key, _, col, sw, dash in reversed(arm_meta):
+    for key, _, col, sw, _dash in reversed(arm_meta):
         sc = arms[key]["step_curve"]
         pts = " ".join(
             f"{sx(p['step']):.1f},{bot_y0 + bot_h - max(0.0, p['mean_kl_sampler_learner'])/kl_max*bot_h:.1f}"

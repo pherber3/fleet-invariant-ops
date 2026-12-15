@@ -1,0 +1,593 @@
+\providecommand{\ISARXIV}{0}
+
+\documentclass{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{subcaption}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{hyperref}
+
+% Required by official ICML template so hyperref and algorithmic cooperate:
+\newcommand{\theHalgorithm}{\arabic{algorithm}}
+
+\ifnum\ISARXIV=1
+  \usepackage[preprint]{icml2026}
+\else
+  \usepackage{icml2026}
+\fi
+
+\usepackage{amsmath,amssymb,mathtools,amsthm}
+
+\theoremstyle{plain}
+\newtheorem{theorem}{Theorem}
+\newtheorem{proposition}{Proposition}
+\newtheorem{lemma}{Lemma}
+\theoremstyle{definition}
+\newtheorem{definition}{Definition}
+
+\newcommand{\Ftwo}{\mathbb{F}_2}
+\newcommand{\GL}{\mathrm{GL}}
+\newcommand{\AGL}{\mathrm{AGL}}
+\newcommand{\Fl}{\mathrm{Fl}}
+\newcommand{\code}[1]{\texttt{\small #1}}
+
+\icmltitlerunning{Deterministic LLM Execution at Scale via $\mathbb{F}_2$ Reduction Algebra}
+
+\begin{document}
+
+\twocolumn[
+  \icmltitle{Deterministic LLM Execution at Scale via $\mathbb{F}_2$ Reduction Algebra}
+
+  \begin{icmlauthorlist}
+    \icmlauthor{Patrick Herbert}{ind}
+  \end{icmlauthorlist}
+
+  \icmlaffiliation{ind}{Independent Researcher}
+  \icmlcorrespondingauthor{Patrick Herbert}{pherbert.research@gmail.com}
+  \icmlkeywords{Deterministic Inference, Batch Invariance, GPU Kernels, F2 Linear Layouts, Reinforcement Learning}
+
+  \vskip 0.3in
+]
+
+\printAffiliationsAndNotice{}
+
+\begin{abstract}
+GPU kernels can return different outputs for the same prompt when changes in batch size, tensor parallelism, or accelerator generation alter floating-point reduction order. Existing deterministic libraries constrain execution by freezing tile shapes or disabling Split-K and variable-length verification, sacrificing small-batch throughput while still diverging across chip generations. We show that bitwise determinism does not require a fixed execution schedule. Instead, multiple schedules preserve the same intermediate rounding boundaries. Representing GPU layouts as binary matrices over $\Ftwo$, we characterize these equivalence classes algebraically, construct sparse inputs that expose incompatible schedules on a single run, and synthesize warp-shuffle repairs. On an H100 reduction benchmark, filtering and repair retain all $12$ candidate layouts with bitwise parity, achieving $98\%$ of unrestricted autotuning throughput and $3.8\times$ the frozen reference. Extending a common reduction tree across GPUs yields bitwise-identical H100 and B200 outputs across all $280$ operator tests and $1.24\times$--$1.89\times$ the Qwen3-8B vLLM throughput of fixed tiles with identical greedy completions across both chips. Across 300 reinforcement learning updates sampling on two H100s ($\text{TP}=2$) and training on one B200 ($\text{TP}=1$), all $2{,}457{,}600$ chosen-token log-probabilities match bitwise, with zero KL at all $1{,}200$ audited full-vocabulary contexts, at $89.8\%$ of stock rollout decode speed.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+In theory, one row of a matrix multiply never depends on the rows beside it. Load a fixed checkpoint, set temperature to zero, and the same prompt should return the same completion every time. In practice, tokens drift as server traffic changes the batch size. \citet{he2025defeating} traced this drift to IEEE-754 non-associativity: cuBLAS swaps tile shapes and Split-K partitions (splitting the reduction axis across thread blocks) as batch size $B$ changes, moving parentheses along the reduction and flipping low-order bits. \citet{yuan2025layercast} showed that batch and hardware shifts swing reasoning accuracy by up to $9\%$ and response length by thousands of tokens. Upcasting compute to fp32 (LayerCast) lowers drift frequency without guaranteeing bitwise parity, whereas freezing every layer to one tile shape shuts off the autotuner and Split-K reductions. On Qwen3-8B in vLLM~\citep{kwon2023vllm}, frozen tiles slow serving from $26\,\text{s}$ to $42\,\text{s}$~\citep{he2025defeating} and cut H100 and B200 throughput to $58.8\%$--$66.7\%$ of stock.
+
+Single-GPU locks also stop at the edge of one chip, right where distributed serving and reinforcement learning (RL) operate. Shard a model across four GPUs with tensor parallelism, and NCCL swaps collective algorithms as message sizes grow. Sample rollouts on H100s at $\text{TP}=2$ while scoring them on a B200 at $\text{TP}=1$, and even fixed-tile kernels return different bits and text across chips.
+
+\begin{table*}[t]
+\centering
+\caption{Comparison of deterministic LLM execution stacks. Existing libraries achieve invariance by freezing tile shapes, disabling Split-K/Split-KV or variable-length speculative verification, or restricting execution to a fixed multi-GPU topology on one chip architecture.}
+\label{tab:positioning}
+\vskip 0.04in
+\small
+\renewcommand{\arraystretch}{1.18}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lcccccc@{}}
+\toprule
+\textbf{System} &
+\shortstack{\textbf{Dynamic}\\\textbf{$M/N$ Tiles}} &
+\shortstack{\textbf{Small-$M$}\\\textbf{Split-K / KV}} &
+\shortstack{\textbf{Var.-Length}\\\textbf{Spec.\ Verify}} &
+\shortstack{\textbf{Multi-GPU}\\\textbf{Scope}} &
+\shortstack{\textbf{Cross-Chip}\\\textbf{Parity}} &
+\shortstack{\textbf{Layout-Equiv.}\\\textbf{Theory}} \\
+\midrule
+\code{batch\_invariant\_ops}~\citeyearpar{he2025defeating} & No & Split-KV only & Yes & Single-GPU & No & No \\
+TBIK~\citep{zhang2025tbik} & No & Binary-tree $K$ & Yes & Cross-TP only & No & No \\
+DeepInfer~\citep{deepseek2026deepinfer} & Yes & Disabled & Disabled & Fixed TP/EP/CP & No & No \\
+\textbf{Fleet-invariant (Ours)} & \textbf{Yes} & \textbf{Split-K \& KV} & \textbf{Yes} & \textbf{Cross-TP + 5D} & \textbf{H100 = B200} & \textbf{Thms.\ 1--2} \\
+\bottomrule
+\end{tabular*}
+\vspace{-4pt}
+\end{table*}
+
+These penalties come from treating determinism as a property of one frozen tile shape rather than a family of reduction trees that round at the same places. Two layouts produce identical bits whenever they group the same inputs together before every intermediate rounding step. Two chips likewise match whenever their matrix-core instructions (their \emph{hardware atoms}) accumulate products on the same internal grid. Turning that criterion into a fast binary-matrix test lets the autotuner vary tile shapes, Split-K factors, TP degrees, and compatible accelerators without changing a bit.
+
+We make four contributions:
+\begin{itemize}
+\setlength{\itemsep}{1pt}
+\setlength{\parskip}{0pt}
+\item \textbf{Exact $\Ftwo$ Layout-Equivalence Rules (\S\ref{sec:algebra}).} Using Triton's binary layout matrices over $\Ftwo = \{0,1\}$, we characterize when two kernel schedules produce identical bits across sequential loops, pairwise trees, and Tensor Core atoms. We also construct sparse $\le 4$-nonzero test inputs that expose any incompatible pair on the first evaluation, and show when block-quantization scales (such as NVFP4 and MXFP8) stay invariant to batching and sequence splits.
+\item \textbf{Microsecond Layout Checks \& Shuffle Repair (\S\ref{sec:synth}).} Checking whether two tiles share a reduction tree takes microseconds on CPU. When a fast decode tile falls outside the reference tree, inserting register-minimal warp-shuffle swaps repairs it so an H100 autotuner retains all $12/12$ candidate tile layouts with zero bit flips ($3.3\times$--$3.8\times$ faster than a frozen prefill tile).
+\item \textbf{Fleet-Wide Butterfly Tree Across 5D Parallelism (\S\ref{sec:fleet}).} Promoting fixed $K$-slices, GPU ranks, and nodes into one binary butterfly tree preserves bitwise parity across power-of-two TP degrees up to the configured slice count $S$ (default $S{=}16$, using lock-free CUDA-IPC inside an NVLink domain), 5D parallelism, looped MoE, and hybrid attention.
+\item \textbf{Cross-Chip Silicon Validation (\S\ref{sec:eval}).} On H100 and B200, we verify $280/280$ operator parity at up to $13.3\times$ fixed-tile decode GEMM throughput, equal-scale carry boundaries on Blackwell NVFP4 Tensor Cores, identical completions across three model families, and $0/2{,}457{,}600$ logprob mismatches in 300-step H100$\to$B200 RL with verifiable rewards (RLVR).
+\end{itemize}
+\ifnum\ISARXIV=1
+Open-source kernels, formal verifiers, and raw benchmark logs are available at \url{https://github.com/pherber3/fleet-invariant-ops}.
+\else
+Anonymized code, formal verifiers, and benchmark logs are included in the supplementary material.
+\fi
+
+\section{Background and Positioning}
+\label{sec:background}
+
+IEEE-754 floating-point addition is commutative ($a+b = b+a$) but not associative. Given $[2^{30}, -2^{30}, 1, 0]$ in fp32, evaluating $(a+b)+(c+d)$ cancels the left pair to $0$ and returns $1.0$. Evaluating $(a+c)+(b+d)$ rounds $2^{30}+1$ back to $2^{30}$, and subtracting $2^{30}$ returns $0.0$. On a GPU, compilers constantly permute how elements land across registers, warp lanes, and warps, XORing addresses to avoid shared-memory bank conflicts and changing tile layouts whenever batch size $B$ shifts.
+
+Triton's Linear Layouts~\citep{zhou2025linear} encode each hardware-to-tensor mapping as a binary matrix over $\Ftwo$, where addition is XOR and multiplication is AND. \citet{yang2026taming} recently used canonical dependence-tree signatures to check static bitwise equivalence across compiled single-GPU Tensor Core kernels and prune Triton's autotuner to one class. Working directly on the $\Ftwo$ layout matrices instead characterizes which basis transitions preserve every intermediate rounding subspace, yielding closed-form mismatch inputs, warp-shuffle repairs, and 5D fleet invariance.
+
+Prior deterministic inference stacks avoid layout drift by giving up either Tensor Cores or dynamic scheduling (Table~\ref{tab:positioning}, Appendix~\ref{app:multinode}). \citet{cooper2026accelerating} match Ampere, Ada, and Hopper linear layers and Split-K reductions by accumulating in fp32 registers rather than Tensor Cores. Among Tensor Core stacks, \code{batch\_invariant\_ops} freezes one tile shape per operator, while TBIK~\citep{zhang2025tbik} pairs fixed tiles with a binary TP tree. DeepInfer~\citep{deepseek2026deepinfer} keeps DeepGEMM's per-shape $M/N$ tiles on SM100, but turns off Split-K, Split-KV decode attention, variable-length speculative verification, and sender-side expert-parallel pre-reductions. Managed RL services such as Tinker~\citep{tml2026kl0} enforce zero trainer-sampler mismatch ($\text{KL}=0$) on select models (noting efficiency limits on multi-head latent attention and sliding-window bounded replay), without disclosing kernels or documenting cross-TP or cross-chip parity.
+
+\section{\texorpdfstring{$\mathbb{F}_2$}{F2} Reduction-Flag Algebra}
+\label{sec:algebra}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.64\textwidth]{figures/nondeterminism-visual-2.pdf}
+\vspace{-4pt}
+\caption{From $2\times 2$ lane pairings to kernel-scale unit upper-triangular (Borel) matrices $U_d(\Ftwo)$ across \text{Reg}, \text{Lane}, and \text{Warp}. Entries above the diagonal and XOR offsets permute pairs internally or swap whole subtrees; any nonzero entry below the diagonal routes an earlier reduction level across parentheses and flips floating-point rounding.}
+\label{fig:visual2}
+\vspace{-6pt}
+\end{figure*}
+
+\subsection{From Parentheses to \texorpdfstring{$A^{-1}B$}{A\^{}(-1)B} Over \texorpdfstring{$\mathbb{F}_2$}{F2}}
+
+A GPU groups threads into 32-lane warps, and reductions proceed in hardware order: registers first, lanes next, warps last. Give two lanes two registers apiece to sum $[a,b,c,d]$:
+\[
+\underbrace{\underbrace{(\underbrace{a}_{\text{reg }0} + \underbrace{b}_{\text{reg }1})}_{\text{lane }0} + \underbrace{(\underbrace{c}_{\text{reg }0} + \underbrace{d}_{\text{reg }1})}_{\text{lane }1}}_{\text{warp}}.
+\]
+Each lane forms one pair of parentheses. Reordering values inside a lane ($[c,d]\to[d,c]$) or trading the two lanes whole ($[a,b]\leftrightarrow[c,d]$) adds the exact same operand pairs at every step. Crossing an element between lanes to form $(a+d)+(c+b)$ breaks the parentheses and turns $1.0$ into $0.0$.
+
+Write each element's 2-bit logical index ($a{=}00, b{=}01, c{=}10, d{=}11$) as $y = (\text{last bit}, \text{first bit})^T \in \Ftwo^2$. The first bit picks the parenthesis group ($\{a,b\}$ vs.\ $\{c,d\}$), and the last bit picks the slot inside that group. Write each hardware location as $x = (\text{reg}, \text{lane})^T \in \Ftwo^2$, and let $\GL_d(\Ftwo)$ denote the group of invertible $d\times d$ binary matrices. A layout matrix $M \in \GL_2(\Ftwo)$ maps hardware bits to logical bits via $y = Mx \oplus c \pmod 2$:
+\[
+\setlength{\arraycolsep}{3pt}
+I = \begin{array}{r|cc}
+ & \text{\footnotesize reg} & \text{\footnotesize lane} \\ \hline
+\text{\footnotesize last bit} & 1 & 0 \\
+\text{\footnotesize first bit} & 0 & 1
+\end{array},
+\quad
+M_{\text{cross}} = \begin{array}{r|cc}
+ & \text{\footnotesize reg} & \text{\footnotesize lane} \\ \hline
+\text{\footnotesize last bit} & 1 & 0 \\
+\text{\footnotesize first bit} & 1 & 1
+\end{array}.
+\]
+Under $I$, the last bit is $\text{reg}$ and the first bit is $\text{lane}$, keeping $[a,b]$ in lane~0 and $[c,d]$ in lane~1. A $1$ below the main diagonal ($M_{\text{cross}}$) sets the first bit to $\text{reg} \oplus \text{lane}$, sending register~$1$ into the opposite parenthesis group while register~$0$ stays put. A $1$ above the diagonal shifts only the last bit by $\text{lane}$, which is constant within each lane and merely swaps $[c,d]\to[d,c]$ in lane~1. Since a reduction visits every input bijectively ($\det M = 1$ over $\Ftwo$), a layout preserves the identity tree across finite non-NaN floats iff $M$ lies in the unit upper-triangular (\emph{Borel}) subgroup $U_2(\Ftwo) \subseteq \GL_2(\Ftwo)$, with $1$s on the diagonal and $0$s below it (Figure~\ref{fig:visual2}).
+
+Two production tiles do not need to match the identity layout $I$. They only need to match \emph{each other}. Suppose a 128-row prefill tile $A$ places $[a,c]$ in lane~0 and $[b,d]$ in lane~1, while a 16-row decode tile $B$ places $[a,c]$ in lane~0 and $[d,b]$ in lane~1 (over $\Ftwo$):
+\[
+A = \begin{pmatrix} 0 & 1 \\ 1 & 0 \end{pmatrix}, \;\;
+B = \begin{pmatrix} 0 & 1 \\ 1 & 1 \end{pmatrix}, \;\;
+A^{-1}B = \begin{pmatrix} 1 & 1 \\ 0 & 1 \end{pmatrix}.
+\]
+Against $I$, both $A$ and $B$ carry a $1$ below the diagonal. Multiplying by $A^{-1}$ changes coordinates into $A$'s hardware basis. Because $A^{-1}B \in U_2(\Ftwo)$ is unit upper-triangular, $B$ lies in the left \emph{coset} $A\,U_2(\Ftwo) = \{AM : M \in U_2(\Ftwo)\}$ of layouts sharing $A$'s exact reduction tree at zero runtime cost.
+
+\subsection{Typed Schedules and Partial-Flag Stabilizers}
+
+The four-element example generalizes directly. At level $r$ of a binary linear reduction tree, the inputs already combined into one partial sum form a shifted subspace $v \oplus V_r$ (an $\Ftwo$ coset), so logical indices $i$ and $j$ share a partial sum iff $i \oplus j \in V_r$. The nested chain of subspaces $V_1 \subset V_2 \subset \dots \subset W_s$ is the \emph{reduction flag}, marking every boundary where intermediate rounding or truncation occurs. A layout transition is therefore bitwise safe whenever it preserves every subspace at which the hardware rounds. A pairwise butterfly tree rounds at every level and must preserve the full flag. A block-scaled atom truncates at block boundaries and preserves a partial flag. A wide integer-grid atom rounds only once and requires no intermediate grouping (Appendix Figures~\ref{fig:app_visual4}--\ref{fig:app_visual8}).
+
+\begin{definition}[Typed Linear Reduction Schedule]
+\label{def:schedule}
+Let $H = \text{Reg} \oplus \text{Thr} \oplus \text{Wrp} \oplus \text{CTA\_K} \oplus \text{Iter\_K} \oplus \text{Rank} \oplus \text{Node}$ denote the binary hardware address space across registers, warp lanes, warps, Split-K thread blocks, $K$-loop iterations, GPU ranks, and nodes. An $\Ftwo$-affine layout maps each hardware coordinate in $H$ to an output index $y \in C_{\mathrm{out}}$ and a reduction index in $C_{\mathrm{red}}$. A \emph{typed linear reduction schedule} decomposes the reduction axes into ordered stages $s = 1,\dots,m$ (coalescing adjacent tree stages) that map to $0 \in C_{\mathrm{out}}$ and span independent logical subspaces $W_1 \oplus \dots \oplus W_m \subseteq C_{\mathrm{red}}$. Stage $s$ reduces $2^{d_s}$ values via an ordered logical basis $C_s = (c_{s,1},\dots,c_{s,d_s})$ of $W_s$ and an affine row XOR swizzle $\sigma_s(y) = \sigma_{\mathrm{lin},s}(y) \oplus \sigma_{0,s} \in W_s$ (Appendix~\ref{app:proofs}).
+\end{definition}
+
+\begin{table}[t]
+\centering
+\caption{Exact $\Ftwo$ stabilizer subgroups across hardware reduction stages ($M_s = (C_s^{(1)})^{-1}C_s^{(2)} \in \GL_{d_s}(\Ftwo)$, row pairs $(y_1, y_2)$).}
+\label{tab:stabilizers}
+\vskip 0.06in
+\footnotesize
+\renewcommand{\arraystretch}{1.22}
+\setlength{\tabcolsep}{2pt}
+\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}llcc@{}}
+\toprule
+\textbf{Stage} & \textbf{Flag $\mathcal{F}_s$} & \textbf{Basis $M_s$} & \textbf{Swizzle} \\
+\midrule
+Seeded chain & Ordered visits & $I_{d_s}$ & Fixed \\
+Butterfly tree & $V_1\subset\dots\subset W_s$ & $U_{d_s}(\Ftwo)$ & Affine \\
+Block-scaled & $V_{k_1}\subset\dots\subset W_s$ & $P_{\mathcal{F}_s}(\Ftwo)$ & Affine \\
+Integer-grid & $\{0\}\subset W_s$ & $\GL_{d_s}(\Ftwo)$ & Affine \\
+\bottomrule
+\end{tabular*}
+\vspace{-6pt}
+\end{table}
+
+All three non-chain rows of Table~\ref{tab:stabilizers} follow one algebraic rule. For a partial flag $\mathcal{F}_s$ of rounding subspaces, the basis changes mapping every subspace in $\mathcal{F}_s$ back to itself form its \emph{stabilizer subgroup} $P_{\mathcal{F}_s}(\Ftwo) = \{M \in \GL_{d_s}(\Ftwo) : M V = V \text{ for all } V \in \mathcal{F}_s\}$. In matrix coordinates, these stabilizers are block upper-triangular groups, called \emph{parabolic subgroups}. Stabilizing the full flag $V_1 \subset \dots \subset W_s$ ($V_r = \mathrm{span}(c_{s,1},\dots,c_{s,r})$) restricts a butterfly tree to unit upper-triangular matrices $U_{d_s}(\Ftwo)$. Stabilizing $\{0\} \subset V_k \subset W_s$ across $2^{d_s - k}$ scale blocks of width $2^k$ gives block upper-triangular matrices $P_{k,\,d_s - k}(\Ftwo)$ with an invertible $k\times k$ top-left block and $0$s below it (such as $P_{4,2}(\Ftwo)$ for $K{=}64$ NVFP4; \S\ref{sec:eval}). Stabilizing $\{0\}\subset W_s$ on a wide integer-grid atom~\citep{khattak2026nvidia} admits all of $\GL_{d_s}(\Ftwo)$. Sequential chains instead round after every step. Externally seeded chains carrying an incoming accumulator $c_0$ fix $M_s = I_{d_s}$ and $\sigma_{\mathrm{lin},s} = 0$, while zero-initialized ($+0.0$) and unseeded chains also permit swapping the first two elements ($x_0 \leftrightarrow x_1$) when $d_s \le 2$, collapsing to $I_{d_s}$ for $d_s \ge 3$ (Appendix~\ref{app:proofs}).
+
+\begin{theorem}[Partial-Flag Stabilizer Characterization]
+\label{thm:stabilizer}
+Fix finite non-NaN IEEE-754 and fixed-point block-atom arithmetic (identifying $-0.0$ with $+0.0$). Let $\mathcal{T}_1, \mathcal{T}_2$ be typed reduction schedules over the same stage sequence with $W_s^{(1)} = W_s^{(2)} = W_s$, transition $M_s = (C_s^{(1)})^{-1} C_s^{(2)}$, and row pair $(y_1, y_2)$ ($y_1{=}y_2$ for same-row equivalence, or arbitrary $(y_1, y_2)$ for batch invariance). Satisfaction of Table~\ref{tab:stabilizers} at every stage $s$ (plus swapping the first two elements on zero/unseeded chains with $d_s \le 2$) is \textbf{sufficient} for $\mathcal{T}_1$ at $y_1$ and $\mathcal{T}_2$ at $y_2$ to return identical bits on all representable inputs (and all incoming seeds on externally seeded chains). Under Definition~\ref{def:observability} (Appendix~\ref{app:proofs}, ensuring each block truncation boundary is reachable by representable inputs and preserved across zero-padded stages), it is also \textbf{necessary}.
+\end{theorem}
+
+Black-box tools such as FPRev~\citep{xie2025fprev} reconstruct unknown accumulation orders through repeated numerical probing queries. Knowing $(\mathcal{T}_1, \mathcal{T}_2)$ algebraically instead yields a separating input directly whenever Theorem~\ref{thm:stabilizer} fails.
+
+\begin{theorem}[Constructive Algebraic Divergence Witness]
+\label{thm:witness}
+Let $(\mathcal{T}_1, \mathcal{T}_2)$ be typed reduction schedules violating Table~\ref{tab:stabilizers} (or the $d_s \le 2$ first-pair exception). Under IEEE-754 float stages and Definition~\ref{def:observability}, an algebraic procedure constructs an input with at most four nonzero entries on which $\mathcal{T}_1$ and $\mathcal{T}_2$ diverge on the first evaluation. Synthesis takes $O(d_s^3)$ bit operations for butterfly trees, externally seeded chains, and parabolic block atoms, and $O(2^{d_s})$ for unseeded chains.
+\end{theorem}
+
+Appendix~\ref{app:proofs} proves Theorems~\ref{thm:stabilizer}--\ref{thm:witness} and verifies $100\%$ first-run separation across exhaustive $d{=}2$ schedules, exhaustive $d{=}3$ linear butterfly bases, XOR offsets, and parabolic block-atom cosets, plus $2{,}000$ sampled $d{=}3$ chain pairs. Over $2{,}000$ syntheses on a representative $d{=}3$ butterfly pair, witness construction takes $2.7\,\mu\text{s}$ median ($3.0\,\mu\text{s}$ p99).
+
+\subsection{Quantization Scale Invariance}
+\label{sec:scalescope}
+
+Block-scaled formats can also leak batch dependence through scale estimation. Write $C_{\mathrm{index}} = C_{\mathrm{batch}} \oplus C_{\mathrm{seq}} \oplus C_{\mathrm{feat}}$ with projections $\pi_{\mathrm{batch}}, \pi_{\mathrm{seq}}$, and let $S_{\mathrm{scale}} \subseteq C_{\mathrm{index}}$ be the address subspace reduced by a nondegenerate scale estimator (one sensitive to input magnitudes, e.g., block \code{amax}).
+
+\begin{proposition}[Quantization Scale Invariance]
+\label{prop:scalescope}
+Under any nondegenerate scale estimator, block-scaled quantization keeps each token independent of co-batched requests iff $\pi_{\mathrm{batch}}(S_{\mathrm{scale}}) = \{0\}$, and invariant to sequence chunking, causal prefix length, and speculative draft length iff $\pi_{\mathrm{seq}}(S_{\mathrm{scale}}) = \{0\}$.
+\end{proposition}
+
+A $1\times 16$ NVFP4 or $1\times 32$ MXFP8 row strip spans only $4$ or $5$ feature bits, giving $\pi_{\mathrm{batch}}(S_{\mathrm{scale}}) = \pi_{\mathrm{seq}}(S_{\mathrm{scale}}) = \{0\}$. By contrast, a $32\times 32$ square activation tile couples each token's scale to $31$ neighboring rows, and per-tensor fp32 scales couple the whole micro-batch unless replaced by per-token outer scales. We set canonical outer $K$-tile width to $64$, a multiple of NVFP4 ($16$) and MXFP8 ($32$) scale blocks aligned to the $K{=}64$ NVFP4 MMA, so outer splits never slice a scale block.
+
+\subsection{Shuffle Repair and Hardware Compatibility}
+\label{sec:synth}
+
+When an autotuned decode tile (\code{BLOCK\_M} $\in \{16, 64, 128\}$) lands outside the reference Borel coset, falling back to a frozen prefill tile throws away small-batch occupancy. Split a thread block's $d = d_R + d_T + d_W$ reduction bits into register ($d_R$), warp-lane ($d_T$), and warp ($d_W$) axes. Let $W_R^* \subset W_{R+T}^* \subset W$ denote the target subspaces reduced inside registers and inside a warp under $C_{\mathrm{tgt}}$ (its first $d_R$ and $d_R + d_T$ columns), and let $W_R^{\mathrm{src}}$ denote the subspace currently in the decode tile's registers. Any direction in $W_R^{\mathrm{src}}$ outside $W_R^*$ would be summed too early in registers and must be swapped out first. On coordinate-compatible Triton MMA layouts (where target directions align with single hardware axes after in-register elimination, whereas mixed-axis layouts need multi-swap decomposition), Algorithm~\ref{alg:repair} performs the exact minimum $k_{\mathrm{reg}} = d_R - \dim(W_R^{\mathrm{src}} \cap W_R^*)$ register swaps to restore $W_R^*$. It then applies any needed $\text{Thr}\leftrightarrow\text{Wrp}$ swaps (line~9) to restore $W_{R+T}^*$, followed by a zero-cost compile-time register rename $P_{\mathrm{post}}$.
+
+\begin{table}[t]
+\centering
+\caption{Autotuning an H100 reduction across 12 candidate tile layouts (\code{BLOCK\_M} $\in \{16,64,128\}$) at decode ($M{=}16$, $65{,}536$ outputs). Filtering alone leaves $4/12$ layouts valid; shuffle repair makes all $12/12$ valid with $0$ bit flips vs.\ $M{=}128$ prefill.}
+\label{tab:ablation}
+\vskip 0.05in
+\footnotesize
+\renewcommand{\arraystretch}{1.16}
+\setlength{\tabcolsep}{1.8pt}
+\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}lcccc@{}}
+\toprule
+\textbf{Mode} & \textbf{Layouts} & \textbf{Warm ($\mu$s)} & \textbf{Cold ($\mu$s)} & \textbf{Flips} \\
+\midrule
+Frozen reference & $1/12$ & $43.52$ & $43.97$ & $0$ \\
+Unrestricted & $12/12$ & $\mathbf{11.30}$ & $13.31$ & $42{,}067$ \\
+Coset (Thm.~\ref{thm:stabilizer}) & $4/12$ & $24.51$ & $25.47$ & $0$ \\
+\textbf{Repair (Alg.~\ref{alg:repair})} & $\mathbf{12/12}$ & $11.52$ & $\mathbf{13.23}$ & $\mathbf{0}$ \\
+\bottomrule
+\end{tabular*}
+\vspace{-6pt}
+\end{table}
+
+On host CPU, $\Ftwo$ coset checks take $1.1\,\mu\text{s}$ median ($8.7\,\mu\text{s}$ with 2D row-swizzle solve) and repair synthesis takes $33.8\,\mu\text{s}$ median ($43.1\,\mu\text{s}$ p99). Table~\ref{tab:ablation} benchmarks these regimes on H100 (full $M \in \{16, 64, 128\}$ sweep in Appendix~\ref{app:multinode}). Borel coset filtering keeps $4/12$ layouts at zero shuffle cost (\code{BLOCK\_M=64}, $1.78\times$ frozen speed). Algorithm~\ref{alg:repair} repairs all $8$ remaining layouts to zero flips, fixing \code{blk\_BM16\_swiz3} with two \code{\_\_shfl\_xor\_sync} swaps for $3.78\times$ warm and $3.32\times$ cold-L2 speedup, within $2\%$ of unrestricted autotuning.
+
+\begin{algorithm}[t]
+\caption{Coset Check \& Minimal Shuffle-Repair}
+\label{alg:repair}
+\footnotesize
+\begin{algorithmic}[1]
+\INPUT Target basis $C_{\mathrm{tgt}}$, source basis $C_{\mathrm{src}}$ partitioned into $(d_R, d_T, d_W)$ axes
+\STATE Solve $C_{\mathrm{tgt}} M = C_{\mathrm{src}}$ over $\Ftwo$
+\IF{$M \in U_d(\Ftwo)$}
+  \STATE \textbf{return} $0$ shuffles, identity register permutation
+\ENDIF
+\STATE Column-reduce the first $d_R$ columns of $M$ on rows $> d_R$ to expose a basis of $W_R^{\mathrm{src}} \cap W_R^*$
+\FOR{each evicted register axis $j \notin W_R^*$}
+  \STATE Exchange with peer axis in Thr (\code{\_\_shfl\_xor\_sync}) or Wrp (SMEM) inside $W_R^*$
+\ENDFOR
+\STATE Exchange any Thr axis outside $W_{R+T}^*$ with a Wrp axis inside $W_{R+T}^*$
+\STATE Emit register permutation $P_{\mathrm{post}}$ and warp-shuffle XOR masks
+\end{algorithmic}
+\end{algorithm}
+
+Cross-chip parity also requires compatible hardware atoms, checked at runtime via a static architecture table populated by one-time offline fingerprinting (Appendix Table~\ref{tab:atoms}). Hopper (H100, H200), Blackwell (B200 \code{tcgen05}), and RTX Pro 6000 (\code{sm\_120}) share a 16-product, 25-bit bf16 model. Ada L4 (\code{sm\_89}; 8-product, 24-bit~\citep{khattak2026nvidia}), AMD MI300X~\citep{khattak2026fp}, and Google TPU v5e differ in bf16 and require E8M0-scaled int8$\to$int32 chunks for 5-platform parity (Appendix~\ref{app:multinode}). Precision also splits Hopper from Blackwell: on a $64\times 32\times 64$ \code{float8\_e4m3fn} probe $[+448^2, -448^2, 2^{-k}]$ ($k=0\dots 9$), H100 \code{wgmma} truncates all $10$ outputs to $0.0$ while B200 \code{tcgen05} returns exact $2^{-k}$. Cross-generation H100 = B200 parity therefore uses 16-bit precision, whereas NVFP4 and MXFP8 parity holds within Blackwell fleets.
+
+\section{From One Register to a 5D Fleet}
+\label{sec:fleet}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.61\textwidth]{figures/nondeterminism-visual-6.pdf}
+\vspace{-4pt}
+\caption{Extending one reduction tree across tensor-parallel GPUs. \emph{Left:} Stock cuBLAS and NCCL shift parentheses across $\text{TP}=1,2,4$. \emph{Right:} Folding canonical $K$-slabs in a fixed binary butterfly tree $(C_0 + C_1) + (C_2 + C_3)$ even at $\text{TP}=1$ keeps every parenthesis identical across $\text{TP} \in \{1,2,4\}$; doubling GPUs moves upper tree nodes onto NVLink via CUDA-IPC.}
+\label{fig:fleet_tree}
+\vspace{-6pt}
+\end{figure*}
+
+On a single GPU, deterministic libraries normally disable Split-K because slicing $K$ across idle SMs during small-batch decode breaks the sequential $K$-loop used during prefill. Profiling cuBLAS across 20 batch sizes confirms that its output bits flip at the exact batch sizes where cuBLAS alters its Split-K partition from $B=1$. Prefill and decode match on one GPU once both partition $K$ into fixed-size $K$-slices (\emph{slabs}) determined solely by $(K, N)$ ($1$ to $8$ slabs of 64-element $K$-tiles, zero-masking out-of-bounds lanes on non-multiple dimensions such as $K{=}4128$). Each slab sums its 64-element tiles sequentially into a private fp32 accumulator. Prefill and Split-K decode may schedule slabs differently across SMs, but both fold the slab partials sequentially from slab $0$ upward while leaving $M/N$ tiles free to adapt (Appendix Figure~\ref{fig:app_visual5}).
+
+Tensor parallelism cuts straight across $K$ and introduces two multi-GPU hazards. Stock collectives alternate between ring and tree topologies depending on payload size, and even a fixed collective shifts parentheses across $\text{TP}=1, 2, 4$ whenever each rank sums its local slice sequentially first. Following TBIK~\citep{zhang2025tbik}, we align intra- and inter-GPU reductions along one binary tree, while allowing each leaf tile to vary freely within its $\Ftwo$ Borel coset and across compatible chips (Figure~\ref{fig:fleet_tree}). Row-parallel TP projections (\code{o\_proj}, \code{down\_proj}) partition $K$ into $S{=}2^D$ fixed slabs ($S{=}16$ by default, scaling to any power-of-two $\text{TP} \le S$ via $S \ge \text{TP}_{\max}$). Each rank sums its $S/\text{TP}$ local slabs over 64-element $K$-tiles in reset fp32 accumulators, zero-padding tails and unused leaves with $+0.0$. Every run, including $\text{TP}=1$ prefill, folds those $S$ partials along one IEEE \code{.rn} binary butterfly tree. GPU rank and node become the top rungs of $\text{Reg} \to \text{Lane} \to \text{Warp} \to \text{Slab} \to \text{Rank} \to \text{Node}$ (Appendix Figure~\ref{fig:multinode_visual}), using lock-free CUDA-IPC reads inside an NVLink domain and pairwise exchanges across nodes.
+
+The same hierarchy covers all five standard parallelism axes and modern sequence layers. Data parallelism (DP) and pipeline parallelism (PP) do not split forward reductions. For context parallelism (CP) and paged decode attention, we fix the KV split page size to $64$ tokens rather than fixing split count. Partial attention outputs and log-sum-exp normalizers $(\text{O}, \text{LSE})$ merge along a fixed binary tree, and new KV entries write into the page table before attention so chunked prefill and prefix-cache hits share identical block boundaries. For expert parallelism (EP), routed tokens land in canonical logical-expert slots rather than arrival-order atomic buffers. On hybrid linear-attention models such as Qwen3.5-9B (24 Gated DeltaNet~\citep{yang2024gated} + 8 GQA layers), single-token recurrent decode and chunked prefill share one recurrent reduction order.
+
+\section{Silicon Evaluation}
+\label{sec:eval}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.83\textwidth]{figures/fig1_gemm_wide_vs_deep.pdf}
+\vspace{-4pt}
+\caption{Cold-L2 bf16 GEMM throughput across 20 batch sizes ($B=1\dots 4096$) on H100 (\code{wgmma}) and B200 (\code{tcgen05}). Fixed tiles are TML's \code{batch\_invariant\_ops}. On wide $N$, cuBLAS never splits $K$; on deep $K$, cuBLAS produces $114$--$137$ bitwise mismatches as Split-K shifts, whereas our kernels hold zero mismatches and match H100 to B200 bit for bit.}
+\label{fig:gemm}
+\vspace{-6pt}
+\end{figure*}
+
+\subsection{Kernel Speed, Block-Scaled Atoms, and 5D Parity}
+
+\textbf{280-Cell H100 = B200 Parity and GEMM Speed.} Because Hopper (\code{wgmma}) and Blackwell (\code{tcgen05}) share the same 16-product bf16 Tensor Core atom (\S\ref{sec:synth}), fixing the outer reduction order matches both chips on standalone operators. Across 14 GEMM, linear, and reduction shapes $\times$ 20 batch sizes ($B=1\dots 4096$), both fixed tiles (\code{batch\_invariant\_ops}) and our kernels achieve $280/280$ ($100\%$) identical SHA-256 hashes between H100 and B200, versus $231/280$ ($82.5\%$) for stock PyTorch/cuBLAS. In full-model serving and multi-GPU execution (\S\ref{sec:serving}), fixed-tile stacks still diverge across chips and topologies where architecture-specific engine kernels or NCCL collectives remain active. On standalone GEMMs (Figure~\ref{fig:gemm}; all nine shapes in Appendix~\ref{app:gemm}), restoring dynamic $M/N$ tiles and Split-K reaches $13.3\times$ fixed-tile speed on H100 ($B{=}8$) and $12.5\times$ on B200 ($B{=}4$).
+
+\textbf{Blackwell \code{tcgen05} Block-Scaled Atom Probes.} One B200 NVFP4 instruction ($128\times 128$, $K{=}64$, \code{tcgen05.mma} \code{mxf4nvf4}, \code{scale\_vec::4X}) sums four 16-element scale blocks. Permuting within blocks or swapping whole blocks gives $0/16{,}384$ mismatches, whereas swapping elements across unequally scaled blocks alters $15{,}048/16{,}384$ outputs simply by multiplying them by the wrong block's scale. To test hardware truncation boundaries without changing any element's scale (and check whether B200 truncates every 4 products internally as software models predict~\citep{koska2026tcgen05}), we ran two equal-scale probes on $D = AB + C$ using pairs of tiny products that vanish alone but survive when summed (hex traces in Appendix~\ref{app:multinode}). With $C{=}0$ (blocks 0 and 2 both at scale $2^{-9}$, block 1 cancelling $\pm 1$ at scale $2^8$), a lone $2^{-20}$ product truncates to $0.0$; pairing $k{=}0$ with \emph{any} within-block $j \in \{1,\dots,15\}$ sums to $2^{-19}$ ($15/15$ pairs), whereas equal-scale cross-block $(0, 32)$ and $(0, 33)$ truncate to $0.0$. With $C{=}2^{34}$ and \emph{all four scales equal to $1.0$}, within-block $(0, 1)$ and $(0, 4)$ both step $C$ down by 1~ULP while cross-block $(0, 16)$ truncates, supporting the 16-element $P_{4,2}(\Ftwo)$ block model over a 4-product sub-group on B200. On MXFP8 ($K{=}128$, four 32-element MMAs), within-block permutations give $0/16{,}384$ mismatches while permuting 32-element blocks across MMAs changes $39$--$101$ outputs.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.76\textwidth]{figures/fig3_tp_allreduce_butterfly.pdf}
+\vspace{-4pt}
+\caption{CUDA-IPC butterfly AllReduce latency vs.\ NCCL on $2\times$ and $4\times$ H100 over NVLink (top), and row-0 log-softmax ($32{,}000$ fp32 values) parity against $\text{TP}=1, B=1$ (bottom). Shading marks decode payloads where CUDA-IPC beats NCCL.}
+\label{fig:tp_allreduce}
+\vspace{-6pt}
+\end{figure*}
+
+\textbf{CUDA-IPC Butterfly and 5D Parity.} Figure~\ref{fig:tp_allreduce} benchmarks our CUDA-IPC butterfly AllReduce on $1\times$, $2\times$, and $4\times$ H100 over NVLink ($\text{TP}\in\{1,2,4\}$). It achieves $24/24$ exact parity cells across $\text{TP}$ and batch sweeps ($60/60$ on the 20-batch grid, vs.\ $21/60$ stock and $20/60$ fixed tiles) while beating NCCL latency up to the $16$--$64\,\text{MB}$ crossover. Testing TBIK~\citep{zhang2025tbik} on Qwen3-8B row-parallel projections ($4096\times 4096$, $12288\times 4096$; Appendix Table~\ref{tab:tbik}) separates structural scope from kernel tuning. Both TBIK's Triton backend and our canonical fp32 slabs achieve $18/18$ H100 = B200 parity, but selecting TBIK's optimized Hopper CuTe kernel on H100 (\code{sm\_90a}-only) and its Triton fallback on B200 drops parity to $9/18$ (flipping $58\%$ of \code{down\_proj} outputs when $K/256$ has odd factor $3$) because the two backends round at different boundaries. TBIK's bf16 tree also raises fp64 RMSE by $2.4\times$--$2.8\times$ and both TBIK backends fail on non-256-multiple MoE shapes ($K{=}1152$), whereas our canonical fp32 slabs hold $0$ flips across $\text{TP} \in \{1,2,4,8,16\}$. On speed, our reference Triton 16-slab TP kernel runs $B\in\{1,\dots,16\}$ Split-K decode $2.8\times$--$5.4\times$ faster than TBIK while trailing TBIK's hand-tuned CuTe C++ kernel by $2.1\times$--$2.2\times$ at $B \ge 2048$ on H100. Because TBIK's warp-specialized CuTe tile and shared-memory tree stack lie inside our $\Ftwo$ Borel coset, an engine can fold that exact optimization into our canonical slabs under one shared numerical contract. Across 5D parallelism on $1\times 2$ H100, $1\times 4$ H100, and two nodes of $2\times$ H100 ($2\times 2$ over container IPv6), all 15 axis $\times$ topology cells match 1 GPU bit for bit (Table~\ref{tab:parity_summary}), whereas stock two-node TP alters $262{,}510$ values.
+
+\subsection{Production Serving and Modern Architectures}
+\label{sec:serving}
+
+\textbf{Dense GQA in vLLM (Qwen3-8B).} We interleaved 100 identical greedy prompts (\emph{``Tell me about Richard Feynman''}) among 900 variable-length background requests (\code{max\_num\_seqs=256}, CUDA Graphs enabled on all stacks, $123{,}462$ output tokens). Under stock vLLM, all 100 probes drifted in step-0 log-probabilities on both chips, altering generated text on $5/100$ H100 probes (3 unique completions) and $1/100$ B200 probes (2 unique completions). Fixed tiles stabilized each chip alone at $7{,}697\,\text{tok/s}$ on H100 and $8{,}554\,\text{tok/s}$ on B200, but diverged after token 102 between H100 and B200 (\code{eba02799} vs.\ \code{3dbb6e23}; Figure~\ref{fig:feynman}). Fleet-invariant kernels returned the identical completion and step-0 log-probabilities (\code{8962d7a0}) on both chips. Throughput reached $9{,}557\,\text{tok/s}$ on H100 ($82.8\%$ of stock's $11{,}539\,\text{tok/s}$, $1.24\times$ fixed tiles; kernel time $10.65\,\text{s}$ vs.\ $8.84\,\text{s}$ stock) and $16{,}132\,\text{tok/s}$ on B200 ($1.89\times$ fixed tiles; kernel time $7.34\,\text{s}$ vs.\ $5.16\,\text{s}$ stock FlashInfer). Canonical slab/page folds and warp shuffles carry an inherent structural cost over unconstrained stock execution, while our reference Triton kernels also leave headroom relative to C++/TMA implementations: unlike frozen tiles that cap small-batch occupancy, our $\Ftwo$ coset lets engines optimize C++/TMA kernels (CuTe/CUTLASS, FlashAttention-3) within that equivalence class without flipping a bit.
+
+\begin{figure}[t]
+\centering
+\fbox{\parbox{0.93\columnwidth}{\raggedright\footnotesize
+\textbf{Shared prefix (tokens 1--102):} \emph{\dots one of the most influential scientists of the 20th century. His\dots} \\[2pt]
+\textbf{Fixed (H100, \code{eba02799}):} \emph{\dots contributions to physics are vast and span\dots} \\[1pt]
+\textbf{Fixed (B200, \code{3dbb6e23}):} \emph{\dots work spanned multiple areas of physics, and\dots} \\[1pt]
+\textbf{Ours (H100 \& B200, \code{8962d7a0}):} \emph{\dots contributions to physics are vast and span\dots}
+}}
+\caption{Greedy Qwen3-8B continuation past token 102 in vLLM and step-0 logprob SHA-256.}
+\label{fig:feynman}
+\vspace{-6pt}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{Bitwise parity summary across 5D parallelism ($1{\times}2$, $1{\times}4$, $2{\times}2$ vs.\ 1 GPU) and three model families (H100 batch invariance, B200 batch invariance, H100 = B200, and decode vs.\ prefill).}
+\label{tab:parity_summary}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{Stack} & \textbf{5D Fleet} & \textbf{Qwen3} & \textbf{Inkling-2} & \textbf{Qwen3.5} \\
+\midrule
+Stock & $6/15$ (DP, PP) & $0/4$ & $0/4$ & $0/4$ \\
+Fixed tiles & --- & $2/4$ & $0/4$ & $2/4$ \\
+\textbf{Fleet-inv.} & \textbf{15/15} & \textbf{4/4} & \textbf{4/4} & \textbf{4/4} \\
+\bottomrule
+\end{tabular}
+\vspace{-6pt}
+\end{table}
+
+\textbf{Looped MoE (Inkling-2-Mini) and Hybrid Attention (Qwen3.5-9B).} We unpacked Inkling-2-Mini (128 Top-8 experts across 48 effective loop passes) to bf16. Stock and fixed tiles produced $785\text{K}$--$1.54\text{M}$ bitwise logit mismatches across batch sizes, and differed on $252$ and $253$ chosen-token fp32 log-probabilities ($6$ and $4$ argmax tokens) over 256 positions when scoring H100 decode tokens with a B200 prefill pass. Our kernels achieved $0/256$ chosen-token and argmax mismatches with full-vocabulary SHA-256 parity across $\sim 51\text{M}$ fp32 logprobs (including sliding-window prefill vs.\ decode), running $B{=}1$ cold-L2 expert GEMMs at $2.6\times$--$4.3\times$ fixed-tile speed (cuBLAS ratios in Appendix~\ref{app:gemm}). On Qwen3.5-9B (Gated DeltaNet + GQA), unifying single-token and chunked recurrence eliminated all $232$--$233/256$ chosen-token fp32 logprob mismatches ($1$--$2$ argmax tokens) with full-vocabulary SHA-256 identity across $\sim 64\text{M}$ fp32 values at $4.7\times$--$8.2\times$ fixed-tile cold-L2 MLP decode speed.
+
+\textbf{Speculative Verification.} Verifying a $k$-token draft widens the target pass from $1$ query row to $k+1$ rows, which DeepInfer disables. On a 5-token Qwen3-8B draft ($1.49\times$ decode speedup, $1 \to 6$ rows), stock cuBLAS alters $4$ of $40$ greedy completions relative to 1-token decode, whereas our kernels keep all $40/40$ identical across H100 and B200.
+
+\subsection{Cross-Fleet Reinforcement Learning}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.88\columnwidth]{figures/fig5_rlvr_300steps.pdf}
+\vspace{-4pt}
+\caption{300-step GRPO RLVR ($2\times\text{H100 TP=2} \to 1\times\text{B200 TP=1}$, Qwen3-8B LoRA): $0/2{,}457{,}600$ chosen-token mismatches and $\text{KL}=0$ across all $1{,}200$ audited full-vocabulary contexts (KL axis clipped at $0.006$; stock peaks at $0.026$).}
+\label{fig:rlvr}
+\vspace{-6pt}
+\end{figure}
+
+To stress chip generation, TP degree, and decode-vs.-prefill batch shape together, we ran 300 GRPO steps on Qwen3-8B (rank-16 LoRA on layers 24--35, 64 rollouts/step $\times$ 128 tokens), sampling on $2\times\text{H100}$ at $\text{TP}=2$ and training on $1\times\text{B200}$ at $\text{TP}=1$ over 160 integer-math tasks (Figure~\ref{fig:rlvr}). Chosen-token fp32 log-probabilities differed between H100 and B200 on $26.1\%$ of tokens under stock cuBLAS+NCCL ($642{,}318/2{,}457{,}600$), $23.0\%$ with truncated importance sampling (TIS), and $17.8\%$ with fixed tiles + NCCL. Across all 300 updates, fleet-invariant execution matched all $2{,}457{,}600$ chosen-token fp32 log-probabilities bitwise and matched full-vocabulary log-probability vectors by SHA-256 at all $1{,}200$ audited contexts (4 positions/step, $182{,}323{,}200$ fp32 values), giving $\text{KL}=0$ at every audited context. Against a 10-step stock CUDA Graph baseline on the same containers, steady-state rollout decode ran at $89.8\%$ of stock speed ($9.64$ vs.\ $8.66\,\text{ms/tok}$, or $83.1\%$ total sampler speed including prefill). Standalone CUDA Graph decode replay ($2\times\text{H100 TP=2}, B{=}64$) ran at $92.4\%$ of stock ($9.05$ vs.\ $8.36\,\text{ms/tok}$, $1.53\times$ fixed tiles' $13.83\,\text{ms/tok}$). Unlike \citet{he2025defeating}'s 4,096-token rollouts, our 128-token runs showed no training collapse and all four arms overlapped in reward.
+
+\textbf{Off-Policy Estimators vs.\ Numerical Invariance.} Kernel invariance removes gratuitous numerical policy drift (which exceeded NVFP4 quantization KL by $>2\times$ in \citet{jiang2026mixed}), whereas estimators such as Score Centering / StableReinforce with Masked Importance Sampling (MIS)~\citep{marek2026score} handle genuine async lag or cross-precision drift. Pairing the two avoids unnecessary MIS token masking, preserves exact logged $q$ under speculative verification~\citep{luo2026spec} and deterministic NVFP4 recipes~\citep{cook2026inkling}, and turns $\text{KL}=0$ into an exact KV/dtype check.
+
+\section{Limitations and Conclusion}
+\label{sec:conclusion}
+
+Three compiler barriers still require library cooperation rather than a pure IR pass. First, NVIDIA's closed \code{ptxas} assembler re-associates intra-thread float additions unless sealed with inline \code{.rn} PTX. Second, closed cuBLAS Split-K epilogues and NCCL collectives cannot be rewritten from user IR. Third, cross-launch invariance requires separate prefill, decode, sampler, and learner launches to share one canonical $K$-slab plan and butterfly tree. Our $2\times 2$ multi-node checks also ran over container IPv6 rather than InfiniBand RDMA (verifying bit parity rather than RDMA latency), and our reference Triton kernels are not speed-of-light C++/TMA code: any engine can drop faster kernels into the same $\Ftwo$ coset without flipping a bit. Determinism need not freeze the execution schedule. By preserving the algebraic structure of floating-point rounding, kernels can adapt to changing workloads and hardware while producing the exact same bits.
+
+\clearpage
+\raggedbottom
+\ifnum\ISARXIV=0
+\section*{AI Disclosure Statement}
+
+In accordance with the ICML policy on generative AI, the author discloses that large language model assistants were used during this project for codebase engineering, experiment automation, adversarial proof checking, and manuscript editing. All mathematical claims and proofs were verified against exhaustive finite-field and floating-point test suites, and all empirical results were measured on physical accelerator hardware; the author takes full responsibility for all claims, code, and text in the paper.
+\fi
+
+\section*{Impact Statement}
+
+This paper presents systems and algebraic methods for making distributed LLM inference, compiler verification, and reinforcement learning bitwise reproducible across dynamic batch sizes, parallelism topologies, and hardware accelerators. Improving execution determinism strengthens scientific reproducibility, regression testing, and deployment auditability without sacrificing hardware utilization. There are no specific negative societal consequences beyond those general to efficient machine learning infrastructure.
+
+\bibliography{references}
+\bibliographystyle{icml2026}
+
+\appendix
+\onecolumn
+
+\section{Formal Proofs and Additional Algebraic Diagrams}
+\label{app:proofs}
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=0.92\textwidth]{figures/nondeterminism-visual-4.pdf}
+\caption{Rounding behavior across sequential chains, pairwise trees, and integer-grid Tensor Core hardware atoms.}
+\label{fig:app_visual4}
+\end{figure}
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=0.92\textwidth]{figures/nondeterminism-visual-8.pdf}
+\caption{Block-scaled Tensor Core invariance and the partial-flag stabilizer hierarchy. \emph{Top:} One Blackwell \code{tcgen05.mma} NVFP4 atom sums $64$ elements across four $16$-element scale blocks ($P_{4,2}(\Ftwo)$). \emph{Bottom:} Allowed basis transitions $M = A^{-1}B$ for a butterfly tree ($U_d(\Ftwo)$), block-scaled atom ($P_{4,2}(\Ftwo)$), and integer-grid atom ($\GL_d(\Ftwo)$); externally seeded chains allow only $I_d$.}
+\label{fig:app_visual8}
+\end{figure}
+
+\subsection{Coordinate Formulation and Proof of Theorems~\ref{thm:stabilizer} and~\ref{thm:witness}}
+
+Formally, a typed linear reduction schedule $(L, \mathcal{S})$ comprises an $\Ftwo$-affine layout $(L_{\mathrm{out}}, L_{\mathrm{red}}): H \to C_{\mathrm{out}} \times C_{\mathrm{red}}$ with offset $\sigma_0 \in C_{\mathrm{red}}$ and ordered stages $\mathcal{S} = [(\kappa_1, B_1), \dots, (\kappa_m, B_m)]$. Each $B_s = (b_{s,1},\dots,b_{s,d_s})$ is an ordered hardware reduction basis satisfying $L_{\mathrm{out}}(H_{\mathrm{red}}) = \{0\}$ for $H_{\mathrm{red}} = \bigoplus_{s=1}^m \mathrm{span}(B_s)$, and the pushforward bases $C_s = L_{\mathrm{red}}(B_s)$ span independent subspaces $W_s \subseteq C_{\mathrm{red}}$. Selecting a right inverse $h_{\mathrm{out}}: C_{\mathrm{out}} \to H$ ($L_{\mathrm{out}} \circ h_{\mathrm{out}} = I$) extracts each output row's affine XOR swizzle $\sigma(y) = L_{\mathrm{red}}(h_{\mathrm{out}}(y)) \oplus \sigma_0 = \bigoplus_{s=1}^m \sigma_s(y)$ with $\sigma_s(y) = \sigma_{\mathrm{lin},s}(y) \oplus \sigma_{0,s} \in W_s$. We work over finite non-NaN IEEE-754 floating-point arithmetic (identifying $-0.0$ with $+0.0$ so addition is bitwise commutative) and fixed-point block-scaled Tensor Core models.
+
+\begin{definition}[Reachable Block Truncation and Stagewise Zero-Padding]
+\label{def:observability}
+A block-scaled atom with partial flag $\mathcal{F}_s: \{0\} \subset V_{k_1} \subset \dots \subset V_{k_p} \subset W_s$ has \emph{reachable and observable truncation boundaries} if at each boundary $V_{k_j}$ there exist representable inputs producing two half-step products whose sum differs by at least one local accumulator step (1~ULP) when paired inside $V_{k_j}$ versus split across $V_{k_j}$, together with at most two representable anchor products (or initial accumulator $C$) setting the exponent scale so this step survives outer truncations $V_{k_{j'}}$ ($j' > j$) and final stage rounding. (Without this condition, an inner boundary can be numerically unreachable on representable inputs if a coarser outer truncation masks it, or can require $>4$ nonzeros.) A multi-stage schedule over $W_1 \oplus \dots \oplus W_m$ has \emph{faithful stagewise zero-padding} if zeroing coordinates outside $0 \in W_t$ ($t \neq s$) passes stage-$s$ inputs unmodified through stages $t < s$ and preserves the stage-$s$ discrepancy through stages $t > s$.
+\end{definition}
+
+\begin{proof}
+Stages $s=1,\dots,m$ compose sequentially over direct-sum logical subspaces $W_1 \oplus \dots \oplus W_m$ with $L_{\mathrm{out}}(H_{\mathrm{red}})=\{0\}$ (after coalescing adjacent butterfly-tree stages). Let $W_s = W_s^{(1)} = W_s^{(2)}$, $M_s = (C_s^{(1)})^{-1} C_s^{(2)} \in \GL_{d_s}(\Ftwo)$, and $\Delta\sigma_s(y_1, y_2) = \sigma_s^{(1)}(y_1) \oplus \sigma_s^{(2)}(y_2)$.
+
+\textbf{Sufficiency.}
+\begin{itemize}
+\item \textbf{Externally seeded sequential chain} (\code{Comb}): Evaluation begins from an arbitrary incoming accumulator $c_0$ (e.g., carried from prior $K$-tiles) and computes $(((c_0 + x_{\pi(0)}) + x_{\pi(1)}) + \dots)$. When $M_s = I_{d_s}$ and $\Delta\sigma_s(y_1, y_2) = 0$ (which across arbitrary $(y_1, y_2)$ holds iff $\sigma_{\mathrm{lin},s}^{(1)} = \sigma_{\mathrm{lin},s}^{(2)} = 0$ and $\sigma_{0,s}^{(1)} = \sigma_{0,s}^{(2)}$), both schedules visit $W_s$ in identical linear order from $c_0$ and perform identical roundings at every step.
+\item \textbf{Zero-initialized or unseeded sequential chain} (\code{CombHeadless}): With seed $c_0 = +0.0$ (or unseeded starting at $x_{\pi(0)} + x_{\pi(1)}$), the first two finite elements evaluate $\mathrm{fl}(\mathrm{fl}(+0.0 + x_{\pi(0)}) + x_{\pi(1)}) = \mathrm{fl}(x_{\pi(0)} + x_{\pi(1)})$, which is symmetric under exchanging $\pi(0) \leftrightarrow \pi(1)$. For $d_s = 1$, $x_0 + x_1 = x_1 + x_0$. For $d_s = 2$, exchanging indices $0 \leftrightarrow 1$ while fixing $2$ and $3$ is realized over $\Ftwo^2$ by $(M_s, (C_s^{(1)})^{-1}\Delta\sigma_s) = \big(\bigl(\begin{smallmatrix}1&1\\0&1\end{smallmatrix}\bigr), (1,0)^T\big)$, giving an order-2 stabilizer. For $d_s \ge 3$, any nonidentity affine transformation of $\Ftwo^{d_s}$ has an empty or proper affine fixed-point subspace of size at most $2^{d_s - 1}$. A single transposition $0 \leftrightarrow 1$ fixes $2^{d_s} - 2 > 2^{d_s - 1}$ points and therefore cannot be affine, collapsing the stabilizer to $(I_{d_s}, 0)$.
+\item \textbf{Butterfly tree} (\code{Butterfly}): Pairwise tree reduction over $C_s$ pairs leaves along $c_{s,1}$, pairs level-1 sums along $c_{s,2}$, and inductively defines the complete flag $V_1 \subset \dots \subset W_s$ with $V_r = \mathrm{span}(c_{s,1},\dots,c_{s,r})$. Right-multiplying $C_s^{(1)}$ by $M_s \in U_{d_s}(\Ftwo)$ maps $c_{s,r}^{(1)} \mapsto c_{s,r}^{(1)} \oplus \bigoplus_{i<r} m_{i,r} c_{s,i}^{(1)} \in V_r$, which swaps left and right children only at tree levels $\le r$. By floating-point commutativity, child swaps at any internal node preserve bits, and affine shifts $\sigma_s(y) \in W_s$ toggle child order across levels.
+\item \textbf{Parabolic block-scaled atom} (\code{Atom\_BlockScaled}): Suppose the atom reduces nested carry groups defined by the partial flag $\mathcal{F}_s: \{0\} \subset V_{k_1} \subset \dots \subset V_{k_p} \subset W_s$, where each subspace $V_{k_j}$ sums on a common integer grid before truncation into the next window. A basis transition $M_s$ preserves the exact multiset of terms inside every carry group and every outer block iff $M_s$ stabilizes $\mathcal{F}_s$, i.e., $M_s \in P_{\mathcal{F}_s}(\Ftwo)$ (for a single scale-block level $k$, the maximal parabolic $P_{k,\, d_s - k}(\Ftwo) = \bigl\{\bigl(\begin{smallmatrix} G_{\mathrm{within}} & * \\ 0 & G_{\mathrm{block}} \end{smallmatrix}\bigr)\bigr\}$).
+\item \textbf{Integer-grid atom} (\code{Atom\_UTCHMMA}): All $2^{d_s}$ products align onto one exact integer grid and round once at the end. Integer addition is associative and commutative, so every $(M_s, \sigma_s(y))$ in the affine general linear group $\AGL_{d_s}(\Ftwo)$ (invertible $d_s\times d_s$ binary matrices plus XOR shifts) preserves every output bit.
+\end{itemize}
+
+\textbf{Constructive Necessity and Stagewise Lifting (Theorem~\ref{thm:witness}).}
+Suppose stage $s$ is the first stage violating Theorem~\ref{thm:stabilizer}. We first construct a sparse 3-or-4-nonzero witness on $W_s$ alone:
+\begin{itemize}
+\item \textbf{Butterfly tree} ($M_s \notin U_{d_s}(\Ftwo)$): In $O(d_s^3)$ bit operations, find the first column $r$ where $c_{s,r}^{(2)} \notin \mathrm{span}(c_{s,1}^{(1)},\dots,c_{s,r}^{(1)})$. Accounting for affine offsets, place $+B$ at leaf $0$, $-B$ at $u = c_{s,r}^{(1)}$, and $+1.0$ at $v = c_{s,r}^{(2)}$ ($B = 2^{30}$ in fp32 or $2^{14}$ in bf16). Under $\mathcal{T}_1$, $\pm B$ cancel inside the same level-$r$ subtree before adding $+1.0$ ($1.0$). Under $\mathcal{T}_2$, $+B$ absorbs $+1.0$ ($B + 1.0 \to B$) before meeting $-B$ ($0.0$).
+\item \textbf{Sequential chain}: For externally seeded chains, locate the first differing visitation bit (or row $y_2$ with $\sigma_{\mathrm{lin},s}(y_2) \neq 0$) in $O(d_s)$ operations, seed $c_0 = +B$, and place $(-B, +1.0)$ at the two diverging positions ($1.0$ vs.\ $0.0$). For zero/unseeded chains violating that first-pair symmetry, locate the earliest later order discrepancy and place $(+B, -B, +1.0)$ so $\mathcal{T}_1$ cancels $\pm B$ prior to $+1.0$ while $\mathcal{T}_2$ absorbs $+1.0$ into $+B$.
+\item \textbf{Parabolic block-scaled atom} ($M_s \notin P_{\mathcal{F}_s}(\Ftwo)$): Let $k_j$ be the smallest flag step with $V_{k_j}^{(1)} \neq V_{k_j}^{(2)}$, and pick the first basis vector $u \in \{c_{s,1}^{(1)}, \dots, c_{s,k_j}^{(1)}\}$ with $u \notin V_{k_j}^{(2)}$ in $O(d_s^3)$ bit operations. Under Definition~\ref{def:observability}, place two half-step products at $(0, u)$ alongside at most two cancelling anchor products (or accumulator $C$) setting the exponent scale, so $(0, u)$ carry together under $\mathcal{T}_1$ and truncate separately under $\mathcal{T}_2$, surviving to the stage-$s$ output.
+\end{itemize}
+Under faithful stagewise zero-padding (Definition~\ref{def:observability}), we lift the stage-$s$ witness across stages $1,\dots,m$ over $W_1 \oplus \dots \oplus W_m$ by setting all tensor entries with nonzero coordinates in $W_t$ ($t \neq s$) to $+0.0$ (or unit multiplicands on the zero coordinate $0 \in W_t$). Every preceding stage $t < s$ reduces $(w_s, 0_{t < s})$ with $+0.0$ pads, emitting the exact stage-$s$ witness values into stage $s$. Every subsequent stage $t > s$ adds $+0.0$ to the diverging stage-$s$ outputs ($1.0$ vs.\ $0.0$, or $Q$ vs.\ $0.0$), preserving the discrepancy at the final output.
+\end{proof}
+
+\textbf{Finite-Field Witness Verification.} In our automated verification suite (\code{benchmarks/verify\_suites.py}), the constructor of Theorem~\ref{thm:witness} achieved $100\%$ first-evaluation ULP separation across all $384$ non-equivalent $d{=}2$ butterfly tree pairs, all $552$ externally seeded and $528$ zero/unseeded $d{=}2$ sequential chain pairs, all $26{,}880$ non-equivalent $\GL_3(\Ftwo)$ linear butterfly bases (plus all $420$ ordered $d{=}3$ coset-representative pairs in bf16 and all $64$ XOR-offset pairs on a representative coset pair, covering the $1{,}720{,}320$-pair $\AGL_3(\Ftwo)$ quotient), all $84$ ordered $d{=}3$ parabolic block-atom coset pairs ($d_{\mathrm{carry}} \in \{1,2\}$), and $1{,}000$ randomly sampled $\AGL_3(\Ftwo)$ pairs each for $d{=}3$ externally seeded and zero/unseeded chains. Over $2{,}000$ repeated syntheses on a representative $d{=}3$ butterfly pair, witness generation took $2.7\,\mu\text{s}$ median ($3.0\,\mu\text{s}$ p99).
+
+\subsection{Proof of Proposition~\ref{prop:scalescope}}
+
+\begin{proof}
+The quantization scale covering logical address $x_0 \in C_{\mathrm{index}}$ is a function of tensor entries in the affine coset $x_0 \oplus S_{\mathrm{scale}}$. Varying co-batched requests or slicing along the sequence axis modifies entries differing from $x_0$ only in $C_{\mathrm{batch}}$ or $C_{\mathrm{seq}}$. Those variations leave $x_0 \oplus S_{\mathrm{scale}}$ untouched for every token iff $S_{\mathrm{scale}}$ has trivial projection onto $C_{\mathrm{batch}}$ and $C_{\mathrm{seq}}$, respectively.
+\end{proof}
+
+\newpage
+\section{Single-GPU Split-K, Multi-Node Hierarchy, and Hardware-Atom Probes}
+\label{app:multinode}
+
+Figure~\ref{fig:app_visual5} shows how fixed canonical $K$-slabs of 64-element tiles reconcile sequential prefill with parallel Split-K decode on a single GPU, and Figure~\ref{fig:multinode_visual} shows the inter-node butterfly placement across slow network links. Table~\ref{tab:atoms} summarizes hardware-atom probe results across all tested accelerators.
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=0.94\textwidth]{figures/nondeterminism-visual-5.pdf}
+\caption{Single-GPU Split-K invariance: partitioning $K$ into $(K, N)$-determined canonical slabs of $64$-element tiles and folding slab partials in slab-$0$-upward order lets decode use idle SMs in parallel while matching prefill bit for bit.}
+\label{fig:app_visual5}
+\end{figure}
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=0.92\textwidth]{figures/nondeterminism-visual-7.pdf}
+\caption{Multi-node butterfly placement ($\text{Reg} \to \text{Lane} \to \text{Warp} \to \text{Slab} \to \text{Rank} \to \text{Node}$): assigning slow inter-node links to the top addition of the binary tree preserves identical rounding while keeping lower additions on intra-node NVLink.}
+\label{fig:multinode_visual}
+\end{figure}
+
+\begin{table}[ht]
+\centering
+\caption{Offline hardware-atom characterization across tested accelerators. At runtime, compatibility is a static architecture lookup: H100, H200, B200, and RTX Pro 6000 share a common 16-product bf16 accumulation model with 25 fractional alignment bits; fp8 rounding differs between H100 and B200; E8M0 int8 matches across all platforms.}
+\label{tab:atoms}
+\vskip 0.06in
+\footnotesize
+\renewcommand{\arraystretch}{1.2}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lccl@{}}
+\toprule
+\textbf{Accelerator} & \textbf{Architecture} & \textbf{BF16 Model} & \textbf{Low-Bit \& Batch Behavior} \\
+\midrule
+NVIDIA H100 / H200 & Hopper (\code{sm\_90}) & 16-prod., 25-bit & fp8 truncates $2^{-k}$ ($0/10$ vs.\ B200) \\
+NVIDIA B200 & Blackwell (\code{sm\_100a}) & 16-prod., 25-bit & NVFP4 $P_{4,2}$ ($15/15$ carry); fp8 exact $2^{-k}$ \\
+NVIDIA RTX Pro 6000 & Blackwell (\code{sm\_120}) & 16-prod., 25-bit & Same bf16 model as H100 and B200 \\
+NVIDIA L4 & Ada (\code{sm\_89}) & 8-prod., 24-bit & Distinct bf16; matches 5-platform E8M0 int8 \\
+Google TPU v5e & TPU v5e & 4-in.\ pairwise (probe) & $920/1024$ fp32 ($0$ bf16) at $B{=}1$; E8M0 int8 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Extended Positioning, NVFP4 Hex Traces, Cross-Vendor Probes, H100 Ablation, and TBIK Comparison}
+
+\textbf{DeepInfer Deterministic Flags.} Under \code{DEEPINFER\_BATCH\_INVARIANT=1}~\citep{deepseek2026deepinfer}, DeepInfer preserves DeepGEMM's per-shape $M/N$ JIT tiles on SM100, but forces \code{num\_split\_k=1}, disables Split-KV decode in FlashMLA attention, disables variable-length multi-token speculative verification (\code{DEEPINFER\_ENABLE\_MTP\_VARLEN=0}, costing $6\%$--$11\%$ online serving throughput), and disables sender-side expert-parallel pre-reductions under load balancing (increasing combine traffic up to $8\times$).
+
+\textbf{Equal-Scale B200 \code{tcgen05} NVFP4 Carry Traces.} Both probes execute \code{tcgen05.mma} (\code{cta\_group::1}, \code{kind::mxf4nvf4.block\_scale}, \code{scale\_vec::4X}) on a $128\times 128\times 64$ NVFP4 tile (\code{probe\_b200\_block\_scaled\_atom.py}). First, with $C{=}0$, E4M3 scale bytes \code{[0x01, 0x78, 0x01, 0x38]} ($2^{-9}, 2^8, 2^{-9}, 1.0$) on both $A$ and $B$, and cancelling $\pm 1.0$ anchors at $k \in \{16, 17\}$, a single $0.5 \times 0.5$ nibble (\code{0x1}) at $k{=}0$ returns \code{0x00000000} ($0.0$). Pairing $(0, j)$ returns \code{0x36000000} ($2^{-19}$) for all $15/15$ within-block indices $j \in \{1,\dots,15\}$, while equal-scale cross-block pairs $(0, 32)$ and $(0, 33)$ return \code{0x00000000}. Second, with $C = 2^{34}$ (\code{0x50800000}) and all four block scale bytes equal to \code{0x38} ($1.0$), two $-0.5 \times 0.5$ products (\code{0x9} $\times$ \code{0x1}) at $(0, 1)$ (same 4-group) and $(0, 4)$ (distinct 4-groups inside block 0) both step $C$ down by 1~ULP to \code{0x507fffff}, whereas equal-scale cross-block $(0, 16)$ returns \code{0x50800000}.
+
+\textbf{Cross-Vendor TPU v5e and E8M0 int8 Probes.} On Google TPU v5e (\code{cross\_vendor\_tpu\_nvidia\_probe.json}), sweeping batch size $B \in \{1,\dots,1024\}$ on a $14336\times 1024$ bf16 matmul with fp32 output shows that XLA switches off its batched MXU path at $B{=}1$, altering $920/1024$ fp32 accumulator outputs relative to $B \ge 2$ ($0/1024$ differences after rounding back to bf16). Our offline $K$-permutation probe on TPU v5e also observes pairwise 4-input order sensitivity along $K$, inferred directly from our empirical swap probe rather than \citet{jouppi2021tpu}'s TPUv4i MXU specification. By contrast, int8$\to$int32 accumulation over 64-element E8M0-scaled chunks ($4096\times 1024$) produced identical SHA-256 hashes across TPU v5e, NVIDIA L4, H100, B200, and x86 CPU.
+
+\begin{table}[ht]
+\centering
+\caption{Full H100 four-arm algebra ablation across $M \in \{16, 64, 128\}$ on $[4096, M, 64] \to [4096, M]$ (warm / cold-L2 latencies in $\mu\text{s}$; $12$ candidate 4-warp $[\code{BLOCK\_M}, 64]$ schedules vs.\ $M{=}128$ \code{mmav2\_BM128\_swiz0} reference; \code{probe\_h100\_algebra\_ablation.json}).}
+\label{tab:app_ablation}
+\vskip 0.05in
+\footnotesize
+\renewcommand{\arraystretch}{1.16}
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+\textbf{Autotuner Mode} & \textbf{Layouts} & \textbf{$M{=}16$ ($\mu$s)} & \textbf{$M{=}64$ ($\mu$s)} & \textbf{$M{=}128$ ($\mu$s)} & \textbf{Bit Flips ($M{=}16 / 64 / 128$)} \\
+\midrule
+Frozen reference & $1/12$ & $43.52$ / $43.97$ & $47.39$ / $50.83$ & $60.61$ / $65.47$ & $0$ / $0$ / $0$ \\
+Unrestricted autotune & $12/12$ & $\mathbf{11.30}$ / $13.31$ & $\mathbf{28.27}$ / $\mathbf{35.14}$ & $51.54$ / $\mathbf{58.75}$ & $42{,}067$ / $168{,}806$ / $338{,}097$ \\
+Coset filter (Thm.~\ref{thm:stabilizer}) & $4/12$ & $24.51$ / $25.47$ & $36.80$ / $39.63$ & $59.92$ / $63.33$ & $0$ / $0$ / $0$ \\
+\textbf{Filter + repair (Alg.~\ref{alg:repair})} & $\mathbf{12/12}$ & $11.52$ / $\mathbf{13.23}$ & $28.40$ / $\mathbf{35.14}$ & $\mathbf{51.38}$ / $59.04$ & $\mathbf{0}$ / $\mathbf{0}$ / $\mathbf{0}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Head-to-Head Comparison Against TBIK (H100 and B200).} Table~\ref{tab:tbik} benchmarks both backends in TBIK's official repository~\citep[\code{nanomaoli/llm\_reproducibility} commit \code{09ed20f0}]{zhang2025tbik} (its ICML 2026 Triton tree matmul and its post-paper warp-specialized CuTe Hopper \code{wgmma} C++ TP kernel) against our 16-slab fp32 TP butterfly, our single-GPU fleet-invariant GEMM, fixed tiles, and stock cuBLAS on H100 and B200 under identical cold-L2 timing ($\ge 3\times$ L2 flush, $B \in \{1,\dots,4096\}$; raw metrics in \code{probe\_tbik\_comparison.json}). Three differences emerge on silicon. First, for small-batch decode ($B \in \{1,\dots,16\}$), TBIK pads $M < 64$ to $64$ without Split-K (launching 32 CTAs on 132 H100 SMs), so our 16-slab fp32 TP butterfly runs $2.8\times$--$3.2\times$ faster than TBIK's CuTe Hopper kernel on H100 ($2.1\times$--$2.8\times$ faster than TBIK Triton on H100 and $3.3\times$--$5.4\times$ on B200). At $B \ge 2048$ on H100, TBIK's warp-specialized CuTe C++ kernel ($289.7$--$356.2\,\text{TFLOP/s}$, staging one live register tile into a 4-slot shared-memory tree stack) outperforms our unspecialized reference Triton 16-slab TP kernel ($131.1$--$161.3\,\text{TFLOP/s}$, which holds five live fp32 accumulator tiles in registers, while our single-slab TMA kernel reaches $596.0$--$655.6\,\text{TFLOP/s}$). Because a CuTe \code{wgmma} consumer tile and shared-memory tree stack lie inside our $\Ftwo$ Borel coset, an engine can fold that exact C++ optimization directly into our canonical fp32 slabs without altering a single output bit. Second, TBIK's CuTe kernel compiles solely for \code{-arch=sm\_90a} and fails on B200 (\code{sm\_100a}). When $K/256$ has an odd factor $>1$ (\code{down\_proj}, $12288/256 = 3 \times 16$), TBIK's CUDA kernel sums each 3-tile group ($768$ elements) in fp32 before rounding to bf16 while TBIK's Triton fallback rounds every 256-element tile to bf16 first, causing $58.3\%$--$58.6\%$ output bit flips between H100 (CUDA) and B200 (Triton) across all $9/9$ \code{down\_proj} batches ($9/18$ overall cross-chip parity). Third, folding the inter-leaf tree in bf16 (\code{\_\_hadd2}) raises TBIK's fp64 RMSE at $B{=}256$ by $2.4\times$--$2.8\times$ ($0.00395$--$0.00458$ vs.\ $0.00166$ for cuBLAS and our fp32-folded butterfly), and both TBIK backends fail (\code{AssertionError: K \% 256 == 0}) on Inkling-2-Mini MoE \code{down\_proj} ($1152\times 2304$) and non-aligned $4128\times 4096$, where our single-GPU and 8-slab TP kernels achieve $0$ flips and exact H100 = B200 parity.
+
+\begin{table}[ht]
+\centering
+\caption{Cold-L2 head-to-head comparison on Qwen3-8B row-parallel projections (\code{o\_proj} $4096{\times}4096$ / \code{down\_proj} $12288{\times}4096$) across H100 (\code{sm\_90}) and B200 (\code{sm\_100a}) (\code{probe\_tbik\_comparison.json}). Within each panel, the upper three rows are TP-invariant kernels ($\text{TP}\in\{1,2,4,8\}$ verified on all three, plus $\text{TP}{=}16$ on our 16-slab kernel; bold marks the best TP-invariant result per column) and the lower three rows are single-GPU reference kernels (not TP-invariant across $\text{TP}$). Cross-chip parity counts identical SHA-256 cells out of $18$ shape $\times$ batch cells ($9/18^*$ when pairing TBIK's H100 CUDA backend with its B200 Triton fallback; $18/18$ if restricted to Triton on both chips).}
+\label{tab:tbik}
+\vskip 0.05in
+\footnotesize
+\renewcommand{\arraystretch}{1.15}
+\setlength{\tabcolsep}{2.4pt}
+\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lccccccc@{}}
+\toprule
+\textbf{H100 (\code{sm\_90})} & \textbf{$B{=}1$ ($\mu$s)} & \textbf{$B{=}16$ ($\mu$s)} & \textbf{$B{=}256$ (T)} & \textbf{$B{=}2048$ (T)} & \textbf{FP64 RMSE} & \textbf{TP Inv.} & \textbf{$K{=}1152$} \\
+\midrule
+TBIK (Triton, '26) & $59.3 / 169.2$ & $60.1 / 168.8$ & $\mathbf{135.7} / \mathbf{146.5}$ & $176.1 / 162.7$ & $.00395 / .00458$ & \textbf{Yes} & Fail \\
+TBIK (CuTe \code{wgmma}) & $93.0 / 191.2$ & $91.8 / 174.1$ & $94.8 / 141.4$ & $\mathbf{289.7} / \mathbf{356.2}$ & $.00395 / .00396$ & \textbf{Yes} & Fail \\
+\textbf{Ours (16-slab TP)} & $\mathbf{28.7} / \mathbf{60.1}$ & $\mathbf{29.3} / \mathbf{61.5}$ & $106.2 / 141.1$ & $131.1 / 159.1$ & $\mathbf{.00166} / \mathbf{.00166}$ & \textbf{Yes} & \textbf{Pass} \\
+\addlinespace[2pt]
+Stock cuBLAS & $21.8 / 51.7$ & $24.9 / 51.5$ & $299.6 / 439.7$ & $748.2 / 815.9$ & $.00166 / .00166$ & No & Flips \\
+Fixed tiles (TML) & $100.7 / 272.8$ & $96.8 / 256.7$ & $100.5 / 112.5$ & $227.0 / 233.6$ & $.00166 / .00166$ & No & Pass \\
+Ours (single-GPU) & $24.7 / 53.2$ & $24.9 / 53.3$ & $238.9 / 320.3$ & $596.0 / 655.6$ & $.00166 / .00166$ & No & Pass \\
+\midrule
+\textbf{B200 (\code{sm\_100a})} & \textbf{$B{=}1$ ($\mu$s)} & \textbf{$B{=}16$ ($\mu$s)} & \textbf{$B{=}256$ (T)} & \textbf{$B{=}2048$ (T)} & \textbf{FP64 RMSE} & \textbf{H100=B200} & \textbf{$K{=}1152$} \\
+\midrule
+TBIK (Triton, '26) & $67.6 / 190.4$ & $63.5 / 194.5$ & $\mathbf{127.1} / \mathbf{127.1}$ & $\mathbf{201.0} / \mathbf{163.8}$ & $.00395 / .00458$ & $\mathbf{18/18}$ & Fail \\
+TBIK (CuTe \code{wgmma}) & \multicolumn{4}{c}{Unsupported on B200 (\code{sm\_90a}-only binary)} & --- & $9/18^*$ & Fail \\
+\textbf{Ours (16-slab TP)} & $\mathbf{19.5} / \mathbf{35.8}$ & $\mathbf{19.5} / \mathbf{35.9}$ & $99.8 / 124.5$ & $161.3 / 156.1$ & $\mathbf{.00166} / \mathbf{.00166}$ & $\mathbf{18/18}$ & \textbf{Pass} \\
+\addlinespace[2pt]
+Stock cuBLAS & $20.5 / 47.1$ & $14.4 / 30.8$ & $465.3 / 629.1$ & $1341 / 1647$ & $.00166 / .00166$ & $12/18$ & Pass \\
+Fixed tiles (TML) & $102.4 / 274.4$ & $94.5 / 249.9$ & $102.4 / 110.4$ & $245.0 / 233.3$ & $.00166 / .00166$ & $18/18$ & Pass \\
+Ours (single-GPU) & $18.5 / 36.9$ & $18.6 / 37.0$ & $299.3 / 535.4$ & $1017 / 1213$ & $.00166 / .00166$ & $18/18$ & Pass \\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+\newpage
+\section{Per-Shape Cold-L2 GEMM Curves (All 9 Shapes)}
+\label{app:gemm}
+
+Figures~\ref{fig:app_gemm_1}--\ref{fig:app_gemm_3} report cold-L2 bf16 GEMM throughput and bit-flip counts across $B=1\dots 4096$ on H100 and B200 across all nine benchmarked shapes. At $B{=}1$ decode, our kernels run Inkling-2-Mini MoE expert projections ($2304\times 2304$ and $1152\times 2304$) at $80\%$--$86\%$ of stock cuBLAS on H100 ($3.0\times$--$4.3\times$ fixed tiles) and $81\%$--$99\%$ on B200 ($2.6\times$--$3.8\times$ fixed tiles), and Qwen3.5-9B MLP projections ($4096\times 24576$ and $12288\times 4096$) at $101\%$--$102\%$ of cuBLAS on H100 ($4.7\times$--$6.9\times$ fixed tiles) and $95\%$--$121\%$ on B200 ($7.1\times$--$8.2\times$ fixed tiles).
+
+\begin{figure}[!ht]
+\centering
+\includegraphics[width=0.76\textwidth]{figures/appendix_gemm_4096x4096.pdf}\\[2pt]
+\includegraphics[width=0.76\textwidth]{figures/appendix_gemm_4096x14336.pdf}\\[2pt]
+\includegraphics[width=0.76\textwidth]{figures/appendix_gemm_nonaligned_K4128x4096.pdf}
+\caption{Cold-L2 bf16 GEMM throughput and bit-flip counts: $4096\times 4096$, $4096\times 14336$, and non-aligned $4128\times 4096$.}
+\label{fig:app_gemm_1}
+\end{figure}
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=0.86\textwidth]{figures/appendix_gemm_narrow_4096x512.pdf}\\[3pt]
+\includegraphics[width=0.86\textwidth]{figures/appendix_gemm_narrow_14336x1024.pdf}\\[3pt]
+\includegraphics[width=0.86\textwidth]{figures/appendix_gemm_inkling2_moe_gate_up_2304x2304.pdf}
+\caption{Cold-L2 bf16 GEMM throughput and bit-flip counts: $4096\times 512$, $14336\times 1024$, and Inkling-2-Mini MoE Gate/Up ($2304\times 2304$).}
+\label{fig:app_gemm_2}
+\end{figure}
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=0.86\textwidth]{figures/appendix_gemm_inkling2_moe_down_1152x2304.pdf}\\[3pt]
+\includegraphics[width=0.86\textwidth]{figures/appendix_gemm_qwen35_mlp_gate_up_4096x24576.pdf}\\[3pt]
+\includegraphics[width=0.86\textwidth]{figures/appendix_gemm_qwen35_mlp_down_12288x4096.pdf}
+\caption{Cold-L2 bf16 GEMM throughput and bit-flip counts: Inkling-2-Mini MoE Down ($1152\times 2304$), Qwen3.5-9B MLP Gate/Up ($4096\times 24576$), and Qwen3.5-9B MLP Down ($12288\times 4096$).}
+\label{fig:app_gemm_3}
+\end{figure}
+
+\end{document}

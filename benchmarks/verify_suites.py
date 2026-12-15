@@ -34,11 +34,11 @@ from fleet_invariant_ops.verify import (
     eval_schedule_on_witness,
     evaluate_kernel_guardrail,
     f2_matvec,
+    f2_solve_transition,
     is_unit_upper_triangular_f2,
     make_triton_mma_reduce_schedule,
     synthesize_divergence_witness,
 )
-from fleet_invariant_ops.verify.f2_flag_algebra import f2_solve_transition
 
 
 def run_exhaustive_witness_benchmark(*, quick: bool = False) -> dict[str, Any]:
@@ -89,7 +89,7 @@ def run_exhaustive_witness_benchmark(*, quick: bool = False) -> dict[str, Any]:
     # 2. d=3 Exhaustive GL_3(F2) Butterfly (ALL 26,880 non-equivalent matrix pairs -> covers all 1,720,320 AGL_3 pairs)
     #    Plus verify XOR-shift invariance on all 64 (sig1, sig2) pairs for coset representatives!
     bf3_all = enumerate_agl_schedules(3, "Butterfly")
-    bf3_sig0 = [s for s in bf3_all if s._compiled[0].swizzle_const == 0]  # All 168 GL_3(F2) bases
+    bf3_sig0 = [s for s in bf3_all if s.swizzle_const == 0]  # All 168 GL_3(F2) bases
     gl3_non_equiv = 0
     gl3_hits = 0
     big_f32 = float(1 << 30)
