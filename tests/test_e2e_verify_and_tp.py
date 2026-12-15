@@ -34,10 +34,13 @@ from fleet_invariant_ops.verify import (
     check_schedule_equivalence,
     emit_relative_certificate,
     enumerate_agl_schedules,
+    enumerate_gl_f2,
+    eval_canonical_shuffle_plan_f32,
     eval_schedule_on_witness,
     evaluate_kernel_guardrail,
     extract_reduce_schedules_from_ttgir,
     f2_matvec,
+    f2_rank,
     f32_to_u32,
     make_triton_mma_reduce_schedule,
     parse_ttgir_text,
@@ -178,6 +181,82 @@ def test_e2e_f2_verifier_schedules_scalescopes_and_1shot_witness() -> None:
     assert plan_noop.already_equivalent is True and len(plan_noop.exchange_steps) == 0
     plan_fix = synthesize_canonical_shuffle(s16, s64)
     assert plan_fix.already_equivalent is False and len(plan_fix.exchange_steps) > 0
+
+    # End-to-end float32 execution of CanonicalShufflePlan across all 12 4-warp MMA/wgmma/Blocked layouts
+    x64_adv = np.zeros(64, dtype=np.float32)
+    x64_adv[0], x64_adv[17], x64_adv[33], x64_adv[51] = (
+        np.float32(2**30),
+        np.float32(-(2**30)),
+        np.float32(1.0),
+        np.float32(0.25),
+    )
+    ref128_plan = synthesize_canonical_shuffle(s128, s128)
+    ref128_bits = eval_canonical_shuffle_plan_f32(ref128_plan, s128, x64_adv, row_y=5).view(np.uint32)
+    for bm_c, ver_c, sw_c in [
+        (128, "mmav2_m16n8", 0),
+        (128, "mmav2_m16n8", 3),
+        (64, "mmav2_m16n8", 0),
+        (64, "mmav2_m16n8", 3),
+        (16, "mmav2_m16n8", 0),
+        (16, "mmav2_m16n8", 3),
+        (128, "wgmma_m64n64", 0),
+        (64, "wgmma_m64n64", 3),
+        (128, "blocked_1x4", 0),
+        (64, "blocked_1x4", 0),
+        (16, "blocked_1x4", 0),
+        (16, "blocked_1x4", 3),
+    ]:
+        cand_sc = make_triton_mma_reduce_schedule(bm_c, 64, 4, ver_c, smem_swizzle_bits=sw_c)  # type: ignore[arg-type]
+        cand_pl = synthesize_canonical_shuffle(cand_sc, s128)
+        for ry in (0, 5, 13):
+            assert eval_canonical_shuffle_plan_f32(cand_pl, cand_sc, x64_adv, row_y=ry).view(np.uint32) == ref128_bits
+
+    # Universal GL_4(F2) shuffle repair: sheared registers, composite masks, and 4-warp (d_W=2) splits
+    x16_adv = np.array(
+        [
+            2**30, -(2**30), 1.0, 0.5, 2**29, -(2**29), 0.25, -0.125,
+            2**28, -(2**28), 2.0, -0.75, 2**27, -(2**27), 4.0, 0.0625,
+        ],
+        dtype=np.float32,
+    )
+    hw_220 = {"Reg": 2, "Thr": 2, "Wrp": 0, "CTA_K": 0, "Iter_K": 0}
+    tgt4 = TypedReductionSchedule(
+        LinearLayout(hw_220, 0, 4, (0, 0, 0, 0), (1, 2, 4, 8)),
+        (ReductionStage("Butterfly", (1, 2)), ReductionStage("Butterfly", (4, 8))),
+        name="tgt4",
+    )
+    ref4_bits = eval_canonical_shuffle_plan_f32(synthesize_canonical_shuffle(tgt4, tgt4), tgt4, x16_adv).view(np.uint32)
+
+    # Explicitly cover sheared-register pure-peer (5, 6, 1, 8) and mixed-axis composite-mask (5, 6, 4, 8)
+    for tricky_cols in ((5, 6, 1, 8), (5, 6, 4, 8)):
+        sc_tricky = TypedReductionSchedule(
+            LinearLayout(hw_220, 0, 4, (0, 0, 0, 0), tricky_cols, affine_red_offset=0b1011),
+            (ReductionStage("Butterfly", (1, 2)), ReductionStage("Butterfly", (4, 8))),
+        )
+        pl_tricky = synthesize_canonical_shuffle(sc_tricky, tgt4)
+        assert eval_canonical_shuffle_plan_f32(pl_tricky, sc_tricky, x16_adv).view(np.uint32) == ref4_bits
+
+    gl4 = enumerate_gl_f2(4)
+    assert len(gl4) == 20160
+    for d_R, d_T, d_W in ((2, 2, 0), (1, 2, 1), (1, 1, 2), (0, 2, 2)):
+        hw_split = {"Reg": d_R, "Thr": d_T, "Wrp": d_W, "CTA_K": 0, "Iter_K": 0}
+        st_list = []
+        if d_R:
+            st_list.append(ReductionStage("Butterfly", tuple(1 << i for i in range(d_R))))
+        if d_T:
+            st_list.append(ReductionStage("Butterfly", tuple(1 << (d_R + i) for i in range(d_T))))
+        if d_W:
+            st_list.append(ReductionStage("Butterfly", tuple(1 << (d_R + d_T + i) for i in range(d_W))))
+        st_tuple = tuple(st_list)
+        for m_cols in gl4[::63]:  # 320 stratified matrices per split across all 4 splits in pytest
+            sc_gl = TypedReductionSchedule(
+                LinearLayout(hw_split, 0, 4, (0, 0, 0, 0), m_cols, affine_red_offset=0b0101),
+                st_tuple,
+            )
+            pl_gl = synthesize_canonical_shuffle(sc_gl, tgt4)
+            k_min = f2_rank([c >> d_R for c in m_cols[:d_R] if (c >> d_R) != 0])
+            assert pl_gl.num_xor_shuffles_pre_reduce + pl_gl.num_smem_exchanges_pre_reduce == k_min
+            assert eval_canonical_shuffle_plan_f32(pl_gl, sc_gl, x16_adv).view(np.uint32) == ref4_bits
 
     amap = {(16, 64, 64, 4, False): "Atom_A", (128, 256, 64, 8, True): "Atom_A", (64, 64, 32, 4, False): "Atom_B"}
     cands = [

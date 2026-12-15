@@ -772,23 +772,27 @@ class ScaleScope:
 @dataclass(frozen=True)
 class ShuffleExchangeStep:
     """
-    A single warp shuffle or SMEM exchange step swapping a Reg reduction bit with a
-    Thr (via __shfl_xor_sync) or Wrp (via SMEM) reduction bit across hardware lanes.
+    A single warp shuffle or SMEM exchange step moving a Reg reduction axis across
+    Thr (via __shfl_xor_sync) or Wrp (via SMEM), either as a 1-bit predicated swap
+    or an unconditional half-register shear (`is_shear=True` on `r_j == 1`).
     """
 
     mechanism: Literal["xor_shuffle", "smem_warp_exchange"]
-    reg_red_bit: int          # Index within reduction-Reg bits [0 .. d_reg_red - 1]
+    reg_red_bit: int          # Index within reduction-Reg bits [0 .. d_reg_red - 1] (<0 for post-reg Thr<->Wrp swap)
     peer_level: Literal["Thr", "Wrp"]
-    peer_hw_bit: int          # Bit index within Thr [0..4] (lane mask = 1 << peer_hw_bit) or Wrp
-    lane_xor_mask: int        # For xor_shuffle: 1 << peer_hw_bit
+    peer_hw_bit: int          # Predicate bit index within Thr [0..4] or Wrp (-1 when is_shear=True)
+    lane_xor_mask: int        # Legacy mask: thr_xor_mask for xor_shuffle / post-reg swap, warp_xor_mask if thr_xor_mask==0
     vector_width_elems: int   # 2^{|V|}: number of registers moved together per round
+    is_shear: bool = False    # True: unconditional half-register shear (r_j == 1 reads warp^warp_xor_mask, lane^thr_xor_mask)
+    thr_xor_mask: int = 0     # Physical Thr lane XOR mask in [0..31]
+    warp_xor_mask: int = 0    # Physical Wrp XOR mask
 
 
 @dataclass(frozen=True)
 class CanonicalShufflePlan:
     """
     Synthesized minimal conversion + reduction schedule transforming sched_src's
-    accumulator distribution into sched_target's exact reduction flag coset.
+    accumulator distribution into sched_target's exact reduction flag coset across all GL_d(F2).
     """
 
     src_name: str
@@ -797,10 +801,12 @@ class CanonicalShufflePlan:
     M_transition_cols: tuple[int, ...]        # C_target^{-1} C_src in GL_d(F2)
     borel_factor_U_cols: tuple[int, ...]      # Absorbed Borel factor U in U_d(F2) (free!)
     exchange_steps: tuple[ShuffleExchangeStep, ...]
-    reg_perm_indices: tuple[int, ...] = ()    # Compile-time register index permutation (0 SASS ops)
+    reg_perm_indices: tuple[int, ...] = ()    # Compile-time post-exchange register permutation (0 SASS ops)
     post_reg_thr_xor_masks: tuple[int, ...] = ()
     post_thr_wrp_xor_masks: tuple[int, ...] = ()
     synthesis_time_us: float = 0.0
+    pre_reg_perm_indices: tuple[int, ...] = ()   # Compile-time pre-exchange register relabeling (0 SASS ops)
+    post_reg_tw_perm_indices: tuple[int, ...] = ()  # Optional 1-barrier scalar (Thr, Wrp) SMEM permutation
 
     @property
     def num_xor_shuffles_pre_reduce(self) -> int:
@@ -808,7 +814,7 @@ class CanonicalShufflePlan:
 
     @property
     def num_smem_exchanges_pre_reduce(self) -> int:
-        return sum(1 for s in self.exchange_steps if s.mechanism == "smem_warp_exchange")
+        return sum(1 for s in self.exchange_steps if s.mechanism == "smem_warp_exchange" and s.reg_red_bit >= 0)
 
 
 def make_triton_mma_reduce_schedule(
@@ -1090,6 +1096,7 @@ def synthesize_canonical_shuffle(
     n_reg_elems = 1 << d_R
 
     # Fast path: already in the exact same Borel flag coset!
+    ident_reg_perm = tuple(range(n_reg_elems))
     if is_unit_upper_triangular_f2(M_cols):
         dt_us = (time.perf_counter() - t0) * 1e6
         return CanonicalShufflePlan(
@@ -1099,10 +1106,12 @@ def synthesize_canonical_shuffle(
             M_transition_cols=M_cols,
             borel_factor_U_cols=M_cols,
             exchange_steps=(),
-            reg_perm_indices=tuple(range(n_reg_elems)),
+            reg_perm_indices=ident_reg_perm,
             post_reg_thr_xor_masks=tuple(1 << b for b in thr_hw),
             post_thr_wrp_xor_masks=tuple(1 << b for b in wrp_hw),
             synthesis_time_us=dt_us,
+            pre_reg_perm_indices=ident_reg_perm,
+            post_reg_tw_perm_indices=(),
         )
 
     # Work in target flag coordinates: each vector v in C_red is represented in C_tgt basis!
@@ -1110,17 +1119,20 @@ def synthesize_canonical_shuffle(
     cur_reg_cols = list(M_cols[:d_R])
     cur_thr_cols = list(M_cols[d_R : d_R + d_T])
     cur_wrp_cols = list(M_cols[d_R + d_T :])
+    thr_hw_vecs = [1 << b for b in thr_hw]
+    wrp_hw_vecs = [1 << b for b in wrp_hw]
 
     # Target subspace masks in C_tgt coordinates:
     # W_R^* = span(e_0 .. e_{d_R - 1})  => bits >= d_R must be 0!
     # W_{R+T}^* = span(e_0 .. e_{d_R + d_T - 1}) => bits >= d_R + d_T must be 0!
     exchange_steps: list[ShuffleExchangeStep] = []
 
-    # Step A: Partition Reg vs Thr/Wrp columns so Reg spans W_R^*.
-    # Because linear combinations of cur_reg_cols can also lie in W_R^*, perform column
-    # elimination over cur_reg_cols (free compile-time register index relabeling)
-    # to maximize the number of columns with (col >> d_R) == 0.
+    # Step A: Partition Reg vs Thr/Wrp columns so Reg spans W_R^* in exact minimum
+    # k_reg = d_R - dim(W_R^{src} cap W_R^*) exchanges across ALL M in GL_d(F2).
+    # Track compile-time pre-exchange register basis transform G_pre in GL_{d_R}(F2) (0 SASS ops).
     reg_mat = list(cur_reg_cols)
+    G_pre = [1 << j for j in range(d_R)]
+    g_pre_mutated = False
 
     # Eliminate high bits (bits >= d_R) across reg_mat columns so maximal intersection has high bits == 0
     used_cols: set[int] = set()
@@ -1135,115 +1147,244 @@ def synthesize_canonical_shuffle(
             for j in range(d_R):
                 if j != piv and ((reg_mat[j] >> bit) & 1):
                     reg_mat[j] ^= reg_mat[piv]
+                    G_pre[j] ^= G_pre[piv]
+                    g_pre_mutated = True
 
     # Columns j not in used_cols have (reg_mat[j] >> d_R) == 0 -> they ALREADY lie in W_R^*!
     keep_in_reg = [j for j in range(d_R) if j not in used_cols]
     evict_from_reg = [j for j in range(d_R) if j in used_cols]
-
-    # Select partner Thr/Wrp axes to swap into evicted Reg slots so that
-    # span(reg_mat) == W_R^* and span(reg_mat + thr_mat) == W_{R+T}^*.
-    peer_pool: list[tuple[Literal["Thr", "Wrp"], int, int]] = []
-    for idx_t, col in enumerate(cur_thr_cols):
-        peer_pool.append(("Thr", idx_t, col))
-    for idx_w, col in enumerate(cur_wrp_cols):
-        peer_pool.append(("Wrp", idx_w, col))
-
     kept_vecs = [reg_mat[j] for j in keep_in_reg]
     vector_width = 1 << len(keep_in_reg)
 
-    for ev_j in evict_from_reg:
-        # Pick a peer from peer_pool whose vector lies in W_R^* (or after modulo kept_vecs) and increases rank in W_R^*
-        chosen_k = None
-        for k_idx, (_p_lvl, _p_slot, p_col) in enumerate(peer_pool):
+    for idx_step in range(len(evict_from_reg)):
+        ev_j = evict_from_reg[idx_step]
+        # Fast path: check single coordinate-aligned Thr or Wrp axis lying directly in W_R^*
+        pure_hit: tuple[Literal["Thr", "Wrp"], int, int] | None = None
+        for idx_t, p_col in enumerate(cur_thr_cols):
             if (p_col >> d_R) == 0 and f2_rank([*kept_vecs, p_col]) > len(kept_vecs):
-                chosen_k = k_idx
+                pure_hit = ("Thr", idx_t, p_col)
                 break
-        if chosen_k is None:
-            raise RuntimeError("Could not find pure peer axis in W_R^*; general Bruhat fallback needed")
-        p_lvl, p_slot, p_col = peer_pool[chosen_k]
-        old_reg_col = reg_mat[ev_j]
-        reg_mat[ev_j] = p_col
-        kept_vecs.append(p_col)
-        peer_pool[chosen_k] = (p_lvl, p_slot, old_reg_col)
-
-        if p_lvl == "Thr":
-            hw_bit = thr_hw[p_slot]
-            exchange_steps.append(
-                ShuffleExchangeStep(
-                    mechanism="xor_shuffle",
-                    reg_red_bit=ev_j,
-                    peer_level="Thr",
-                    peer_hw_bit=hw_bit,
-                    lane_xor_mask=1 << hw_bit,
-                    vector_width_elems=vector_width,
-                )
-            )
-        else:
-            hw_bit = wrp_hw[p_slot]
-            exchange_steps.append(
-                ShuffleExchangeStep(
-                    mechanism="smem_warp_exchange",
-                    reg_red_bit=ev_j,
-                    peer_level="Wrp",
-                    peer_hw_bit=hw_bit,
-                    lane_xor_mask=1 << hw_bit,
-                    vector_width_elems=vector_width,
-                )
-            )
-
-    # Update cur_thr_cols and cur_wrp_cols after Reg swaps
-    for p_lvl, p_slot, p_col in peer_pool:
-        if p_lvl == "Thr":
-            cur_thr_cols[p_slot] = p_col
-        else:
-            cur_wrp_cols[p_slot] = p_col
-
-    # Also check if any Wrp column lies in W_{R+T}^* while a Thr column lies outside W_{R+T}^*
-    # (happens when BLOCK_M=16 has Wrp=(n3, n4) and we target a flag where Thr precedes Wrp or vice versa)
-    for t_slot in range(d_T):
-        if (cur_thr_cols[t_slot] >> (d_R + d_T)) != 0:
-            # Swap with a Wrp slot that has bits >= d_R + d_T == 0 via SMEM (using Reg slot 0 as staging)
-            for w_slot in range(d_W):
-                if (cur_wrp_cols[w_slot] >> (d_R + d_T)) == 0:
-                    cur_thr_cols[t_slot], cur_wrp_cols[w_slot] = (
-                        cur_wrp_cols[w_slot],
-                        cur_thr_cols[t_slot],
-                    )
-                    exchange_steps.append(
-                        ShuffleExchangeStep(
-                            mechanism="smem_warp_exchange",
-                            reg_red_bit=-1 - t_slot,  # Post-reg scalar Thr<->Wrp exchange
-                            peer_level="Wrp",
-                            peer_hw_bit=wrp_hw[w_slot],
-                            lane_xor_mask=1 << thr_hw[t_slot],
-                            vector_width_elems=1,
-                        )
-                    )
+        if pure_hit is None:
+            for idx_w, p_col in enumerate(cur_wrp_cols):
+                if (p_col >> d_R) == 0 and f2_rank([*kept_vecs, p_col]) > len(kept_vecs):
+                    pure_hit = ("Wrp", idx_w, p_col)
                     break
 
-    # Step B: Compute compile-time register permutation inside W_R^* so the Reg butterfly
-    # evaluates the exact flag (e_0, e_1, ..., e_{d_R - 1}).
-    # Post-exchange register logical basis is reg_mat in F2^{d_R}; inverting reg_mat aligns
-    # register index r_new in [0..2^{d_R}-1] with e_0..e_{d_R-1} at zero SASS cost.
-    P_post = f2_invert(reg_mat)
+        if pure_hit is not None:
+            p_lvl, p_slot, p_col = pure_hit
+            old_reg_col = reg_mat[ev_j]
+            reg_mat[ev_j] = p_col
+            kept_vecs.append(p_col)
+            if p_lvl == "Thr":
+                cur_thr_cols[p_slot] = old_reg_col
+                hw_bit = thr_hw[p_slot]
+                t_mask = 1 << hw_bit
+                exchange_steps.append(
+                    ShuffleExchangeStep(
+                        mechanism="xor_shuffle",
+                        reg_red_bit=ev_j,
+                        peer_level="Thr",
+                        peer_hw_bit=hw_bit,
+                        lane_xor_mask=t_mask,
+                        vector_width_elems=vector_width,
+                        is_shear=False,
+                        thr_xor_mask=t_mask,
+                        warp_xor_mask=0,
+                    )
+                )
+            else:
+                cur_wrp_cols[p_slot] = old_reg_col
+                hw_bit = wrp_hw[p_slot]
+                w_mask = 1 << hw_bit
+                exchange_steps.append(
+                    ShuffleExchangeStep(
+                        mechanism="smem_warp_exchange",
+                        reg_red_bit=ev_j,
+                        peer_level="Wrp",
+                        peer_hw_bit=hw_bit,
+                        lane_xor_mask=w_mask,
+                        vector_width_elems=vector_width,
+                        is_shear=False,
+                        thr_xor_mask=0,
+                        warp_xor_mask=w_mask,
+                    )
+                )
+            continue
+
+        # General GL_d(F2) composite-mask path: pick next target basis vector in W_R^* \ span(kept_vecs)
+        w_target = 0
+        for e_bit in range(d_R):
+            cand_v = 1 << e_bit
+            if f2_rank([*kept_vecs, cand_v]) > len(kept_vecs):
+                w_target = cand_v
+                break
+        rem_evict = evict_from_reg[idx_step:]
+        cur_all = kept_vecs + [reg_mat[j] for j in rem_evict] + cur_thr_cols + cur_wrp_cols
+        pivs = _f2_augmented_rref(cur_all, require_independent=True)
+        assert pivs is not None
+        solved = _f2_solve_many_in_pivots(pivs, [w_target])
+        assert solved is not None
+        coeff = solved[0]
+        n_kept = len(kept_vecs)
+        n_rem = len(rem_evict)
+        c_kept = coeff & ((1 << n_kept) - 1)
+        c_rem = (coeff >> n_kept) & ((1 << n_rem) - 1)
+        c_thr = (coeff >> (n_kept + n_rem)) & ((1 << d_T) - 1)
+        c_wrp = (coeff >> (n_kept + n_rem + d_T)) & ((1 << d_W) - 1)
+        w_clean = w_target ^ f2_matvec(kept_vecs, c_kept)
+        t_mask = f2_matvec(thr_hw_vecs, c_thr)
+        w_mask = f2_matvec(wrp_hw_vecs, c_wrp)
+
+        if c_rem != 0:
+            # Hoist in-register column XOR among untouched rem_evict columns into G_pre (0 SASS ops),
+            # then execute ONE unconditional half-register shear on r_{ev_j} == 1!
+            b_rem = (c_rem & -c_rem).bit_length() - 1
+            ev_j = rem_evict[b_rem]
+            for o_bit in range(n_rem):
+                if o_bit != b_rem and ((c_rem >> o_bit) & 1):
+                    reg_mat[ev_j] ^= reg_mat[rem_evict[o_bit]]
+                    G_pre[ev_j] ^= G_pre[rem_evict[o_bit]]
+                    g_pre_mutated = True
+            pos = evict_from_reg.index(ev_j)
+            evict_from_reg[idx_step], evict_from_reg[pos] = evict_from_reg[pos], evict_from_reg[idx_step]
+            reg_mat[ev_j] ^= f2_matvec(cur_thr_cols, c_thr) ^ f2_matvec(cur_wrp_cols, c_wrp)
+            kept_vecs.append(w_clean)
+            if c_wrp == 0:
+                exchange_steps.append(
+                    ShuffleExchangeStep(
+                        mechanism="xor_shuffle",
+                        reg_red_bit=ev_j,
+                        peer_level="Thr",
+                        peer_hw_bit=-1,
+                        lane_xor_mask=t_mask,
+                        vector_width_elems=vector_width,
+                        is_shear=True,
+                        thr_xor_mask=t_mask,
+                        warp_xor_mask=0,
+                    )
+                )
+            else:
+                exchange_steps.append(
+                    ShuffleExchangeStep(
+                        mechanism="smem_warp_exchange",
+                        reg_red_bit=ev_j,
+                        peer_level="Wrp",
+                        peer_hw_bit=-1,
+                        lane_xor_mask=w_mask if t_mask == 0 else t_mask,
+                        vector_width_elems=vector_width,
+                        is_shear=True,
+                        thr_xor_mask=t_mask,
+                        warp_xor_mask=w_mask,
+                    )
+                )
+        else:
+            old_reg_col = reg_mat[ev_j]
+            reg_mat[ev_j] = w_clean
+            kept_vecs.append(w_clean)
+            if c_wrp == 0:
+                b_t = (c_thr & -c_thr).bit_length() - 1
+                hw_bit = thr_hw[b_t]
+                cur_thr_cols[b_t] ^= old_reg_col ^ w_clean
+                exchange_steps.append(
+                    ShuffleExchangeStep(
+                        mechanism="xor_shuffle",
+                        reg_red_bit=ev_j,
+                        peer_level="Thr",
+                        peer_hw_bit=hw_bit,
+                        lane_xor_mask=t_mask,
+                        vector_width_elems=vector_width,
+                        is_shear=False,
+                        thr_xor_mask=t_mask,
+                        warp_xor_mask=0,
+                    )
+                )
+            else:
+                b_w = (c_wrp & -c_wrp).bit_length() - 1
+                hw_bit = wrp_hw[b_w]
+                cur_wrp_cols[b_w] ^= old_reg_col ^ w_clean
+                exchange_steps.append(
+                    ShuffleExchangeStep(
+                        mechanism="smem_warp_exchange",
+                        reg_red_bit=ev_j,
+                        peer_level="Wrp",
+                        peer_hw_bit=hw_bit,
+                        lane_xor_mask=w_mask if t_mask == 0 else t_mask,
+                        vector_width_elems=vector_width,
+                        is_shear=False,
+                        thr_xor_mask=t_mask,
+                        warp_xor_mask=w_mask,
+                    )
+                )
+
+    # Step B: Compile-time pre- and post-exchange register permutations (0 SASS ops)
+    pre_reg_perm = (
+        tuple(f2_matvec(G_pre, r_idx) for r_idx in range(n_reg_elems)) if g_pre_mutated else ident_reg_perm
+    )
+    P_post = f2_invert(reg_mat) if d_R > 0 else ()
     reg_perm_indices = tuple(f2_matvec(P_post, r_idx) for r_idx in range(n_reg_elems))
 
-    # Step C: Order post-register scalar Thr xor_shuffle masks to match quotient flag
-    # W_{R+T}^* / W_R^* = span(e_{d_R}, ..., e_{d_R + d_T - 1})!
-    thr_quot = [(col >> d_R) & ((1 << d_T) - 1) for col in cur_thr_cols]
-    # Find ordering / xor masks in Thr hardware coordinates:
-    # A general sequence of xor_shuffle masks m_0, ..., m_{d_T - 1} in span(thr_hw) corresponds
-    # to P_T = thr_quot^{-1} I_{d_T}!
-    P_T = f2_invert(thr_quot) if d_T > 0 else ()
-    thr_hw_vecs = [1 << b for b in thr_hw]
-    post_thr_masks = tuple(f2_matvec(thr_hw_vecs, col) for col in P_T)
+    # Step C: Align quotient flag W_{R+T}^* / W_R^* across Thr and Wrp
+    post_tw_perm: tuple[int, ...] = ()
+    if any((c >> (d_R + d_T)) != 0 for c in cur_thr_cols):
+        # Try 1-to-1 coordinate-aligned Thr<->Wrp swaps first (fast path for BLOCK_M=16 MMAv2)
+        trial_thr = list(cur_thr_cols)
+        trial_wrp = list(cur_wrp_cols)
+        trial_steps: list[ShuffleExchangeStep] = []
+        for t_slot in range(d_T):
+            if (trial_thr[t_slot] >> (d_R + d_T)) != 0:
+                other_tq = [
+                    (trial_thr[i] >> d_R) & ((1 << d_T) - 1)
+                    for i in range(d_T)
+                    if i != t_slot and (trial_thr[i] >> (d_R + d_T)) == 0
+                ]
+                for w_slot in range(d_W):
+                    cand_w = trial_wrp[w_slot]
+                    if (cand_w >> (d_R + d_T)) == 0:
+                        wq = (cand_w >> d_R) & ((1 << d_T) - 1)
+                        if f2_rank([*other_tq, wq]) > len(other_tq):
+                            trial_thr[t_slot], trial_wrp[w_slot] = cand_w, trial_thr[t_slot]
+                            t_mask = 1 << thr_hw[t_slot]
+                            w_mask = 1 << wrp_hw[w_slot]
+                            trial_steps.append(
+                                ShuffleExchangeStep(
+                                    mechanism="smem_warp_exchange",
+                                    reg_red_bit=-1 - t_slot,
+                                    peer_level="Wrp",
+                                    peer_hw_bit=wrp_hw[w_slot],
+                                    lane_xor_mask=t_mask,
+                                    vector_width_elems=1,
+                                    is_shear=False,
+                                    thr_xor_mask=t_mask,
+                                    warp_xor_mask=w_mask,
+                                )
+                            )
+                            break
 
-    wrp_quot = [(col >> (d_R + d_T)) & ((1 << d_W) - 1) for col in cur_wrp_cols]
-    P_W = f2_invert(wrp_quot) if d_W > 0 else ()
-    wrp_hw_vecs = [1 << b for b in wrp_hw]
-    post_wrp_masks = tuple(f2_matvec(wrp_hw_vecs, col) for col in P_W)
+        trial_tq = [(c >> d_R) & ((1 << d_T) - 1) for c in trial_thr]
+        if all((c >> (d_R + d_T)) == 0 for c in trial_thr) and f2_rank(trial_tq) == d_T:
+            cur_thr_cols = trial_thr
+            cur_wrp_cols = trial_wrp
+            exchange_steps.extend(trial_steps)
+            P_T = f2_invert(trial_tq) if d_T > 0 else ()
+            post_thr_masks = tuple(f2_matvec(thr_hw_vecs, col) for col in P_T)
+            wrp_quot = [(col >> (d_R + d_T)) & ((1 << d_W) - 1) for col in cur_wrp_cols]
+            P_W = f2_invert(wrp_quot) if d_W > 0 else ()
+            post_wrp_masks = tuple(f2_matvec(wrp_hw_vecs, col) for col in P_W)
+        else:
+            # General mixed Thr/Wrp quotient: 1-barrier scalar SMEM permutation P_TW = tw_cols^{-1}
+            tw_cols = [(c >> d_R) & ((1 << (d_T + d_W)) - 1) for c in (cur_thr_cols + cur_wrp_cols)]
+            P_TW = f2_invert(tw_cols)
+            post_tw_perm = tuple(f2_matvec(P_TW, idx) for idx in range(1 << (d_T + d_W)))
+            post_thr_masks = tuple(1 << b for b in thr_hw)
+            post_wrp_masks = tuple(1 << b for b in wrp_hw)
+    else:
+        thr_quot = [(col >> d_R) & ((1 << d_T) - 1) for col in cur_thr_cols]
+        P_T = f2_invert(thr_quot) if d_T > 0 else ()
+        post_thr_masks = tuple(f2_matvec(thr_hw_vecs, col) for col in P_T)
+        wrp_quot = [(col >> (d_R + d_T)) & ((1 << d_W) - 1) for col in cur_wrp_cols]
+        P_W = f2_invert(wrp_quot) if d_W > 0 else ()
+        post_wrp_masks = tuple(f2_matvec(wrp_hw_vecs, col) for col in P_W)
 
-    # Effective Borel factor absorbed (identity when exact basis aligned; non-trivial when already equiv)
     U_ident = tuple(1 << j for j in range(d))
     dt_us = (time.perf_counter() - t0) * 1e6
 
@@ -1258,7 +1399,153 @@ def synthesize_canonical_shuffle(
         post_reg_thr_xor_masks=post_thr_masks,
         post_thr_wrp_xor_masks=post_wrp_masks,
         synthesis_time_us=dt_us,
+        pre_reg_perm_indices=pre_reg_perm,
+        post_reg_tw_perm_indices=post_tw_perm,
     )
+
+
+def eval_canonical_shuffle_plan_f32(
+    plan: CanonicalShufflePlan,
+    sched_src: TypedReductionSchedule,
+    x_logical: np.ndarray | Sequence[float],
+    row_y: int = 0,
+) -> np.float32:
+    """
+    Execute a synthesized `CanonicalShufflePlan` on physical IEEE-754 float32 hardware
+    registers, warp XOR shuffles, and shared-memory warp exchanges for output row `row_y`.
+    """
+    arr = np.asarray(x_logical, dtype=np.float32)
+    lay = sched_src.layout
+    reg_lo, reg_hi = lay.level_offsets["Reg"]
+    thr_lo, thr_hi = lay.level_offsets["Thr"]
+    wrp_lo, wrp_hi = lay.level_offsets["Wrp"]
+    dim_thr = thr_hi - thr_lo
+    dim_wrp = wrp_hi - wrp_lo
+
+    reg_vecs: list[int] = []
+    thr_vecs: list[int] = []
+    wrp_vecs: list[int] = []
+    thr_hw: list[int] = []
+    wrp_hw: list[int] = []
+    for raw_st in sched_src.raw_stages:
+        for b_vec in raw_st.hw_basis:
+            bit_idx = b_vec.bit_length() - 1
+            if reg_lo <= bit_idx < reg_hi:
+                reg_vecs.append(b_vec)
+            elif thr_lo <= bit_idx < thr_hi:
+                thr_vecs.append(b_vec)
+                thr_hw.append(bit_idx - thr_lo)
+            elif wrp_lo <= bit_idx < wrp_hi:
+                wrp_vecs.append(b_vec)
+                wrp_hw.append(bit_idx - wrp_lo)
+            else:
+                raise ValueError("Unsupported reduction level in shuffle plan evaluator")
+
+    d_R, d_T, d_W = len(reg_vecs), len(thr_vecs), len(wrp_vecs)
+    h_base = f2_matvec(sched_src.h_out_cols, row_y)
+
+    # Map physical Thr/Wrp masks on the full warp/CTA down to compact [0..2^{d_T}-1] / [0..2^{d_W}-1] fiber indices
+    def compact_mask(phys_mask: int, hw_bits: list[int]) -> int:
+        out_m = 0
+        for slot_i, hb in enumerate(hw_bits):
+            if (phys_mask >> hb) & 1:
+                out_m |= 1 << slot_i
+        return out_m
+
+    state = np.empty((1 << d_W, 1 << d_T, 1 << d_R), dtype=np.float32)
+    for w_idx in range(1 << d_W):
+        hw_w = h_base ^ f2_matvec(wrp_vecs, w_idx)
+        for t_idx in range(1 << d_T):
+            hw_wt = hw_w ^ f2_matvec(thr_vecs, t_idx)
+            for r_idx in range(1 << d_R):
+                h_addr = hw_wt ^ f2_matvec(reg_vecs, r_idx)
+                state[w_idx, t_idx, r_idx] = arr[lay.eval_red(h_addr)]
+
+    if plan.pre_reg_perm_indices:
+        state = state[:, :, plan.pre_reg_perm_indices].copy()
+
+    for step in plan.exchange_steps:
+        if step.reg_red_bit < 0:
+            continue
+        rb = step.reg_red_bit
+        tm = compact_mask(step.thr_xor_mask, thr_hw)
+        wm = compact_mask(step.warp_xor_mask, wrp_hw)
+        nxt = state.copy()
+        if step.is_shear:
+            for w_idx in range(1 << d_W):
+                for t_idx in range(1 << d_T):
+                    for r_idx in range(1 << d_R):
+                        if (r_idx >> rb) & 1:
+                            nxt[w_idx, t_idx, r_idx] = state[w_idx ^ wm, t_idx ^ tm, r_idx]
+        elif step.peer_level == "Thr":
+            pred_slot = thr_hw.index(step.peer_hw_bit)
+            for w_idx in range(1 << d_W):
+                for t_idx in range(1 << d_T):
+                    p = (t_idx >> pred_slot) & 1
+                    for r_idx in range(1 << d_R):
+                        if ((r_idx >> rb) & 1) != p:
+                            nxt[w_idx, t_idx, r_idx] = state[w_idx, t_idx ^ tm, r_idx ^ (1 << rb)]
+        else:
+            pred_slot = wrp_hw.index(step.peer_hw_bit)
+            for w_idx in range(1 << d_W):
+                p = (w_idx >> pred_slot) & 1
+                for t_idx in range(1 << d_T):
+                    for r_idx in range(1 << d_R):
+                        if ((r_idx >> rb) & 1) != p:
+                            nxt[w_idx, t_idx, r_idx] = state[w_idx ^ wm, t_idx ^ tm, r_idx ^ (1 << rb)]
+        state = nxt
+
+    if plan.reg_perm_indices:
+        state = state[:, :, plan.reg_perm_indices]
+
+    # Pairwise IEEE-754 float32 butterfly inside each thread's registers
+    cur_reg = state
+    while cur_reg.shape[2] > 1:
+        cur_reg = np.float32(cur_reg[:, :, 0::2] + cur_reg[:, :, 1::2])
+    thr_red = cur_reg[:, :, 0].copy()
+
+    # Post-register Thr <-> Wrp scalar SMEM exchanges
+    if plan.post_reg_tw_perm_indices:
+        flat = np.empty(1 << (d_T + d_W), dtype=np.float32)
+        for idx_tw, src_tw in enumerate(plan.post_reg_tw_perm_indices):
+            flat[idx_tw] = thr_red[src_tw >> d_T, src_tw & ((1 << d_T) - 1)]
+        thr_red = flat.reshape((1 << d_W, 1 << d_T))
+    else:
+        for step in plan.exchange_steps:
+            if step.reg_red_bit >= 0:
+                continue
+            tm = compact_mask(step.thr_xor_mask, thr_hw)
+            wm = compact_mask(step.warp_xor_mask, wrp_hw)
+            t_pred = thr_hw.index(step.thr_xor_mask.bit_length() - 1)
+            w_pred = wrp_hw.index(step.peer_hw_bit)
+            nxt_tr = thr_red.copy()
+            for w_idx in range(1 << d_W):
+                wb = (w_idx >> w_pred) & 1
+                for t_idx in range(1 << d_T):
+                    tb = (t_idx >> t_pred) & 1
+                    if wb != tb:
+                        nxt_tr[w_idx, t_idx] = thr_red[w_idx ^ wm, t_idx ^ tm]
+            thr_red = nxt_tr
+
+    # Intra-warp butterfly reduction via post_reg_thr_xor_masks
+    for phys_tmask in plan.post_reg_thr_xor_masks:
+        assert phys_tmask < (1 << max(dim_thr, 1))
+        tm = compact_mask(phys_tmask, thr_hw)
+        nxt_tr = np.empty_like(thr_red)
+        for t_idx in range(1 << d_T):
+            nxt_tr[:, t_idx] = np.float32(thr_red[:, t_idx] + thr_red[:, t_idx ^ tm])
+        thr_red = nxt_tr
+
+    cur_w = thr_red[:, 0].copy()
+    for phys_wmask in plan.post_thr_wrp_xor_masks:
+        assert phys_wmask < (1 << max(dim_wrp, 1))
+        wm = compact_mask(phys_wmask, wrp_hw)
+        nxt_w = np.empty_like(cur_w)
+        for w_idx in range(1 << d_W):
+            nxt_w[w_idx] = np.float32(cur_w[w_idx] + cur_w[w_idx ^ wm])
+        cur_w = nxt_w
+
+    return np.float32(cur_w[0])
 
 
 # ---------------------------------------------------------------------------

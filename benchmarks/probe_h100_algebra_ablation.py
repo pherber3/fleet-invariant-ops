@@ -237,44 +237,83 @@ def build_cuda_source_and_metadata() -> tuple[str, list[dict[str, Any]], dict[st
                 )
 
         if plan is not None and not plan.already_equivalent:
+            pre_perm = list(plan.pre_reg_perm_indices) if plan.pre_reg_perm_indices else list(range(n_rr))
+            if pre_perm != list(range(n_rr)):
+                cuda_lines.append(f"    {{ float tmp[{n_ro}][{n_rr}];")
+                for ro in range(n_ro):
+                    cuda_lines.extend(
+                        f"      tmp[{ro}][{idx_new}] = regs[{ro}][{idx_old}];"
+                        for idx_new, idx_old in enumerate(pre_perm)
+                    )
+                    cuda_lines.extend(
+                        f"      regs[{ro}][{idx_new}] = tmp[{ro}][{idx_new}];"
+                        for idx_new in range(n_rr)
+                    )
+                cuda_lines.append("    }")
+
             for step in plan.exchange_steps:
                 if step.reg_red_bit >= 0:
                     rb = step.reg_red_bit
                     bit_val = 1 << rb
                     if step.mechanism == "xor_shuffle":
-                        mask = step.lane_xor_mask
-                        cuda_lines.append(f"    {{ int t_bit = (lane & {mask}) ? 1 : 0;")
-                        for ro in range(n_ro):
-                            for rr_lo in range(n_rr):
-                                if ((rr_lo >> rb) & 1) == 0:
-                                    rr_hi = rr_lo | bit_val
-                                    cuda_lines.append(
-                                        f"      {{ float sv = t_bit ? regs[{ro}][{rr_lo}] : regs[{ro}][{rr_hi}];"
-                                    )
-                                    cuda_lines.append(
-                                        f"        float rv = __shfl_xor_sync(0xffffffffu, sv, {mask});"
-                                    )
-                                    cuda_lines.append(
-                                        f"        if (t_bit) regs[{ro}][{rr_lo}] = rv; else regs[{ro}][{rr_hi}] = rv; }}"
-                                    )
-                        cuda_lines.append("    }")
+                        mask = step.thr_xor_mask or step.lane_xor_mask
+                        if step.is_shear:
+                            for ro in range(n_ro):
+                                for rr_lo in range(n_rr):
+                                    if ((rr_lo >> rb) & 1) == 0:
+                                        rr_hi = rr_lo | bit_val
+                                        cuda_lines.append(
+                                            f"    regs[{ro}][{rr_hi}] = __shfl_xor_sync(0xffffffffu, regs[{ro}][{rr_hi}], {mask});"
+                                        )
+                        else:
+                            pred_mask = 1 << step.peer_hw_bit
+                            cuda_lines.append(f"    {{ int t_bit = (lane & {pred_mask}) ? 1 : 0;")
+                            for ro in range(n_ro):
+                                for rr_lo in range(n_rr):
+                                    if ((rr_lo >> rb) & 1) == 0:
+                                        rr_hi = rr_lo | bit_val
+                                        cuda_lines.append(
+                                            f"      {{ float sv = t_bit ? regs[{ro}][{rr_lo}] : regs[{ro}][{rr_hi}];"
+                                        )
+                                        cuda_lines.append(
+                                            f"        float rv = __shfl_xor_sync(0xffffffffu, sv, {mask});"
+                                        )
+                                        cuda_lines.append(
+                                            f"        if (t_bit) regs[{ro}][{rr_lo}] = rv; else regs[{ro}][{rr_hi}] = rv; }}"
+                                        )
+                            cuda_lines.append("    }")
                     elif step.mechanism == "smem_warp_exchange":
-                        wmask = step.lane_xor_mask
-                        cuda_lines.append(f"    {{ int w_bit = (warp & {wmask}) ? 1 : 0;")
-                        for ro in range(n_ro):
-                            for rr_lo in range(n_rr):
-                                if ((rr_lo >> rb) & 1) == 0:
-                                    rr_hi = rr_lo | bit_val
-                                    cuda_lines.append(
-                                        f"      {{ smem_exch[warp][lane] = w_bit ? regs[{ro}][{rr_lo}] : regs[{ro}][{rr_hi}];"
-                                    )
-                                    cuda_lines.append("        __syncthreads();")
-                                    cuda_lines.append(f"        float rv = smem_exch[warp ^ {wmask}][lane];")
-                                    cuda_lines.append("        __syncthreads();")
-                                    cuda_lines.append(
-                                        f"        if (w_bit) regs[{ro}][{rr_lo}] = rv; else regs[{ro}][{rr_hi}] = rv; }}"
-                                    )
-                        cuda_lines.append("    }")
+                        wmask = step.warp_xor_mask or step.lane_xor_mask
+                        tmask = step.thr_xor_mask
+                        lane_expr = f"lane ^ {tmask}" if tmask else "lane"
+                        if step.is_shear:
+                            for ro in range(n_ro):
+                                for rr_lo in range(n_rr):
+                                    if ((rr_lo >> rb) & 1) == 0:
+                                        rr_hi = rr_lo | bit_val
+                                        cuda_lines.append(f"    smem_exch[warp][lane] = regs[{ro}][{rr_hi}];")
+                                        cuda_lines.append("    __syncthreads();")
+                                        cuda_lines.append(
+                                            f"    regs[{ro}][{rr_hi}] = smem_exch[warp ^ {wmask}][{lane_expr}];"
+                                        )
+                                        cuda_lines.append("    __syncthreads();")
+                        else:
+                            pred_wmask = 1 << step.peer_hw_bit
+                            cuda_lines.append(f"    {{ int w_bit = (warp & {pred_wmask}) ? 1 : 0;")
+                            for ro in range(n_ro):
+                                for rr_lo in range(n_rr):
+                                    if ((rr_lo >> rb) & 1) == 0:
+                                        rr_hi = rr_lo | bit_val
+                                        cuda_lines.append(
+                                            f"      {{ smem_exch[warp][lane] = w_bit ? regs[{ro}][{rr_lo}] : regs[{ro}][{rr_hi}];"
+                                        )
+                                        cuda_lines.append("        __syncthreads();")
+                                        cuda_lines.append(f"        float rv = smem_exch[warp ^ {wmask}][{lane_expr}];")
+                                        cuda_lines.append("        __syncthreads();")
+                                        cuda_lines.append(
+                                            f"        if (w_bit) regs[{ro}][{rr_lo}] = rv; else regs[{ro}][{rr_hi}] = rv; }}"
+                                        )
+                            cuda_lines.append("    }")
 
             perm = list(plan.reg_perm_indices)
             if perm != list(range(n_rr)):

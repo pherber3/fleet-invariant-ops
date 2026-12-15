@@ -31,12 +31,16 @@ from fleet_invariant_ops.verify import (
     audit_sass_functions,
     check_schedule_equivalence,
     enumerate_agl_schedules,
+    enumerate_gl_f2,
+    eval_canonical_shuffle_plan_f32,
     eval_schedule_on_witness,
     evaluate_kernel_guardrail,
     f2_matvec,
+    f2_rank,
     f2_solve_transition,
     is_unit_upper_triangular_f2,
     make_triton_mma_reduce_schedule,
+    synthesize_canonical_shuffle,
     synthesize_divergence_witness,
 )
 
@@ -524,6 +528,68 @@ def run_rl_guardrail_benchmark(*, quick: bool = False) -> dict[str, Any]:
     }
 
 
+def run_exhaustive_shuffle_repair_benchmark(*, quick: bool = False) -> dict[str, Any]:
+    """
+    Verify universal exact-minimum GL_4(F2) warp-shuffle & SMEM repair across all 20,160
+    invertible 4x4 binary layouts and hardware splits (2, 2, 0), (1, 2, 1), and 4-warp (1, 1, 2).
+    """
+    gl4 = enumerate_gl_f2(4)
+    assert len(gl4) == 20160
+    scan_mats = gl4[::63] if quick else gl4
+    x16 = np.array(
+        [
+            2**30, -(2**30), 1.0, 0.5, 2**29, -(2**29), 0.25, -0.125,
+            2**28, -(2**28), 2.0, -0.75, 2**27, -(2**27), 4.0, 0.0625,
+        ],
+        dtype=np.float32,
+    )
+    hw_tgt = {"Reg": 2, "Thr": 2, "Wrp": 0, "CTA_K": 0, "Iter_K": 0}
+    tgt = TypedReductionSchedule(
+        LinearLayout(hw_tgt, 0, 4, (0, 0, 0, 0), (1, 2, 4, 8)),
+        (ReductionStage("Butterfly", (1, 2)), ReductionStage("Butterfly", (4, 8))),
+        name="gl4_target",
+    )
+    ref_bits = int(eval_canonical_shuffle_plan_f32(synthesize_canonical_shuffle(tgt, tgt), tgt, x16).view(np.uint32))
+
+    splits_report: dict[str, Any] = {}
+    for d_R, d_T, d_W in ((2, 2, 0), (1, 2, 1), (1, 1, 2)):
+        hw = {"Reg": d_R, "Thr": d_T, "Wrp": d_W, "CTA_K": 0, "Iter_K": 0}
+        stages = []
+        if d_R:
+            stages.append(ReductionStage("Butterfly", tuple(1 << i for i in range(d_R))))
+        if d_T:
+            stages.append(ReductionStage("Butterfly", tuple(1 << (d_R + i) for i in range(d_T))))
+        if d_W:
+            stages.append(ReductionStage("Butterfly", tuple(1 << (d_R + d_T + i) for i in range(d_W))))
+        stages_t = tuple(stages)
+
+        exact_hits = 0
+        min_reg_hits = 0
+        shear_plans = 0
+        for m_cols in scan_mats:
+            sc = TypedReductionSchedule(LinearLayout(hw, 0, 4, (0, 0, 0, 0), m_cols), stages_t)
+            pl = synthesize_canonical_shuffle(sc, tgt)
+            k_min = f2_rank([c >> d_R for c in m_cols[:d_R] if (c >> d_R) != 0])
+            if pl.num_xor_shuffles_pre_reduce + pl.num_smem_exchanges_pre_reduce == k_min:
+                min_reg_hits += 1
+            if any(st.is_shear for st in pl.exchange_steps):
+                shear_plans += 1
+            if int(eval_canonical_shuffle_plan_f32(pl, sc, x16).view(np.uint32)) == ref_bits:
+                exact_hits += 1
+        assert exact_hits == len(scan_mats) and min_reg_hits == len(scan_mats)
+        splits_report[f"R{d_R}_T{d_T}_W{d_W}"] = {
+            "matrices_tested": len(scan_mats),
+            "bit_exact_f32_hits": exact_hits,
+            "exact_k_reg_minimum_hits": min_reg_hits,
+            "composite_shear_plans": shear_plans,
+        }
+    return {
+        "gl4_total_order": 20160,
+        "splits": splits_report,
+        "exact_parity_rate": 1.0,
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Exhaustive divergence witness & RL kernel guardrail benchmarks.")
     parser.add_argument("--out", type=str, default="", help="Optional JSON path to save full metrics.")
@@ -532,6 +598,7 @@ def main() -> None:
 
     report = {
         "witness_benchmark": run_exhaustive_witness_benchmark(quick=args.quick),
+        "shuffle_repair_benchmark": run_exhaustive_shuffle_repair_benchmark(quick=args.quick),
         "rl_guardrail_benchmark": run_rl_guardrail_benchmark(quick=args.quick),
     }
     text = json.dumps(report, indent=2)
