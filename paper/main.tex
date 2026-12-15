@@ -97,12 +97,12 @@ DeepInfer~\citep{deepseek2026deepinfer} & Yes & Disabled & Disabled & Fixed DP/E
 
 These penalties come from treating determinism as a property of one frozen tile shape rather than a family of reduction trees that round at the same places. Two layouts produce identical bits whenever they group the same inputs together before every intermediate rounding step. Two chips likewise match whenever their matrix-core instructions (their \emph{hardware atoms}) accumulate products on the same internal grid. Turning that criterion into a fast binary-matrix test lets the autotuner vary tile shapes, Split-K factors, TP degrees, and compatible accelerators without changing a bit.
 
-We make four contributions:
+We make four contributions:\ifnum\ISARXIV=1\enlargethispage{-\baselineskip}\fi
 \begin{itemize}
 \setlength{\itemsep}{1pt}
 \setlength{\parskip}{0pt}
 \item \textbf{Exact $\Ftwo$ Layout-Equivalence Rules (\S\ref{sec:algebra}).} Using Triton's binary layout matrices over $\Ftwo = \{0,1\}$, we characterize when two kernel schedules produce identical bits across sequential loops, pairwise trees, and Tensor Core atoms. We also construct sparse $\le 4$-nonzero test inputs that expose any incompatible pair on the first evaluation, and show when block-quantization scales (such as NVFP4 and MXFP8) stay batch- and sequence-invariant.
-\item \textbf{Microsecond Layout Checks \& Shuffle Repair (\S\ref{sec:synth}).} Checking whether two tiles share a reduction tree takes microseconds on CPU. When a fast decode tile falls outside the reference tree, inserting register-minimal warp-shuffle swaps repairs it so an H100 autotuner retains all $12/12$ candidate tile layouts with zero bit flips ($3.3\times$--$3.8\times$ faster than a frozen prefill tile).
+\item \textbf{Microsecond Layout Checks \& Shuffle Repair (\S\ref{sec:synth}).} Checking whether two tiles share a reduction tree takes microseconds on CPU. When a fast decode tile falls outside the reference tree, inserting register-minimal warp-shuffle exchanges repairs it so the autotuner retains all $12/12$ candidate layouts with zero bit flips ($3.3\times$--$3.8\times$ faster than a frozen tile on H100).
 \item \textbf{Fleet-Wide Butterfly Tree Across 5D Parallelism (\S\ref{sec:fleet}).} Promoting fixed $K$-slices, GPU ranks, and nodes into one binary butterfly tree preserves bitwise parity across power-of-two TP degrees up to the configured slice count $S$ (default $S{=}16$, using lock-free CUDA-IPC inside an NVLink domain), 5D parallelism, looped MoE, and hybrid attention.
 \item \textbf{Cross-Chip Silicon Validation (\S\ref{sec:eval}).} On H100 and B200, we verify $280/280$ operator parity at up to $13.3\times$ fixed-tile decode GEMM throughput, equal-scale carry boundaries on Blackwell NVFP4 Tensor Cores, identical completions across three model families, and $0/2{,}457{,}600$ logprob mismatches in 300-step H100$\to$B200 RL with verifiable rewards (RLVR).
 \end{itemize}
