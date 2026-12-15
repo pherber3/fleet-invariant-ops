@@ -50,7 +50,7 @@
 
   \icmlaffiliation{ind}{Independent Researcher}
   \icmlcorrespondingauthor{Patrick Herbert}{pherbert.research@gmail.com}
-  \icmlkeywords{Deterministic Inference, Batch Invariance, GPU Kernels, F2 Linear Layouts, Reinforcement Learning}
+  \icmlkeywords{Deterministic Inference, Batch Invariance, Train-Inference Mismatch, GPU Kernels, F2 Linear Layouts, Reinforcement Learning}
 
   \vskip 0.3in
 ]
@@ -58,7 +58,7 @@
 \printAffiliationsAndNotice{}
 
 \begin{abstract}
-GPU kernels can return different outputs for the same prompt when changes in batch size, tensor parallelism, or accelerator generation alter floating-point reduction order. Existing deterministic libraries constrain execution by freezing tile shapes or disabling Split-K and variable-length verification, sacrificing small-batch throughput while still diverging across chip generations. We show that bitwise determinism does not require a fixed execution schedule. Instead, multiple schedules preserve the same intermediate rounding boundaries. Representing GPU layouts as binary matrices over $\Ftwo$, we characterize these equivalence classes algebraically, construct sparse inputs that expose incompatible schedules on a single run, and synthesize warp-shuffle repairs. On an H100 reduction benchmark, filtering and repair retain all $12$ candidate layouts with bitwise parity, achieving $98\%$ of unrestricted autotuning throughput and $3.8\times$ the frozen reference. Extending a common reduction tree across GPUs yields bitwise-identical H100 and B200 outputs across all $280$ operator tests and $1.24\times$--$1.89\times$ the Qwen3-8B vLLM throughput of fixed tiles with identical greedy completions across both chips. Across 300 reinforcement learning updates sampling on two H100s ($\text{TP}=2$) and training on one B200 ($\text{TP}=1$), all $2{,}457{,}600$ chosen-token log-probabilities match bitwise, with zero KL at all $1{,}200$ audited full-vocabulary contexts, at $89.8\%$ of stock rollout decode speed.
+GPU kernels can return different outputs for the same prompt when changes in batch size, tensor parallelism, or accelerator generation alter floating-point reduction order. Existing deterministic libraries constrain execution by freezing tile shapes or disabling Split-K and variable-length verification, sacrificing small-batch throughput while still diverging across chip generations. We show that bitwise determinism does not require a fixed execution schedule. Instead, multiple schedules preserve the same intermediate rounding boundaries. Representing GPU layouts as binary matrices over $\Ftwo$, we characterize these equivalence classes algebraically, construct sparse inputs that expose incompatible schedules on a single run, and synthesize warp-shuffle repairs. On an H100 reduction benchmark, filtering and repair retain all $12$ candidate layouts with bitwise parity, achieving $98\%$ of unrestricted autotuning throughput and $3.8\times$ the frozen reference. Extending a common reduction tree across GPUs yields bitwise-identical H100 and B200 outputs on all $280$ operator tests and $1.24\times$--$1.89\times$ the Qwen3-8B vLLM throughput of fixed tiles with identical greedy completions. Across 300 reinforcement learning updates sampling on two H100s ($\text{TP}=2$) and training on one B200 ($\text{TP}=1$), all $2{,}457{,}600$ chosen-token log-probabilities match bitwise, giving zero train-inference mismatch ($\text{KL}=0$ across all $1{,}200$ audited full-vocabulary contexts) at $89.8\%$ of stock rollout decode speed.
 \end{abstract}
 
 \section{Introduction}
