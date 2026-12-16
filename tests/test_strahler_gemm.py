@@ -27,20 +27,14 @@ from fleet_invariant_ops.strahler_gemm import (
     strahler_butterfly_linear,
     strahler_butterfly_mm,
 )
+from tests._helpers import bit_equal as _bit_equal
+from tests._helpers import get_test_device
 
 
 def _sha256_tensor(t: torch.Tensor) -> str:
     arr = t.detach().cpu().contiguous()
     raw = arr.view(torch.uint16).numpy() if arr.element_size() == 2 else arr.view(torch.uint32).numpy()
     return hashlib.sha256(raw.tobytes()).hexdigest()
-
-
-def _bit_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
-    assert a.shape == b.shape and a.dtype == b.dtype
-    va = a.detach().cpu().contiguous()
-    vb = b.detach().cpu().contiguous()
-    view_dt = torch.uint16 if va.element_size() == 2 else torch.uint32
-    return bool(torch.equal(va.view(view_dt), vb.view(view_dt)))
 
 
 @pytest.mark.parametrize("K", [1152, 4096, 4128, 12288])
@@ -51,7 +45,7 @@ def test_e2e_strahler_matches_tp_layers_and_all_tp_shards(K: int) -> None:
     emulation, across `K in {1152, 4096, 4128, 12288}`, for both `BF16` and `FP32`
     outputs, with and without bias, and matches `strahler_butterfly_mm`.
     """
-    dev = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+    dev = get_test_device()
     M = 16 if dev.type == "cuda" else 3
     N = 128 if dev.type == "cuda" else 16
 
@@ -106,7 +100,7 @@ def test_e2e_strahler_arbitrary_k_empty_slabs_and_tail_masking() -> None:
     empty trailing slabs) execute cleanly, remain batch-invariant, and agree with
     FP64 ground truth to BF16 precision.
     """
-    dev = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+    dev = get_test_device()
     for K in (17, 130, 300):
         gen = torch.Generator(device="cpu").manual_seed(999 + K)
         a = torch.randn((5, K), generator=gen, dtype=torch.float32).to(torch.bfloat16).to(dev)

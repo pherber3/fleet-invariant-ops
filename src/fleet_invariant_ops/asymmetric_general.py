@@ -54,15 +54,22 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from ._prim_rn import HAS_TRITON, _next_pow2
+from ._runtime_cache import get_dummy_f32 as _get_dummy_f32
+from ._runtime_cache import resolve_cuda_dev_idx
 from .gemm import (
     _cache_fast_launcher,
     _get_raw_stream,
     _is_stream_capturing,
     _try_fast_launch,
 )
+from .hybrid import batch_invariant_gated_deltanet
 from .moe import batch_invariant_grouped_moe_swiglu
 from .ops import batch_invariant_bmm, batch_invariant_linear, set_batch_invariant_mode
-from .reductions import batch_invariant_rmsnorm, batch_invariant_softmax
+from .reductions import (
+    batch_invariant_log_softmax,
+    batch_invariant_rmsnorm,
+    batch_invariant_softmax,
+)
 
 if HAS_TRITON:
     import triton
@@ -72,8 +79,9 @@ if HAS_TRITON:
 
 
 _GEN_CK_CACHE: dict[tuple[Any, ...], tuple[Any, ...]] = {}
-_GEN_DUMMY_F32: dict[int, torch.Tensor] = {}
 _SHA256_K_GPU: dict[int, torch.Tensor] = {}
+_CHUNK_MASK_CACHE: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+_BOOL_SHIFT_CACHE: dict[int, torch.Tensor] = {}
 
 _GDN_BLOCK_V: int = 32
 _SHA256_K_LIST: tuple[int, ...] = (
@@ -88,13 +96,126 @@ _SHA256_K_LIST: tuple[int, ...] = (
 )
 
 
-def _get_dummy_f32(dev_idx: int, dev: torch.device, capturing: bool) -> torch.Tensor:
-    buf = _GEN_DUMMY_F32.get(dev_idx)
-    if buf is None:
-        buf = torch.empty((1,), device=dev, dtype=torch.float32)
-        if not capturing:
-            _GEN_DUMMY_F32[dev_idx] = buf
-    return buf
+def _get_chunk_masks(device: torch.device, chunk_size: int) -> tuple[torch.Tensor, torch.Tensor]:
+    dev_idx = resolve_cuda_dev_idx(device)
+    key = (dev_idx, chunk_size)
+    cached = _CHUNK_MASK_CACHE.get(key)
+    if cached is not None:
+        return cached
+    idx = torch.arange(chunk_size, device=device)
+    masks = (idx[:, None] >= idx[None, :], idx[:, None] > idx[None, :])
+    _CHUNK_MASK_CACHE[key] = masks
+    return masks
+
+
+def _get_bool_shifts(device: torch.device) -> torch.Tensor:
+    dev_idx = resolve_cuda_dev_idx(device)
+    cached = _BOOL_SHIFT_CACHE.get(dev_idx)
+    if cached is not None:
+        return cached
+    shifts = torch.arange(8, device=device, dtype=torch.uint8)
+    _BOOL_SHIFT_CACHE[dev_idx] = shifts
+    return shifts
+
+
+def _stock_rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """Explicit float32 RMSNorm bypassing `aten::rms_norm` batch-invariant overrides during stock recompute."""
+    xf = x.float()
+    return (xf * torch.rsqrt((xf * xf).mean(dim=-1, keepdim=True) + eps) * weight.float()).to(x.dtype)
+
+
+def _pad_and_chunk_bthd(
+    x: torch.Tensor,
+    pad: int,
+    B: int,
+    N_c: int,
+    C: int,
+    H_v: int,
+    D_last: int | None = None,
+) -> torch.Tensor:
+    """Zero-pad `[B, T, H_v, ...]` along `dim=1` by `pad` and permute to `[B, H_v, N_c, C, ...]`."""
+    if pad > 0:
+        sh = list(x.shape)
+        sh[1] = pad
+        x = torch.cat([x, torch.zeros(sh, dtype=x.dtype, device=x.device)], dim=1)
+    if D_last is None:
+        return x.view(B, N_c, C, H_v).permute(0, 3, 1, 2).contiguous()
+    return x.view(B, N_c, C, H_v, D_last).permute(0, 3, 1, 2, 4).contiguous()
+
+
+def _build_chunk_decay_factors(
+    gf: torch.Tensor,
+    pad: int,
+    B: int,
+    N_c: int,
+    C: int,
+    H_v: int,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    """Compute `(G, exp_Gamma, exp_last, exp_last_minus_G, mask_ge, mask_gt, M, M_gt)` for chunked WY/SSD."""
+    G = _pad_and_chunk_bthd(gf, pad, B, N_c, C, H_v)
+    Gamma = torch.cumsum(G, dim=-1)
+    exp_Gamma = torch.exp(Gamma)
+    Gamma_last = Gamma[..., -1:]
+    exp_last = torch.exp(Gamma_last)
+    exp_last_minus_G = torch.exp(Gamma_last - Gamma)
+    mask_ge, mask_gt = _get_chunk_masks(G.device, C)
+    diff_G = Gamma.unsqueeze(-1) - Gamma.unsqueeze(-2)
+    M = torch.where(mask_ge, torch.exp(torch.where(mask_ge, diff_G, 0.0)), 0.0)
+    M_gt = torch.where(mask_gt, M, 0.0)
+    return G, exp_Gamma, exp_last, exp_last_minus_G, mask_ge, mask_gt, M, M_gt
+
+
+def _prepare_chunk_snap_buffers(
+    dev_idx: int,
+    dev: torch.device,
+    capturing: bool,
+    B: int,
+    n_chunks: int,
+    H_v: int,
+    K: int,
+    V: int,
+    initial_state: torch.Tensor | None,
+    output_final_state: bool,
+    save_chunks_i: int,
+) -> tuple[
+    torch.Tensor,
+    tuple[int, int, int, int],
+    torch.Tensor,
+    tuple[int, int, int, int],
+    torch.Tensor,
+    tuple[int, int, int, int, int],
+]:
+    if initial_state is not None:
+        init_c = initial_state.to(torch.float32).contiguous()
+        init_st = init_c.stride()
+    else:
+        init_c = _get_dummy_f32(dev_idx, dev, capturing)
+        init_st = (H_v * K * V, K * V, V, 1)
+
+    if output_final_state:
+        final_c = torch.empty((B, H_v, K, V), device=dev, dtype=torch.float32)
+        final_st = final_c.stride()
+    else:
+        final_c = _get_dummy_f32(dev_idx, dev, capturing)
+        final_st = (H_v * K * V, K * V, V, 1)
+
+    if save_chunks_i:
+        chunk_c = torch.empty((B, n_chunks, H_v, K, V), device=dev, dtype=torch.float32)
+        chunk_st = chunk_c.stride()
+    else:
+        chunk_c = _get_dummy_f32(dev_idx, dev, capturing)
+        chunk_st = (max(n_chunks, 1) * H_v * K * V, H_v * K * V, K * V, V, 1)
+
+    return init_c, init_st, final_c, final_st, chunk_c, chunk_st
 
 
 def _get_sha256_k_tensor(device: torch.device) -> torch.Tensor:
@@ -960,6 +1081,19 @@ def canonical_gated_deltanet_chunk_snap(
     assert key.shape == (B, T, H_k, K) and value.shape[:2] == (B, T) and H_v % H_k == 0
     assert chunk_size in (16, 32, 64), f"chunk_size must be in (16, 32, 64), got {chunk_size}"
 
+    if not save_chunk_states:
+        out, final_s = batch_invariant_gated_deltanet(
+            query,
+            key,
+            value,
+            g,
+            beta,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        )
+        return out, final_s, None
+
     if not query.is_cuda or not HAS_TRITON:
         return _cpu_canonical_gdn_chunk_snap(
             query, key, value, g, beta, initial_state,
@@ -979,27 +1113,11 @@ def canonical_gated_deltanet_chunk_snap(
     has_init = 1 if initial_state is not None else 0
     save_final = 1 if output_final_state else 0
     save_chunks_i = 1 if (save_chunk_states and T > 0) else 0
-
-    if initial_state is not None:
-        init_c = initial_state.to(torch.float32).contiguous()
-        ib, ih, ik, iv = init_c.stride()
-    else:
-        init_c = _get_dummy_f32(dev_idx, dev, capturing)
-        ib, ih, ik, iv = H_v * K * V, K * V, V, 1
-
-    if output_final_state:
-        final_c = torch.empty((B, H_v, K, V), device=dev, dtype=torch.float32)
-        fb, fh, fk, fv = final_c.stride()
-    else:
-        final_c = _get_dummy_f32(dev_idx, dev, capturing)
-        fb, fh, fk, fv = H_v * K * V, K * V, V, 1
-
-    if save_chunks_i:
-        chunk_c = torch.empty((B, n_chunks, H_v, K, V), device=dev, dtype=torch.float32)
-        cb, cc, ch, ck, cv = chunk_c.stride()
-    else:
-        chunk_c = _get_dummy_f32(dev_idx, dev, capturing)
-        cb, cc, ch, ck, cv = max(n_chunks, 1) * H_v * K * V, H_v * K * V, K * V, V, 1
+    init_c, (ib, ih, ik, iv), final_c, (fb, fh, fk, fv), chunk_c, (cb, cc, ch, ck, cv) = (
+        _prepare_chunk_snap_buffers(
+            dev_idx, dev, capturing, B, n_chunks, H_v, K, V, initial_state, output_final_state, save_chunks_i
+        )
+    )
 
     out = torch.empty((B, T, H_v, V), device=dev, dtype=q_c.dtype)
     block_k = _next_pow2(K, min_val=16)
@@ -1106,31 +1224,13 @@ def gdn_wy_parallel_forward_unconstrained(
     q_h = (qf * q_scale).repeat_interleave(gva_rep, dim=2)
     k_h = kf.repeat_interleave(gva_rep, dim=2)
 
-    def _pad_t(x: torch.Tensor) -> torch.Tensor:
-        if pad == 0:
-            return x
-        sh = list(x.shape)
-        sh[1] = pad
-        return torch.cat([x, torch.zeros(sh, dtype=x.dtype, device=x.device)], dim=1)
-
-    Q = _pad_t(q_h).view(B, N_c, C, H_v, K).permute(0, 3, 1, 2, 4).contiguous()
-    Km = _pad_t(k_h).view(B, N_c, C, H_v, K).permute(0, 3, 1, 2, 4).contiguous()
-    Vm = _pad_t(vf).view(B, N_c, C, H_v, V).permute(0, 3, 1, 2, 4).contiguous()
-    G = _pad_t(gf).view(B, N_c, C, H_v).permute(0, 3, 1, 2).contiguous()
-    Beta = _pad_t(bf).view(B, N_c, C, H_v).permute(0, 3, 1, 2).contiguous()
-
-    Gamma = torch.cumsum(G, dim=-1)
-    exp_Gamma = torch.exp(Gamma)
-    Gamma_last = Gamma[..., -1:]
-    exp_last = torch.exp(Gamma_last)
-    exp_last_minus_G = torch.exp(Gamma_last - Gamma)
-
-    idx = torch.arange(C, device=Q.device)
-    mask_ge = idx[:, None] >= idx[None, :]
-    mask_gt = idx[:, None] > idx[None, :]
-    diff_G = Gamma.unsqueeze(-1) - Gamma.unsqueeze(-2)
-    M = torch.where(mask_ge, torch.exp(torch.where(mask_ge, diff_G, torch.zeros_like(diff_G))), torch.zeros_like(diff_G))
-    M_gt = torch.where(mask_gt, M, torch.zeros_like(M))
+    Q = _pad_and_chunk_bthd(q_h, pad, B, N_c, C, H_v, K)
+    Km = _pad_and_chunk_bthd(k_h, pad, B, N_c, C, H_v, K)
+    Vm = _pad_and_chunk_bthd(vf, pad, B, N_c, C, H_v, V)
+    Beta = _pad_and_chunk_bthd(bf, pad, B, N_c, C, H_v)
+    _G, exp_Gamma, exp_last, exp_last_minus_G, _mask_ge, _mask_gt, M, M_gt = _build_chunk_decay_factors(
+        gf, pad, B, N_c, C, H_v
+    )
 
     KK = _mm_tc(Km, Km.transpose(-1, -2), compute_precision)
     A = M_gt * (Beta.unsqueeze(-1) * KK)
@@ -1211,46 +1311,47 @@ def gdn_wy_parallel_backward(
     q_h = (q_norm * q_scale).repeat_interleave(gva_rep, dim=2)
     k_h = k_norm.repeat_interleave(gva_rep, dim=2)
 
-    def _pad_t(x: torch.Tensor) -> torch.Tensor:
-        if pad == 0:
-            return x
-        sh = list(x.shape)
-        sh[1] = pad
-        return torch.cat([x, torch.zeros(sh, dtype=x.dtype, device=x.device)], dim=1)
-
-    Q = _pad_t(q_h).view(B, N_c, C, H_v, K).permute(0, 3, 1, 2, 4).contiguous()
-    Km = _pad_t(k_h).view(B, N_c, C, H_v, K).permute(0, 3, 1, 2, 4).contiguous()
-    Vm = _pad_t(vf).view(B, N_c, C, H_v, V).permute(0, 3, 1, 2, 4).contiguous()
-    G = _pad_t(gf).view(B, N_c, C, H_v).permute(0, 3, 1, 2).contiguous()
-    Beta = _pad_t(bf).view(B, N_c, C, H_v).permute(0, 3, 1, 2).contiguous()
-    dO = _pad_t(dOf).view(B, N_c, C, H_v, V).permute(0, 3, 1, 2, 4).contiguous()
+    Q = _pad_and_chunk_bthd(q_h, pad, B, N_c, C, H_v, K)
+    Km = _pad_and_chunk_bthd(k_h, pad, B, N_c, C, H_v, K)
+    Vm = _pad_and_chunk_bthd(vf, pad, B, N_c, C, H_v, V)
+    Beta = _pad_and_chunk_bthd(bf, pad, B, N_c, C, H_v)
+    dO = _pad_and_chunk_bthd(dOf, pad, B, N_c, C, H_v, V)
     S_all = chunk_states.to(torch.float32).permute(0, 2, 1, 3, 4).contiguous()
 
-    Gamma = torch.cumsum(G, dim=-1)
-    exp_Gamma = torch.exp(Gamma)
-    Gamma_last = Gamma[..., -1:]
-    exp_last = torch.exp(Gamma_last)
-    exp_last_minus_G = torch.exp(Gamma_last - Gamma)
+    _G, exp_Gamma, exp_last, exp_last_minus_G, mask_ge, mask_gt, M, M_gt = _build_chunk_decay_factors(
+        gf, pad, B, N_c, C, H_v
+    )
 
-    idx = torch.arange(C, device=Q.device)
-    mask_ge = idx[:, None] >= idx[None, :]
-    mask_gt = idx[:, None] > idx[None, :]
-    diff_G = Gamma.unsqueeze(-1) - Gamma.unsqueeze(-2)
-    M = torch.where(mask_ge, torch.exp(torch.where(mask_ge, diff_G, torch.zeros_like(diff_G))), torch.zeros_like(diff_G))
-    M_gt = torch.where(mask_gt, M, torch.zeros_like(M))
+    use_bf16 = bwd_precision == "bf16" and Q.is_cuda
+    Q_m = Q.to(torch.bfloat16) if use_bf16 else Q
+    Km_m = Km.to(torch.bfloat16) if use_bf16 else Km
+    S_m = S_all.to(torch.bfloat16) if use_bf16 else S_all
+    dO_m = dO.to(torch.bfloat16) if use_bf16 else dO
 
     # Parallel WY basis across all B * H_v * N_c chunks simultaneously
-    KK = _mm_tc(Km, Km.transpose(-1, -2), bwd_precision)
+    if use_bf16:
+        KK = torch.matmul(Km_m, Km_m.transpose(-1, -2)).to(torch.float32)
+    else:
+        KK = _mm_tc(Km, Km.transpose(-1, -2), bwd_precision)
     A = M_gt * (Beta.unsqueeze(-1) * KK)
     T_mat = _solve_unit_tril_chunk(A)
+    T_m = T_mat.to(torch.bfloat16) if use_bf16 else T_mat
 
-    W = _mm_tc(T_mat, (Beta * exp_Gamma).unsqueeze(-1) * Km, bwd_precision).contiguous()
-    U = _mm_tc(T_mat, Beta.unsqueeze(-1) * Vm, bwd_precision)
-    Delta = U - _mm_tc(W, S_all, bwd_precision)
+    if use_bf16:
+        W = torch.matmul(T_m, ((Beta * exp_Gamma).unsqueeze(-1) * Km).to(torch.bfloat16)).to(torch.float32).contiguous()
+        U = torch.matmul(T_m, (Beta.unsqueeze(-1) * Vm).to(torch.bfloat16)).to(torch.float32)
+        W_in = W.to(torch.bfloat16).contiguous()
+        Delta = U - torch.matmul(W_in, S_m).to(torch.float32)
+        P = (M * torch.matmul(Q_m, Km_m.transpose(-1, -2)).to(torch.float32)).contiguous()
+    else:
+        W = _mm_tc(T_mat, (Beta * exp_Gamma).unsqueeze(-1) * Km, bwd_precision).contiguous()
+        U = _mm_tc(T_mat, Beta.unsqueeze(-1) * Vm, bwd_precision)
+        W_in = W
+        Delta = U - _mm_tc(W, S_all, bwd_precision)
+        P = (M * _mm_tc(Q, Km.transpose(-1, -2), bwd_precision)).contiguous()
 
     Q_dec = (exp_Gamma.unsqueeze(-1) * Q).contiguous()
     K_dec = (exp_last_minus_G.unsqueeze(-1) * Km).contiguous()
-    P = (M * _mm_tc(Q, Km.transpose(-1, -2), bwd_precision)).contiguous()
 
     # Stage B1: reverse chunk-state scan (fused Triton on CUDA, PyTorch loop on CPU)
     if Q.is_cuda and HAS_TRITON and C in (16, 32, 64):
@@ -1270,13 +1371,12 @@ def gdn_wy_parallel_backward(
         use_bf16_tc = bwd_precision == "bf16"
         if use_bf16_tc:
             P_in = P.to(torch.bfloat16).contiguous()
-            dO_in = dO.to(torch.bfloat16).contiguous()
+            dO_in = dO_m.contiguous()
             Kdec_in = K_dec.to(torch.bfloat16).contiguous()
             Qdec_in = Q_dec.to(torch.bfloat16).contiguous()
-            W_in = W.to(torch.bfloat16).contiguous()
             n_stages = 2
         else:
-            P_in, dO_in, Kdec_in, Qdec_in, W_in = P, dO, K_dec, Q_dec, W
+            P_in, dO_in, Kdec_in, Qdec_in = P, dO, K_dec, Q_dec
             n_stages = 1
         _gdn_wy_bwd_state_scan_kernel[(BH, grid_v)](
             P_in, dO_in, Kdec_in, Qdec_in, W_in, exp_last.squeeze(-1).contiguous(),
@@ -1311,89 +1411,53 @@ def gdn_wy_parallel_backward(
         dS_init = dS_cur
 
     # Stage B2: 100% chunk-parallel Tensor-Core batched matmuls (zero cross-chunk dependency)
-    if bwd_precision == "bf16" and Q.is_cuda:
-        Q_bf = Q.to(torch.bfloat16)
-        Km_bf = Km.to(torch.bfloat16)
-        dO_bf = dO.to(torch.bfloat16)
-        S_bf = S_all.to(torch.bfloat16)
-        Delta_bf = Delta.to(torch.bfloat16)
-        dSn_bf = dS_next_all.to(torch.bfloat16)
-        T_bf = T_mat.to(torch.bfloat16)
-        dDel_bf = dDelta_all.to(torch.bfloat16)
+    Delta_m = Delta.to(torch.bfloat16) if use_bf16 else Delta
+    dSn_m = dS_next_all.to(torch.bfloat16) if use_bf16 else dS_next_all
+    dDel_m = dDelta_all.to(torch.bfloat16) if use_bf16 else dDelta_all
 
-        dQ_dec = torch.matmul(dO_bf, S_bf.transpose(-1, -2)).to(torch.float32)
-        dP = torch.where(
-            mask_ge, torch.matmul(dO_bf, Delta_bf.transpose(-1, -2)).to(torch.float32), torch.zeros_like(P)
-        )
-        dQK_bf = (M * dP).to(torch.bfloat16)
-        dQ = exp_Gamma.unsqueeze(-1) * dQ_dec + torch.matmul(dQK_bf, Km_bf).to(torch.float32)
-        dK = torch.matmul(dQK_bf.transpose(-1, -2), Q_bf).to(torch.float32)
+    def _b2_mm(lhs: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
+        if use_bf16:
+            return torch.matmul(lhs, rhs).to(torch.float32)
+        return _mm_tc(lhs, rhs, bwd_precision)
 
-        G_P = P * dP
-        dGamma = (dQ_dec * Q_dec).sum(dim=-1) + G_P.sum(dim=-1) - G_P.sum(dim=-2)
+    def _b2_cast(t: torch.Tensor) -> torch.Tensor:
+        return t.to(torch.bfloat16) if use_bf16 else t
 
-        dK_dec = torch.matmul(Delta_bf, dSn_bf.transpose(-1, -2)).to(torch.float32)
-        dK = dK + exp_last_minus_G.unsqueeze(-1) * dK_dec
-        kd_dot = (dK_dec * K_dec).sum(dim=-1)
-        dGamma = dGamma - kd_dot
-        dGamma_last = (exp_last.squeeze(-1) * (dS_next_all * S_all).sum(dim=(-1, -2))) + kd_dot.sum(dim=-1)
-        dGamma[..., -1] = dGamma[..., -1] + dGamma_last
+    dQ_dec = _b2_mm(dO_m, S_m.transpose(-1, -2))
+    dP = torch.where(mask_ge, _b2_mm(dO_m, Delta_m.transpose(-1, -2)), 0.0)
+    dQK_m = _b2_cast(M * dP)
+    dQ = exp_Gamma.unsqueeze(-1) * dQ_dec + _b2_mm(dQK_m, Km_m)
+    dK = _b2_mm(dQK_m.transpose(-1, -2), Q_m)
 
-        Z = torch.matmul(T_bf.transpose(-1, -2), dDel_bf).to(torch.float32)
-        Z_bf = Z.to(torch.bfloat16)
-        KS = torch.matmul(Km_bf, S_bf).to(torch.float32)
-        V_hat = Vm - exp_Gamma.unsqueeze(-1) * KS
-        dV = Beta.unsqueeze(-1) * Z
-        dBeta = (Z * V_hat).sum(dim=-1)
+    G_P = P * dP
+    dGamma = (dQ_dec * Q_dec).sum(dim=-1) + G_P.sum(dim=-1) - G_P.sum(dim=-2)
 
-        E_c = -(Beta * exp_Gamma).unsqueeze(-1) * Z
-        dK = dK + torch.matmul(E_c.to(torch.bfloat16), S_bf.transpose(-1, -2)).to(torch.float32)
-        dGamma = dGamma + (E_c * KS).sum(dim=-1)
+    dK_dec = _b2_mm(Delta_m, dSn_m.transpose(-1, -2))
+    dK = dK + exp_last_minus_G.unsqueeze(-1) * dK_dec
+    kd_dot = (dK_dec * K_dec).sum(dim=-1)
+    dGamma = dGamma - kd_dot
+    dGamma_last = (exp_last.squeeze(-1) * (dS_next_all * S_all).sum(dim=(-1, -2))) + kd_dot.sum(dim=-1)
+    dGamma[..., -1] = dGamma[..., -1] + dGamma_last
 
-        dA = torch.where(
-            mask_gt, -torch.matmul(Z_bf, Delta_bf.transpose(-1, -2)).to(torch.float32), torch.zeros_like(A)
-        )
-        dBeta = dBeta + (dA * M_gt * KK).sum(dim=-1)
-        G_A = dA * A
-        dGamma = dGamma + G_A.sum(dim=-1) - G_A.sum(dim=-2)
+    # Adjoint through unit-triangular system (I + A) Delta = R
+    Z = _b2_mm(T_m.transpose(-1, -2), dDel_m)
+    Z_m = _b2_cast(Z)
+    KS = _b2_mm(Km_m, S_m)
+    V_hat = Vm - exp_Gamma.unsqueeze(-1) * KS
+    dV = Beta.unsqueeze(-1) * Z
+    dBeta = (Z * V_hat).sum(dim=-1)
 
-        B_A = dA * Beta.unsqueeze(-1) * M_gt
-        dK = dK + torch.matmul((B_A + B_A.transpose(-1, -2)).to(torch.bfloat16), Km_bf).to(torch.float32)
-    else:
-        dQ_dec = _mm_tc(dO, S_all.transpose(-1, -2), bwd_precision)
-        dP = torch.where(mask_ge, _mm_tc(dO, Delta.transpose(-1, -2), bwd_precision), torch.zeros_like(P))
-        dQK = M * dP
-        dQ = exp_Gamma.unsqueeze(-1) * dQ_dec + _mm_tc(dQK, Km, bwd_precision)
-        dK = _mm_tc(dQK.transpose(-1, -2), Q, bwd_precision)
+    E_c = -(Beta * exp_Gamma).unsqueeze(-1) * Z
+    dK = dK + _b2_mm(_b2_cast(E_c), S_m.transpose(-1, -2))
+    dGamma = dGamma + (E_c * KS).sum(dim=-1)
 
-        G_P = P * dP
-        dGamma = (dQ_dec * Q_dec).sum(dim=-1) + G_P.sum(dim=-1) - G_P.sum(dim=-2)
+    dA = torch.where(mask_gt, -_b2_mm(Z_m, Delta_m.transpose(-1, -2)), 0.0)
+    dBeta = dBeta + (dA * M_gt * KK).sum(dim=-1)
+    G_A = dA * A
+    dGamma = dGamma + G_A.sum(dim=-1) - G_A.sum(dim=-2)
 
-        dK_dec = _mm_tc(Delta, dS_next_all.transpose(-1, -2), bwd_precision)
-        dK = dK + exp_last_minus_G.unsqueeze(-1) * dK_dec
-        kd_dot = (dK_dec * K_dec).sum(dim=-1)
-        dGamma = dGamma - kd_dot
-        dGamma_last = (exp_last.squeeze(-1) * (dS_next_all * S_all).sum(dim=(-1, -2))) + kd_dot.sum(dim=-1)
-        dGamma[..., -1] = dGamma[..., -1] + dGamma_last
-
-        # Adjoint through unit-triangular system (I + A) Delta = R
-        Z = _mm_tc(T_mat.transpose(-1, -2), dDelta_all, bwd_precision)
-        KS = _mm_tc(Km, S_all, bwd_precision)
-        V_hat = Vm - exp_Gamma.unsqueeze(-1) * KS
-        dV = Beta.unsqueeze(-1) * Z
-        dBeta = (Z * V_hat).sum(dim=-1)
-
-        E_c = -(Beta * exp_Gamma).unsqueeze(-1) * Z
-        dK = dK + _mm_tc(E_c, S_all.transpose(-1, -2), bwd_precision)
-        dGamma = dGamma + (E_c * KS).sum(dim=-1)
-
-        dA = torch.where(mask_gt, -_mm_tc(Z, Delta.transpose(-1, -2), bwd_precision), torch.zeros_like(A))
-        dBeta = dBeta + (dA * M_gt * KK).sum(dim=-1)
-        G_A = dA * A
-        dGamma = dGamma + G_A.sum(dim=-1) - G_A.sum(dim=-2)
-
-        B_A = dA * Beta.unsqueeze(-1) * M_gt
-        dK = dK + _mm_tc(B_A + B_A.transpose(-1, -2), Km, bwd_precision)
+    B_A = dA * Beta.unsqueeze(-1) * M_gt
+    dK = dK + _b2_mm(_b2_cast(B_A + B_A.transpose(-1, -2)), Km_m)
 
     dG = torch.flip(torch.cumsum(torch.flip(dGamma, dims=[-1]), dim=-1), dims=[-1])
 
@@ -1577,6 +1641,20 @@ def asymmetric_gated_deltanet(
     bwd_precision: Literal["bf16", "tf32", "fp32"] = "bf16",
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Differentiable Class III + Class IV GatedDeltaNet (`KL = 0.0` fwd + WY Tensor-Core bwd)."""
+    if not torch.is_grad_enabled() or not any(
+        t is not None and t.requires_grad for t in (query, key, value, g, beta, initial_state)
+    ):
+        out, final_state = batch_invariant_gated_deltanet(
+            query,
+            key,
+            value,
+            g,
+            beta,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        )
+        return out, final_state
     out, final_state = AsymmetricGatedDeltaNetFn.apply(
         query, key, value, g, beta,
         initial_state, output_final_state, use_qk_l2norm_in_kernel, chunk_size, bwd_precision,
@@ -1753,27 +1831,11 @@ def canonical_mamba2_ssd_chunk_snap(
     has_init = 1 if initial_state is not None else 0
     save_final = 1 if output_final_state else 0
     save_chunks_i = 1 if (save_chunk_states and T > 0) else 0
-
-    if initial_state is not None:
-        init_c = initial_state.to(torch.float32).contiguous()
-        ib, ih, ik, iv = init_c.stride()
-    else:
-        init_c = _get_dummy_f32(dev_idx, dev, capturing)
-        ib, ih, ik, iv = H_v * K * V, K * V, V, 1
-
-    if output_final_state:
-        final_c = torch.empty((B, H_v, K, V), device=dev, dtype=torch.float32)
-        fb, fh, fk, fv = final_c.stride()
-    else:
-        final_c = _get_dummy_f32(dev_idx, dev, capturing)
-        fb, fh, fk, fv = H_v * K * V, K * V, V, 1
-
-    if save_chunks_i:
-        chunk_c = torch.empty((B, n_chunks, H_v, K, V), device=dev, dtype=torch.float32)
-        cb, cc, ch, ck, cv = chunk_c.stride()
-    else:
-        chunk_c = _get_dummy_f32(dev_idx, dev, capturing)
-        cb, cc, ch, ck, cv = max(n_chunks, 1) * H_v * K * V, H_v * K * V, K * V, V, 1
+    init_c, (ib, ih, ik, iv), final_c, (fb, fh, fk, fv), chunk_c, (cb, cc, ch, ck, cv) = (
+        _prepare_chunk_snap_buffers(
+            dev_idx, dev, capturing, B, n_chunks, H_v, K, V, initial_state, output_final_state, save_chunks_i
+        )
+    )
 
     out = torch.empty((B, T, H_v, V), device=dev, dtype=q_c.dtype)
     block_k = _next_pow2(K, min_val=16)
@@ -1782,17 +1844,38 @@ def canonical_mamba2_ssd_chunk_snap(
     if B > 0 and H_v > 0 and V > 0:
         g0 = B * H_v
         g1 = (V + block_v - 1) // block_v
-        _canonical_mamba2_ssd_chunk_snap_kernel[(g0, g1)](
+        stream_id = _get_raw_stream(dev_idx)
+        aligned = (
+            (
+                q_c.data_ptr() | k_c.data_ptr() | v_c.data_ptr() | g_c.data_ptr() | d_c.data_ptr()
+                | init_c.data_ptr() | final_c.data_ptr() | chunk_c.data_ptr() | out.data_ptr()
+            )
+            & 15
+        ) == 0
+        ck_key = (
+            "ssd_snap", dev_idx, q_c.dtype, k_c.dtype, v_c.dtype, g_c.dtype,
+            H_k, H_v, K, V, has_d, chunk_size, block_k, block_v,
+        )
+        args = (
             q_c, k_c, v_c, g_c, d_c, init_c, final_c, chunk_c, out,
             B, T, H_k, H_v, K, V, has_init, save_final, save_chunks_i,
             *q_c.stride(), *k_c.stride(), *v_c.stride(), *g_c.stride(),
             ib, ih, ik, iv, fb, fh, fk, fv, cb, cc, ch, ck, cv, *out.stride(),
-            HAS_D=has_d,
-            CHUNK_SIZE=chunk_size,
-            BLOCK_K=block_k,
-            BLOCK_V=block_v,
-            num_warps=4,
+            has_d, chunk_size, block_k, block_v,
         )
+        if not _try_fast_launch(_GEN_CK_CACHE, ck_key, g0, g1, 1, stream_id, aligned, args):
+            ck_obj = _canonical_mamba2_ssd_chunk_snap_kernel[(g0, g1)](
+                q_c, k_c, v_c, g_c, d_c, init_c, final_c, chunk_c, out,
+                B, T, H_k, H_v, K, V, has_init, save_final, save_chunks_i,
+                *q_c.stride(), *k_c.stride(), *v_c.stride(), *g_c.stride(),
+                ib, ih, ik, iv, fb, fh, fk, fv, cb, cc, ch, ck, cv, *out.stride(),
+                HAS_D=has_d,
+                CHUNK_SIZE=chunk_size,
+                BLOCK_K=block_k,
+                BLOCK_V=block_v,
+                num_warps=4,
+            )
+            _cache_fast_launcher(_GEN_CK_CACHE, ck_key, ck_obj, capturing, aligned=aligned)
 
     return out, (final_c if output_final_state else None), (chunk_c if save_chunks_i else None)
 
@@ -1824,34 +1907,34 @@ def mamba2_ssd_parallel_backward(
     gf = g.float()
     dOf = grad_out.float()
 
-    def _pad_t(x: torch.Tensor) -> torch.Tensor:
-        if pad == 0:
-            return x
-        sh = list(x.shape)
-        sh[1] = pad
-        return torch.cat([x, torch.zeros(sh, dtype=x.dtype, device=x.device)], dim=1)
-
-    Q = _pad_t(q_h).view(B, N_c, C, H_v, K).permute(0, 3, 1, 2, 4).contiguous()
-    Km = _pad_t(k_h).view(B, N_c, C, H_v, K).permute(0, 3, 1, 2, 4).contiguous()
-    Vm = _pad_t(vf).view(B, N_c, C, H_v, V).permute(0, 3, 1, 2, 4).contiguous()
-    G = _pad_t(gf).view(B, N_c, C, H_v).permute(0, 3, 1, 2).contiguous()
-    dO = _pad_t(dOf).view(B, N_c, C, H_v, V).permute(0, 3, 1, 2, 4).contiguous()
+    Q = _pad_and_chunk_bthd(q_h, pad, B, N_c, C, H_v, K)
+    Km = _pad_and_chunk_bthd(k_h, pad, B, N_c, C, H_v, K)
+    Vm = _pad_and_chunk_bthd(vf, pad, B, N_c, C, H_v, V)
+    dO = _pad_and_chunk_bthd(dOf, pad, B, N_c, C, H_v, V)
     S_all = chunk_states.to(torch.float32).permute(0, 2, 1, 3, 4).contiguous()
 
-    Gamma = torch.cumsum(G, dim=-1)
-    exp_Gamma = torch.exp(Gamma)
-    Gamma_last = Gamma[..., -1:]
-    exp_last = torch.exp(Gamma_last)
-    exp_last_minus_G = torch.exp(Gamma_last - Gamma)
+    _G, exp_Gamma, exp_last, exp_last_minus_G, mask_ge, _mask_gt, M, _M_gt = _build_chunk_decay_factors(
+        gf, pad, B, N_c, C, H_v
+    )
 
-    idx = torch.arange(C, device=Q.device)
-    mask_ge = idx[:, None] >= idx[None, :]
-    diff_G = Gamma.unsqueeze(-1) - Gamma.unsqueeze(-2)
-    M = torch.where(mask_ge, torch.exp(torch.where(mask_ge, diff_G, torch.zeros_like(diff_G))), torch.zeros_like(diff_G))
+    use_bf16 = bwd_precision == "bf16" and Q.is_cuda
+    Q_m = Q.to(torch.bfloat16) if use_bf16 else Q
+    Km_m = Km.to(torch.bfloat16) if use_bf16 else Km
+    Vm_m = Vm.to(torch.bfloat16) if use_bf16 else Vm
+    dO_m = dO.to(torch.bfloat16) if use_bf16 else dO
+    S_m = S_all.to(torch.bfloat16) if use_bf16 else S_all
+
+    def _ssd_mm(lhs: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
+        if use_bf16:
+            return torch.matmul(lhs, rhs).to(torch.float32)
+        return _mm_tc(lhs, rhs, bwd_precision)
+
+    def _ssd_cast(t: torch.Tensor) -> torch.Tensor:
+        return t.to(torch.bfloat16) if use_bf16 else t
 
     Q_dec = (exp_Gamma.unsqueeze(-1) * Q).contiguous()
     K_dec = (exp_last_minus_G.unsqueeze(-1) * Km).contiguous()
-    P = M * _mm_tc(Q, Km.transpose(-1, -2), bwd_precision)
+    P = M * _ssd_mm(Q_m, Km_m.transpose(-1, -2))
 
     if Q.is_cuda and HAS_TRITON and C in (16, 32, 64):
         BH = B * H_v
@@ -1867,7 +1950,7 @@ def mamba2_ssd_parallel_backward(
         block_v = 32 if V >= 32 else _next_pow2(V, min_val=16)
         grid_v = (V + block_v - 1) // block_v
         use_bf16_tc = bwd_precision == "bf16"
-        dO_in = dO.to(torch.bfloat16).contiguous() if use_bf16_tc else dO
+        dO_in = dO_m.contiguous() if use_bf16_tc else dO
         Qdec_in = Q_dec.to(torch.bfloat16).contiguous() if use_bf16_tc else Q_dec
         _ssd_bwd_state_scan_kernel[(BH, grid_v)](
             dO_in, Qdec_in, exp_last.squeeze(-1).contiguous(),
@@ -1894,12 +1977,13 @@ def mamba2_ssd_parallel_backward(
             )
         dS_init = dS_cur
 
-    dQ_dec = _mm_tc(dO, S_all.transpose(-1, -2), bwd_precision)
-    dP = torch.where(mask_ge, _mm_tc(dO, Vm.transpose(-1, -2), bwd_precision), torch.zeros_like(P))
-    dQK = M * dP
-    dQ = exp_Gamma.unsqueeze(-1) * dQ_dec + _mm_tc(dQK, Km, bwd_precision)
-    dK = _mm_tc(dQK.transpose(-1, -2), Q, bwd_precision)
-    dV = _mm_tc(P.transpose(-1, -2), dO, bwd_precision) + _mm_tc(K_dec, dS_next_all, bwd_precision)
+    dSn_m = _ssd_cast(dS_next_all)
+    dQ_dec = _ssd_mm(dO_m, S_m.transpose(-1, -2))
+    dP = torch.where(mask_ge, _ssd_mm(dO_m, Vm_m.transpose(-1, -2)), 0.0)
+    dQK_m = _ssd_cast(M * dP)
+    dQ = exp_Gamma.unsqueeze(-1) * dQ_dec + _ssd_mm(dQK_m, Km_m)
+    dK = _ssd_mm(dQK_m.transpose(-1, -2), Q_m)
+    dV = _ssd_mm(_ssd_cast(P.transpose(-1, -2)), dO_m) + _ssd_mm(_ssd_cast(K_dec), dSn_m)
     if D_skip is not None:
         dV = dV + D_skip.float()[None, :, None, None, None] * dO
         dD: torch.Tensor | None = (dO * Vm).sum(dim=(0, 2, 3, 4)).to(D_skip.dtype)
@@ -1908,7 +1992,7 @@ def mamba2_ssd_parallel_backward(
 
     G_P = P * dP
     dGamma = (dQ_dec * Q_dec).sum(dim=-1) + G_P.sum(dim=-1) - G_P.sum(dim=-2)
-    dK_dec = _mm_tc(Vm, dS_next_all.transpose(-1, -2), bwd_precision)
+    dK_dec = _ssd_mm(Vm_m, dSn_m.transpose(-1, -2))
     dK = dK + exp_last_minus_G.unsqueeze(-1) * dK_dec
     kd_dot = (dK_dec * K_dec).sum(dim=-1)
     dGamma = dGamma - kd_dot
@@ -1989,6 +2073,21 @@ def asymmetric_mamba2_ssd(
     bwd_precision: Literal["bf16", "tf32", "fp32"] = "bf16",
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Differentiable Class III + Class IV Mamba-2 SSD (`KL = 0.0` fwd + Tensor-Core chunked bwd)."""
+    if not torch.is_grad_enabled() or not any(
+        t is not None and t.requires_grad for t in (query, key, value, g, D_skip, initial_state)
+    ):
+        out, final_state, _ = canonical_mamba2_ssd_chunk_snap(
+            query,
+            key,
+            value,
+            g,
+            D_skip=D_skip,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            save_chunk_states=False,
+            chunk_size=chunk_size,
+        )
+        return out, final_state
     out, final_state = AsymmetricMamba2SSDFn.apply(
         query, key, value, g, D_skip, initial_state, output_final_state, chunk_size, bwd_precision,
     )
@@ -2066,6 +2165,62 @@ class DeterministicControlTape:
         self._replay_cursor += 1
         return self._seq_keys[idx]
 
+    def has_key(self, key: str) -> bool:
+        """Return True iff `key` is currently recorded in this tape."""
+        return key in self._entries
+
+    def store_int_tensor(
+        self,
+        key: str,
+        tensor: torch.Tensor,
+        *,
+        max_value: int,
+        kind: Literal["indices", "halt_steps"] = "indices",
+    ) -> torch.Tensor:
+        """Directly pack and store an integer tensor under `key` regardless of current `mode`."""
+        if max_value <= 255:
+            packed = tensor.detach().to(torch.uint8).contiguous()
+        elif max_value <= 65535:
+            packed = tensor.detach().to(torch.uint16).contiguous()
+        else:
+            packed = tensor.detach().to(torch.int32).contiguous()
+        self._entries[key] = _TapeEntry(
+            kind=kind,
+            payload=packed,
+            orig_shape=tuple(tensor.shape),
+            orig_dtype=tensor.dtype,
+            n_bytes=packed.numel() * packed.element_size(),
+        )
+        return tensor
+
+    def replay_int_tensor(
+        self,
+        key: str,
+        *,
+        device: torch.device,
+        dtype: torch.dtype = torch.int64,
+    ) -> torch.Tensor:
+        """Directly unpack and restore a stored integer tensor for `key`."""
+        entry = self._entries[key]
+        assert isinstance(entry.payload, torch.Tensor)
+        target_dtype = entry.orig_dtype or dtype
+        return entry.payload.to(device=device, dtype=target_dtype).view(entry.orig_shape)
+
+    def _record_or_replay_int_tensor(
+        self,
+        tensor: torch.Tensor,
+        *,
+        max_value: int,
+        kind: Literal["indices", "halt_steps"],
+        key: str | None = None,
+    ) -> torch.Tensor:
+        if self._mode == "off":
+            return tensor
+        k = self._resolve_key(key, kind)
+        if self._mode == "record":
+            return self.store_int_tensor(k, tensor, max_value=max_value, kind=kind)
+        return self.replay_int_tensor(k, device=tensor.device, dtype=tensor.dtype)
+
     def record_or_replay_indices(
         self,
         indices: torch.Tensor,
@@ -2074,28 +2229,7 @@ class DeterministicControlTape:
         key: str | None = None,
     ) -> torch.Tensor:
         """Pack integer indices (`uint8` if `max_value <= 255`, `uint16` if `<= 65535`, else `int32`)."""
-        if self._mode == "off":
-            return indices
-        k = self._resolve_key(key, "indices")
-        if self._mode == "record":
-            if max_value <= 255:
-                packed = indices.detach().to(torch.uint8).contiguous()
-            elif max_value <= 65535:
-                packed = indices.detach().to(torch.uint16).contiguous()
-            else:
-                packed = indices.detach().to(torch.int32).contiguous()
-            self._entries[k] = _TapeEntry(
-                kind="indices",
-                payload=packed,
-                orig_shape=tuple(indices.shape),
-                orig_dtype=indices.dtype,
-                n_bytes=packed.numel() * packed.element_size(),
-            )
-            return indices
-        entry = self._entries[k]
-        assert isinstance(entry.payload, torch.Tensor)
-        target_dtype = entry.orig_dtype or indices.dtype
-        return entry.payload.to(device=indices.device, dtype=target_dtype).view(entry.orig_shape)
+        return self._record_or_replay_int_tensor(indices, max_value=max_value, kind="indices", key=key)
 
     def record_or_replay_halt_steps(
         self,
@@ -2104,22 +2238,7 @@ class DeterministicControlTape:
         key: str | None = None,
     ) -> torch.Tensor:
         """Pack per-token loop halt steps in `uint8` (`1 B/tok`, supports up to 255 loops)."""
-        if self._mode == "off":
-            return steps
-        k = self._resolve_key(key, "halt_steps")
-        if self._mode == "record":
-            packed = steps.detach().to(torch.uint8).contiguous()
-            self._entries[k] = _TapeEntry(
-                kind="halt_steps",
-                payload=packed,
-                orig_shape=tuple(steps.shape),
-                orig_dtype=steps.dtype,
-                n_bytes=packed.numel() * packed.element_size(),
-            )
-            return steps
-        entry = self._entries[k]
-        assert isinstance(entry.payload, torch.Tensor)
-        return entry.payload.to(device=steps.device, dtype=entry.orig_dtype or steps.dtype).view(entry.orig_shape)
+        return self._record_or_replay_int_tensor(steps, max_value=255, kind="halt_steps", key=key)
 
     def record_or_replay_bool_mask(
         self,
@@ -2138,7 +2257,7 @@ class DeterministicControlTape:
             if pad_bits:
                 flat = torch.cat([flat, torch.zeros((pad_bits,), dtype=torch.bool, device=flat.device)])
             bits_u8 = flat.view(-1, 8).to(torch.uint8)
-            shifts = torch.arange(8, device=flat.device, dtype=torch.uint8)
+            shifts = _get_bool_shifts(flat.device)
             packed = (bits_u8 << shifts).sum(dim=-1, dtype=torch.uint8).contiguous()
             self._entries[k] = _TapeEntry(
                 kind="bool_mask",
@@ -2151,7 +2270,7 @@ class DeterministicControlTape:
         entry = self._entries[k]
         assert isinstance(entry.payload, torch.Tensor)
         packed = entry.payload.to(device=mask.device)
-        shifts = torch.arange(8, device=mask.device, dtype=torch.uint8)
+        shifts = _get_bool_shifts(mask.device)
         unpacked = ((packed.unsqueeze(-1) >> shifts) & 1).to(torch.bool).reshape(-1)
         n_elem = math.prod(entry.orig_shape) if entry.orig_shape else 1
         return unpacked[:n_elem].view(entry.orig_shape)
@@ -2206,11 +2325,9 @@ class _AsymmetricCheckpointFn(torch.autograd.Function):
         *tensors: torch.Tensor,
     ) -> torch.Tensor:
         inputs = tensors[:n_inputs]
-        params = tensors[n_inputs:]
         ctx.recompute_fn = recompute_fn
         ctx.tape = tape
         ctx.n_inputs = n_inputs
-        ctx.n_params = len(params)
         ctx.save_for_backward(*tensors)
 
         with torch.no_grad(), tape.recording():
@@ -2317,8 +2434,7 @@ class AsymmetricMoEBlock(nn.Module):
     ) -> torch.Tensor:
         # Unconstrained stock Tensor-Core recompute (cuBLAS linear + stock SwiGLU)
         T, D = x.shape
-        x_f = x.float()
-        x_norm = (x_f * torch.rsqrt((x_f * x_f).mean(dim=-1, keepdim=True) + 1e-6) * self.norm_w.float()).to(x.dtype)
+        x_norm = _stock_rmsnorm(x, self.norm_w)
         logits = F.linear(x_norm, self.router_w).float()
         if perturbation_eps > 0.0:
             # Deterministic synthetic 1-ULP recompute drift (models H100/B200 cuBLAS vs canonical drift on CPU/GPU)
@@ -2326,10 +2442,7 @@ class AsymmetricMoEBlock(nn.Module):
 
         if tape is not None and tape.mode == "replay":
             # Replay primal discrete expert IDs while keeping differentiable router logits connected!
-            dummy = torch.empty((T, self.top_k), dtype=torch.int64, device=x.device)
-            canon_idx = tape.record_or_replay_indices(
-                dummy, max_value=self.num_experts - 1, key=f"L{self.layer_id}_moe_topk_idx"
-            )
+            canon_idx = tape.replay_int_tensor(f"L{self.layer_id}_moe_topk_idx", device=x.device)
             canon_vals = torch.gather(logits, 1, canon_idx)
         else:
             top_vals, top_idx = torch.topk(logits, self.top_k, dim=-1, sorted=True)
@@ -2447,16 +2560,14 @@ class AsymmetricSparseAttentionBlock(nn.Module):
             )
 
         # Causal block mask: token t can only select blocks b where b * block_size <= t
-        tok_blk = torch.arange(S, device=x.device) // self.block_size
+        q_pos_1d = torch.arange(S, device=x.device)
+        tok_blk = q_pos_1d // self.block_size
         blk_ids = torch.arange(n_blks, device=x.device)
         causal_blk = blk_ids[None, :] <= tok_blk[:, None]
         idx_scores = idx_scores.masked_fill(~causal_blk[None, :, :], -1e9)
 
         if tape is not None and tape.mode == "replay":
-            dummy = torch.empty((B, S, k_sel), dtype=torch.int64, device=x.device)
-            sel_blks = tape.record_or_replay_indices(
-                dummy, max_value=max(n_blks - 1, 1), key=f"L{self.layer_id}_sparse_idx_blks"
-            )
+            sel_blks = tape.replay_int_tensor(f"L{self.layer_id}_sparse_idx_blks", device=x.device)
         else:
             _, sel_blks = torch.topk(idx_scores, k_sel, dim=-1, sorted=True)
             sel_blks, _ = torch.sort(sel_blks, dim=-1)
@@ -2480,7 +2591,7 @@ class AsymmetricSparseAttentionBlock(nn.Module):
 
         # Build exact token-level causal mask inside gathered blocks
         kv_pos = sel_blks.unsqueeze(-1) * self.block_size + torch.arange(self.block_size, device=x.device)
-        q_pos = torch.arange(S, device=x.device)[None, :, None, None]
+        q_pos = q_pos_1d[None, :, None, None]
         tok_causal = kv_pos <= q_pos  # [B, S, k_sel, BS]
 
         if canonical:
@@ -2584,11 +2695,7 @@ class AsymmetricAdaptiveLoopBlock(nn.Module):
         ran = 0
         for p in range(n_loops):
             ran += 1
-            if canonical:
-                hn = batch_invariant_rmsnorm(h, self.norm_w, eps=1e-6)
-            else:
-                hf = h.float()
-                hn = (hf * torch.rsqrt((hf * hf).mean(dim=-1, keepdim=True) + 1e-6) * self.norm_w.float()).to(h.dtype)
+            hn = batch_invariant_rmsnorm(h, self.norm_w, eps=1e-6) if canonical else _stock_rmsnorm(h, self.norm_w)
 
             # Weight-tied core FFN step (dynamic subset of active tokens!)
             gate_logit = lin(hn, self.halt_w).float().squeeze(-1) + self.halt_b - 0.12 * p
@@ -2724,7 +2831,94 @@ def asymmetric_lora_linear(
     fuse_dgrad: bool = False,
 ) -> torch.Tensor:
     """Class IV Unmerged-Forward / Unconstrained-Backward LoRA linear projection."""
+    if not torch.is_grad_enabled() or not any(t.requires_grad for t in (x, weight, lora_a, lora_b)):
+        with torch.no_grad():
+            base = batch_invariant_linear(x, weight)
+            delta = batch_invariant_linear(batch_invariant_linear(x, lora_a), lora_b)
+            return (base.float() + delta.float() * float(scale)).to(x.dtype)
     return AsymmetricLoRALinearFn.apply(x, weight, lora_a, lora_b, scale, fuse_dgrad)
+
+
+class _AsymmetricLinearFn(torch.autograd.Function):
+    """
+    Fleet-invariant primal linear + unconstrained speed-of-light cuBLAS backward.
+
+    Preserves an identical 2-tensor `(x, weight)` `saved_tensors` signature across primal and
+    checkpoint recomputation so `torch.utils.checkpoint(..., use_reentrant=False)` never trips
+    shape/count metadata checks when recomputation uses unconstrained cuBLAS.
+    """
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None,
+        use_invariant_fwd: bool,
+    ) -> torch.Tensor:
+        with torch.no_grad():
+            out = batch_invariant_linear(x, weight, bias) if use_invariant_fwd else F.linear(x, weight, bias)
+        ctx.save_for_backward(x, weight)
+        ctx.has_bias = bias is not None
+        return out
+
+    @staticmethod
+    def backward(ctx: Any, grad_output: torch.Tensor):
+        x, weight = ctx.saved_tensors
+        grad_x = torch.matmul(grad_output, weight) if ctx.needs_input_grad[0] else None
+        if ctx.needs_input_grad[1]:
+            dy_2d = grad_output.reshape(-1, weight.shape[0])
+            x_2d = x.reshape(-1, weight.shape[1])
+            grad_w = torch.matmul(dy_2d.t(), x_2d)
+        else:
+            grad_w = None
+        if ctx.has_bias and ctx.needs_input_grad[2]:
+            grad_b = grad_output.reshape(-1, weight.shape[0]).float().sum(dim=0).to(grad_output.dtype)
+        else:
+            grad_b = None
+        return grad_x, grad_w, grad_b, None
+
+
+def asymmetric_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    *,
+    use_invariant_fwd: bool = True,
+) -> torch.Tensor:
+    """Linear layer with optional fleet-invariant primal forward and unconstrained cuBLAS backward."""
+    if not torch.is_grad_enabled() or not (
+        x.requires_grad or weight.requires_grad or (bias is not None and bias.requires_grad)
+    ):
+        return batch_invariant_linear(x, weight, bias) if use_invariant_fwd else F.linear(x, weight, bias)
+    return _AsymmetricLinearFn.apply(x, weight, bias, use_invariant_fwd)
+
+
+class _AsymmetricLogSoftmaxFn(torch.autograd.Function):
+    """Fleet-invariant primal `log_softmax` + unconstrained speed-of-light backward."""
+
+    @staticmethod
+    def forward(ctx: Any, x: torch.Tensor, dim: int) -> torch.Tensor:
+        with torch.no_grad():
+            out = batch_invariant_log_softmax(x, dim=dim)
+        ctx.save_for_backward(out)
+        ctx.dim = dim
+        return out
+
+    @staticmethod
+    def backward(ctx: Any, grad_output: torch.Tensor):
+        (log_probs,) = ctx.saved_tensors
+        dim = ctx.dim
+        probs = torch.exp(log_probs)
+        grad_in = grad_output - probs * grad_output.sum(dim=dim, keepdim=True)
+        return grad_in, None
+
+
+def asymmetric_log_softmax(x: torch.Tensor, dim: int = -1) -> torch.Tensor:
+    """Fleet-invariant primal `log_softmax` with unconstrained autograd backward (`KL = 0` RL logprobs)."""
+    if not torch.is_grad_enabled() or not x.requires_grad:
+        return batch_invariant_log_softmax(x, dim=dim)
+    return _AsymmetricLogSoftmaxFn.apply(x, dim)
 
 
 # ==============================================================================
@@ -2905,8 +3099,8 @@ def gpu_row_sha256(tensor: torch.Tensor) -> torch.Tensor:
 
 def row_digests_to_bytes(digests_i32: torch.Tensor) -> list[bytes]:
     """Convert `[N, 8]` `int32` SHA-256 words into standard 32-byte FIPS-180-4 digests."""
-    arr = digests_i32.detach().cpu().numpy().view(np.uint32)
-    return [struct.pack(">8I", *(int(x) for x in row)) for row in arr]
+    raw = digests_i32.detach().cpu().numpy().view(np.uint32).astype(">u4").tobytes()
+    return [raw[i : i + 32] for i in range(0, len(raw), 32)]
 
 
 def _merkle_hash_pair(left: bytes, right: bytes) -> bytes:
@@ -3044,12 +3238,9 @@ class OptimisticInferenceAuditor:
     @staticmethod
     def commit_trace(layer_outputs: Sequence[torch.Tensor]) -> tuple[MerkleCommitmentTree, list[torch.Tensor]]:
         """Commit a sequence of layer outputs `[h_0, h_1, ..., h_L]` (where `h_0` is input)."""
-        roots: list[bytes] = []
-        row_digs_all: list[torch.Tensor] = []
-        for h in layer_outputs:
-            root_b, rdig = compute_layer_commitment(h)
-            roots.append(root_b)
-            row_digs_all.append(rdig)
+        # Pipeline all GPU SHA-256 kernel launches across layers before transferring digests to host
+        row_digs_all = [gpu_tree_sha256_commit(h) for h in layer_outputs]
+        roots = [MerkleCommitmentTree.from_leaves(row_digests_to_bytes(rdig)).root for rdig in row_digs_all]
         return MerkleCommitmentTree.from_leaves(roots), row_digs_all
 
     @staticmethod
@@ -3175,6 +3366,8 @@ __all__ = [
     "OptimisticInferenceAuditor",
     "asymmetric_checkpoint",
     "asymmetric_gated_deltanet",
+    "asymmetric_linear",
+    "asymmetric_log_softmax",
     "asymmetric_lora_linear",
     "asymmetric_mamba2_ssd",
     "canonical_gated_deltanet_chunk_snap",

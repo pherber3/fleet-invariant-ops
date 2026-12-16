@@ -598,7 +598,52 @@ def tp_slab_butterfly_linear(
     return canonical_butterfly_fold_slabs(slabs, out_dtype=out_dtype, bias=bias)
 
 
-_tp_slab_bfly_gemm = tp_slab_butterfly_linear
+def _tp_slab_bfly_gemm(
+    a: torch.Tensor,
+    w_nk: torch.Tensor,
+    n_local_slabs: int,
+    out_dtype: torch.dtype | None = None,
+    bias: torch.Tensor | None = None,
+    block_k: int = CANONICAL_BK,
+) -> torch.Tensor:
+    """
+    Dispatch TP-invariant butterfly GEMMs to the Hopper/Blackwell Strahler CUDA
+    extension when available (0-ULP bitwise parity with ``tp_slab_butterfly_linear``),
+    keeping ``tp_slab_butterfly_linear`` itself on the explicit Triton/reference path.
+    """
+    eff_out = a.dtype if out_dtype is None else out_dtype
+    if (
+        a.is_cuda
+        and a.dtype == torch.bfloat16
+        and w_nk.dtype == torch.bfloat16
+        and eff_out in (torch.bfloat16, torch.float32)
+        and (bias is None or (bias.is_cuda and bias.dtype == torch.bfloat16))
+        and block_k == CANONICAL_BK
+        and n_local_slabs in (1, 2, 4, 8, 16)
+        and not (
+            torch.is_grad_enabled()
+            and (a.requires_grad or w_nk.requires_grad or (bias is not None and bias.requires_grad))
+        )
+    ):
+        from ..strahler_gemm import load_strahler_extension, strahler_butterfly_linear
+
+        if load_strahler_extension(a.device).get("available", False):
+            return strahler_butterfly_linear(
+                a,
+                w_nk,
+                n_local_slabs=n_local_slabs,
+                out_dtype=eff_out,
+                bias=bias,
+                block_k=block_k,
+            )
+    return tp_slab_butterfly_linear(
+        a,
+        w_nk,
+        n_local_slabs=n_local_slabs,
+        out_dtype=out_dtype,
+        bias=bias,
+        block_k=block_k,
+    )
 
 
 def _exact_slab_matmul_fp32(

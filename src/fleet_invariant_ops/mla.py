@@ -36,8 +36,21 @@ import torch
 import torch.nn.functional as F
 
 from ._prim_rn import HAS_TRITON, _next_pow2
-from .ops import batch_invariant_bmm, batch_invariant_linear
-from .reductions import batch_invariant_log_softmax
+from ._runtime_cache import (
+    PinnedHostOffloadPool,
+    get_dummy_f32,
+    get_q_pos_int32_slice,
+    get_stream_f32_workspace,
+    resolve_cuda_dev_idx,
+)
+from ._runtime_cache import bfly_row_sum_64 as _bfly_row_sum_64
+from .asymmetric_general import (
+    DeterministicControlTape,
+    asymmetric_linear,
+    asymmetric_log_softmax,
+)
+from .gemm import _get_dev_meta, _is_stream_capturing
+from .ops import batch_invariant_bmm
 
 if HAS_TRITON:
     import triton
@@ -52,17 +65,18 @@ if HAS_TRITON:
         _log_f32,
         _reduce_sum_axis1_rn,
     )
-    from .gemm import _get_dev_meta
 
 CANONICAL_MLA_PAGE_SIZE: int = 64
 CANONICAL_MLA_SPLIT_SIZE: int = 2048
 _IN_KERNEL_FOLD_THRESHOLD: int = 16
 _MAX_TREE_SPLITS: int = 64  # Up to 64 * 2048 = 131,072 KV tokens
 
-# Per-device cached scratchpads and offload streams (zero per-call mallocs on hot paths)
-_PERSISTENT_STACK_CACHE: dict[tuple[int, int, int, int, int], tuple[torch.Tensor, torch.Tensor]] = {}
-_SPLITKV_WS_CACHE: dict[tuple[int, int, int, int, int], tuple[torch.Tensor, torch.Tensor]] = {}
-_OFFLOAD_STREAM_CACHE: dict[int, tuple[torch.cuda.Stream, torch.cuda.Stream]] = {}
+# Stream-keyed grow-only scratchpads (no shape-keyed HBM leaks) + per-device SDPA backward caches
+_PERSISTENT_STACK_STREAM_WS: dict[tuple[int, int], torch.Tensor] = {}
+_SPLITKV_STREAM_WS: dict[tuple[int, int], torch.Tensor] = {}
+_SDPA_PHILOX_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+_SDPA_BWD_BACKEND_CACHE: dict[tuple[int, torch.dtype, int, int, bool], str] = {}
+_DEFAULT_MLA_OFFLOAD_POOL = PinnedHostOffloadPool()
 
 
 def _select_block_h(num_heads: int, d_c: int) -> int:
@@ -93,30 +107,20 @@ def _select_dc_chunking(d_c: int) -> tuple[int, int]:
     raise ValueError(f"Unsupported MLA latent dimension d_c={d_c} (max supported: 512)")
 
 
-def _get_offload_streams(dev_idx: int) -> tuple[torch.cuda.Stream, torch.cuda.Stream]:
-    pair = _OFFLOAD_STREAM_CACHE.get(dev_idx)
-    if pair is None:
-        with torch.cuda.device(dev_idx):
-            pair = (torch.cuda.Stream(), torch.cuda.Stream())
-        _OFFLOAD_STREAM_CACHE[dev_idx] = pair
-    return pair
-
-
 def _get_persistent_stack(
     dev: torch.device,
     num_ctas: int,
     max_levels: int,
     block_h: int,
     d_c_padded: int,
+    *,
+    capturing: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
-    key = (dev_idx, num_ctas, max_levels, block_h, d_c_padded)
-    hit = _PERSISTENT_STACK_CACHE.get(key)
-    if hit is not None:
-        return hit
-    stack_o = torch.empty((num_ctas, max_levels, block_h, d_c_padded), dtype=torch.float32, device=dev)
-    stack_lse = torch.empty((num_ctas, max_levels, block_h), dtype=torch.float32, device=dev)
-    _PERSISTENT_STACK_CACHE[key] = (stack_o, stack_lse)
+    n_o = num_ctas * max_levels * block_h * d_c_padded
+    n_l = num_ctas * max_levels * block_h
+    flat = get_stream_f32_workspace(_PERSISTENT_STACK_STREAM_WS, dev, n_o + n_l, capturing=capturing)
+    stack_o = flat[:n_o].view(num_ctas, max_levels, block_h, d_c_padded)
+    stack_lse = flat[n_o : n_o + n_l].view(num_ctas, max_levels, block_h)
     return stack_o, stack_lse
 
 
@@ -126,16 +130,28 @@ def _get_splitkv_workspace(
     n_splits: int,
     num_heads: int,
     d_c: int,
+    *,
+    capturing: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
-    key = (dev_idx, bs_q, n_splits, num_heads, d_c)
-    hit = _SPLITKV_WS_CACHE.get(key)
-    if hit is not None:
-        return hit
-    part_o = torch.empty((bs_q, n_splits, num_heads, d_c), dtype=torch.float32, device=dev)
-    part_lse = torch.empty((bs_q, n_splits, num_heads), dtype=torch.float32, device=dev)
-    _SPLITKV_WS_CACHE[key] = (part_o, part_lse)
+    n_o = bs_q * n_splits * num_heads * d_c
+    n_l = bs_q * n_splits * num_heads
+    flat = get_stream_f32_workspace(_SPLITKV_STREAM_WS, dev, n_o + n_l, capturing=capturing)
+    part_o = flat[:n_o].view(bs_q, n_splits, num_heads, d_c)
+    part_lse = flat[n_o : n_o + n_l].view(bs_q, n_splits, num_heads)
     return part_o, part_lse
+
+
+def _get_sdpa_philox(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    dev_idx = resolve_cuda_dev_idx(device)
+    cached = _SDPA_PHILOX_CACHE.get(dev_idx)
+    if cached is not None:
+        return cached
+    pair = (
+        torch.zeros((), dtype=torch.int64, device=device),
+        torch.zeros((), dtype=torch.int64, device=device),
+    )
+    _SDPA_PHILOX_CACHE[dev_idx] = pair
+    return pair
 
 
 # ==============================================================================
@@ -143,34 +159,6 @@ def _get_splitkv_workspace(
 # ==============================================================================
 
 if HAS_TRITON:
-
-    @triton.jit
-    def _merge_split_pair_rn_1d(o_a, lse_a, o_b, lse_b):
-        """
-        Guarded `.rn` pairwise merge for Stage-2 `[..., D]` outputs and `[...]` LSEs.
-
-        Empty leaves `(0.0, -1e30)` act as a strict 0-ULP IEEE-754 identity element:
-        `merge(A, EMPTY) === A` and `merge(EMPTY, B) === B`.
-        """
-        va = lse_a > -1.0e20
-        vb = lse_b > -1.0e20
-        both = va & vb
-        m = tl.maximum(lse_a, lse_b)
-        wa = tl.where(both, _exp_f32(_fsub_rn(lse_a, m)), 0.0)
-        wb = tl.where(both, _exp_f32(_fsub_rn(lse_b, m)), 0.0)
-        w_sum = _fadd_rn(wa, wb)
-        w_sum_safe = tl.maximum(w_sum, 1.0e-30)
-        lse_both = _fadd_rn(m, _log_f32(w_sum_safe))
-        wa_n = _fdiv_rn(wa, w_sum_safe)
-        wb_n = _fdiv_rn(wb, w_sum_safe)
-        o_both = _fadd_rn(_fmul_rn(o_a, wa_n[:, None]), _fmul_rn(o_b, wb_n[:, None]))
-        lse_out = tl.where(both, lse_both, tl.where(va, lse_a, tl.where(vb, lse_b, -1.0e30)))
-        o_out = tl.where(
-            both[:, None],
-            o_both,
-            tl.where(va[:, None], o_a, tl.where(vb[:, None], o_b, 0.0)),
-        )
-        return o_out, lse_out
 
     @triton.jit
     def _merge_lse_weights_rn(lse_a, lse_b):
@@ -197,6 +185,55 @@ if HAS_TRITON:
             o_both,
             tl.where(va[:, None], o_a, tl.where(vb[:, None], o_b, 0.0)),
         )
+
+    @triton.jit
+    def _merge_split_pair_rn_1d(o_a, lse_a, o_b, lse_b):
+        """
+        Guarded `.rn` pairwise merge for Stage-2 `[..., D]` outputs and `[...]` LSEs.
+
+        Empty leaves `(0.0, -1e30)` act as a strict 0-ULP IEEE-754 identity element:
+        `merge(A, EMPTY) === A` and `merge(EMPTY, B) === B`.
+        """
+        lse_out, wa_n, wb_n, both, va, vb = _merge_lse_weights_rn(lse_a, lse_b)
+        return _blend_o_rn(o_a, o_b, wa_n, wb_n, both, va, vb), lse_out
+
+    @triton.jit
+    def _merge_from_stack_level(
+        sl_cta_base,
+        so_cta_base,
+        lvl_i64,
+        s_sl_lvl,
+        s_sl_h,
+        s_so_lvl,
+        s_so_h,
+        s_so_d,
+        h_local_64,
+        d_chunk_offs_64,
+        r0,
+        r1,
+        r2,
+        r3,
+        r_lse,
+        N_CHUNKS: tl.constexpr,
+        BLOCK_DC: tl.constexpr,
+    ):
+        l_lse = tl.load(sl_cta_base + lvl_i64 * s_sl_lvl + h_local_64 * s_sl_h)
+        new_lse, wa_n, wb_n, both, va, vb = _merge_lse_weights_rn(l_lse, r_lse)
+        so_lvl = so_cta_base + lvl_i64 * s_so_lvl
+        l0 = tl.load(so_lvl + h_local_64[:, None] * s_so_h + d_chunk_offs_64[None, :] * s_so_d)
+        r0 = _blend_o_rn(l0, r0, wa_n, wb_n, both, va, vb)
+        if N_CHUNKS >= 2:
+            d1_o = d_chunk_offs_64 + BLOCK_DC
+            l1 = tl.load(so_lvl + h_local_64[:, None] * s_so_h + d1_o[None, :] * s_so_d)
+            r1 = _blend_o_rn(l1, r1, wa_n, wb_n, both, va, vb)
+        if N_CHUNKS >= 4:
+            d2_o = d_chunk_offs_64 + 2 * BLOCK_DC
+            d3_o = d_chunk_offs_64 + 3 * BLOCK_DC
+            l2 = tl.load(so_lvl + h_local_64[:, None] * s_so_h + d2_o[None, :] * s_so_d)
+            l3 = tl.load(so_lvl + h_local_64[:, None] * s_so_h + d3_o[None, :] * s_so_d)
+            r2 = _blend_o_rn(l2, r2, wa_n, wb_n, both, va, vb)
+            r3 = _blend_o_rn(l3, r3, wa_n, wb_n, both, va, vb)
+        return r0, r1, r2, r3, new_lse
 
     @triton.jit
     def _mla_run_single_split(
@@ -284,20 +321,8 @@ if HAS_TRITON:
             else:
                 c0 = tl.load(c0_ptrs, mask=c0_mask, other=0.0)
 
-            if N_CHUNKS == 1:
-                qk_nope = tl.dot(q0_reg, tl.trans(c0))
-            elif N_CHUNKS == 2:
-                c1_ptrs = c_kv_base + k_pos_64[:, None] * stride_ct + d1_offs[None, :] * stride_cd
-                c1_mask = in_bounds[:, None] & d1_mask[None, :]
-                if EVICT_KV:
-                    c1 = tl.load(c1_ptrs, mask=c1_mask, other=0.0, eviction_policy="evict_first")
-                else:
-                    c1 = tl.load(c1_ptrs, mask=c1_mask, other=0.0)
-                qk_nope = _fadd_rn(tl.dot(q0_reg, tl.trans(c0)), tl.dot(q1_reg, tl.trans(c1)))
-            else:
-                # N_CHUNKS == 4 (e.g. DeepSeek-V3 d_c = 512): 4 x 128-wide canonical chunks
-                qk_nope = tl.dot(q0_reg, tl.trans(c0))
-
+            qk_nope = tl.dot(q0_reg, tl.trans(c0))
+            if N_CHUNKS >= 2:
                 c1_ptrs = c_kv_base + k_pos_64[:, None] * stride_ct + d1_offs[None, :] * stride_cd
                 c1_mask = in_bounds[:, None] & d1_mask[None, :]
                 if EVICT_KV:
@@ -305,7 +330,7 @@ if HAS_TRITON:
                 else:
                     c1 = tl.load(c1_ptrs, mask=c1_mask, other=0.0)
                 qk_nope = _fadd_rn(qk_nope, tl.dot(q1_reg, tl.trans(c1)))
-
+            if N_CHUNKS >= 4:
                 c2_ptrs = c_kv_base + k_pos_64[:, None] * stride_ct + d2_offs[None, :] * stride_cd
                 c2_mask = in_bounds[:, None] & d2_mask[None, :]
                 if EVICT_KV:
@@ -386,7 +411,6 @@ if HAS_TRITON:
         PAGES_PER_SPLIT: tl.constexpr,
         N_PAGES_TOT: tl.constexpr,
         H_LEN: tl.constexpr,
-        NUM_H_CHUNKS: tl.constexpr,
         D_C: tl.constexpr,
         D_ROPE: tl.constexpr,
         N_CHUNKS: tl.constexpr,
@@ -721,26 +745,13 @@ if HAS_TRITON:
                     # Carry-propagate merges up the binary tree whenever bit `lvl` of `sp` is 1
                     lvl = tl.zeros((), dtype=tl.int32)
                     while ((sp >> lvl) & 1) == 1:
-                        lvl_i64 = lvl + z64
-                        l_lse = tl.load(sl_cta_base + lvl_i64 * s_sl_lvl + h_local_64 * s_sl_h)
-                        new_lse, wa_n, wb_n, both, va, vb = _merge_lse_weights_rn(l_lse, cur_lse)
-
-                        so_lvl = so_cta_base + lvl_i64 * s_so_lvl
-                        l0 = tl.load(so_lvl + h_local_64[:, None] * s_so_h + d_chunk_offs_64[None, :] * s_so_d)
-                        cur0 = _blend_o_rn(l0, cur0, wa_n, wb_n, both, va, vb)
-                        if N_CHUNKS >= 2:
-                            d1_o = d_chunk_offs_64 + BLOCK_DC
-                            l1 = tl.load(so_lvl + h_local_64[:, None] * s_so_h + d1_o[None, :] * s_so_d)
-                            cur1 = _blend_o_rn(l1, cur1, wa_n, wb_n, both, va, vb)
-                        if N_CHUNKS >= 4:
-                            d2_o = d_chunk_offs_64 + 2 * BLOCK_DC
-                            d3_o = d_chunk_offs_64 + 3 * BLOCK_DC
-                            l2 = tl.load(so_lvl + h_local_64[:, None] * s_so_h + d2_o[None, :] * s_so_d)
-                            l3 = tl.load(so_lvl + h_local_64[:, None] * s_so_h + d3_o[None, :] * s_so_d)
-                            cur2 = _blend_o_rn(l2, cur2, wa_n, wb_n, both, va, vb)
-                            cur3 = _blend_o_rn(l3, cur3, wa_n, wb_n, both, va, vb)
-
-                        cur_lse = new_lse
+                        cur0, cur1, cur2, cur3, cur_lse = _merge_from_stack_level(
+                            sl_cta_base, so_cta_base, lvl + z64,
+                            s_sl_lvl, s_sl_h, s_so_lvl, s_so_h, s_so_d,
+                            h_local_64, d_chunk_offs_64,
+                            cur0, cur1, cur2, cur3, cur_lse,
+                            N_CHUNKS=N_CHUNKS, BLOCK_DC=BLOCK_DC,
+                        )
                         occ_mask = occ_mask & (~(1 << lvl))
                         lvl = lvl + 1
 
@@ -769,24 +780,13 @@ if HAS_TRITON:
                 # Drain remaining higher stack levels in ascending order (strict binary-tree equivalence)
                 for drain_lvl in range(MAX_LEVELS):
                     if ((occ_mask >> drain_lvl) & 1) == 1:
-                        dl_i64 = drain_lvl + z64
-                        l_lse = tl.load(sl_cta_base + dl_i64 * s_sl_lvl + h_local_64 * s_sl_h)
-                        new_lse, wa_n, wb_n, both, va, vb = _merge_lse_weights_rn(l_lse, lse_final)
-                        so_lvl = so_cta_base + dl_i64 * s_so_lvl
-                        l0 = tl.load(so_lvl + h_local_64[:, None] * s_so_h + d_chunk_offs_64[None, :] * s_so_d)
-                        o0 = _blend_o_rn(l0, o0, wa_n, wb_n, both, va, vb)
-                        if N_CHUNKS >= 2:
-                            d1_o = d_chunk_offs_64 + BLOCK_DC
-                            l1 = tl.load(so_lvl + h_local_64[:, None] * s_so_h + d1_o[None, :] * s_so_d)
-                            o1 = _blend_o_rn(l1, o1, wa_n, wb_n, both, va, vb)
-                        if N_CHUNKS >= 4:
-                            d2_o = d_chunk_offs_64 + 2 * BLOCK_DC
-                            d3_o = d_chunk_offs_64 + 3 * BLOCK_DC
-                            l2 = tl.load(so_lvl + h_local_64[:, None] * s_so_h + d2_o[None, :] * s_so_d)
-                            l3 = tl.load(so_lvl + h_local_64[:, None] * s_so_h + d3_o[None, :] * s_so_d)
-                            o2 = _blend_o_rn(l2, o2, wa_n, wb_n, both, va, vb)
-                            o3 = _blend_o_rn(l3, o3, wa_n, wb_n, both, va, vb)
-                        lse_final = new_lse
+                        o0, o1, o2, o3, lse_final = _merge_from_stack_level(
+                            sl_cta_base, so_cta_base, drain_lvl + z64,
+                            s_sl_lvl, s_sl_h, s_so_lvl, s_so_h, s_so_d,
+                            h_local_64, d_chunk_offs_64,
+                            o0, o1, o2, o3, lse_final,
+                            N_CHUNKS=N_CHUNKS, BLOCK_DC=BLOCK_DC,
+                        )
 
             # Write final latent output [B, S_q, H, D_C] and LSE [B, H, S_q]
             out_base = Out_lat_ptr + b_i64 * (stride_ob + z64) + s_i64 * (stride_os + z64)
@@ -834,13 +834,6 @@ if HAS_TRITON:
 # ==============================================================================
 # 2. Exact CPU Reference Implementation (Bit-Invariant Schedule Matching GPU)
 # ==============================================================================
-
-
-def _bfly_row_sum_64(p_exp: torch.Tensor) -> torch.Tensor:
-    cur = p_exp
-    while cur.shape[-1] > 1:
-        cur = cur[..., 0::2] + cur[..., 1::2]
-    return cur[..., 0]
 
 
 def _merge_split_pair_cpu(
@@ -1038,6 +1031,7 @@ def _mla_latent_attention_forward(
     lse_out = torch.empty((B, H, S_q), dtype=torch.float32, device=q_abs_c.device)
 
     bs_q = B * S_q
+    capturing = _is_stream_capturing()
     if force_path == "splitkv":
         use_splitkv = n_splits > 1
     elif force_path == "inkernel":
@@ -1046,7 +1040,7 @@ def _mla_latent_attention_forward(
         use_splitkv = (bs_q < _IN_KERNEL_FOLD_THRESHOLD) and (n_splits > 1)
 
     if use_splitkv:
-        part_o, part_lse = _get_splitkv_workspace(q_abs_c.device, bs_q, n_splits, H, d_c)
+        part_o, part_lse = _get_splitkv_workspace(q_abs_c.device, bs_q, n_splits, H, d_c, capturing=capturing)
         _mla_splitkv_stage1_kernel[(bs_q, n_splits, num_h_chunks)](
             q_abs_c, q_rope_c, c_kv_c, k_rope_c, q_pos_c,
             part_o, part_lse,
@@ -1061,7 +1055,6 @@ def _mla_latent_attention_forward(
             PAGES_PER_SPLIT=pages_per_split,
             N_PAGES_TOT=n_pages_tot,
             H_LEN=H,
-            NUM_H_CHUNKS=num_h_chunks,
             D_C=d_c,
             D_ROPE=d_rope,
             N_CHUNKS=n_chunks,
@@ -1099,10 +1092,13 @@ def _mla_latent_attention_forward(
     max_levels = max((n_splits - 1).bit_length(), 1)
     d_c_pad = n_chunks * block_dc
     if n_splits > 1:
-        stack_o, stack_lse = _get_persistent_stack(q_abs_c.device, num_ctas, max_levels, block_h, d_c_pad)
+        stack_o, stack_lse = _get_persistent_stack(
+            q_abs_c.device, num_ctas, max_levels, block_h, d_c_pad, capturing=capturing
+        )
     else:
-        stack_o = torch.empty((1, 1, 1, 1), dtype=torch.float32, device=q_abs_c.device)
-        stack_lse = torch.empty((1, 1, 1), dtype=torch.float32, device=q_abs_c.device)
+        dummy = get_dummy_f32(resolve_cuda_dev_idx(q_abs_c.device), q_abs_c.device, capturing)
+        stack_o = dummy.view(1, 1, 1, 1)
+        stack_lse = dummy.view(1, 1, 1)
 
     _mla_persistent_inkernel_fold_kernel[(num_ctas,)](
         q_abs_c, q_rope_c, c_kv_c, k_rope_c, q_pos_c,
@@ -1183,7 +1179,9 @@ def mla_absorbed_forward(
 
     if q_pos is None:
         start_pos = S_kv - S_q if is_causal else 0
-        q_pos = torch.arange(start_pos, start_pos + S_q, device=q_nope.device, dtype=torch.int32)
+        q_pos = get_q_pos_int32_slice(
+            q_nope.device, start_pos, start_pos + S_q, capturing=_is_stream_capturing()
+        )
     elif q_pos.shape != (S_q,):
         raise ValueError(f"Expected q_pos shape {(S_q,)}, got {tuple(q_pos.shape)}")
 
@@ -1246,18 +1244,19 @@ def _sdpa_backward_from_cached_o_lse(
     )
 
     if can_use_fused_cuda:
-        q_c = q.contiguous()
-        k_c = k.contiguous()
-        v_c = v.contiguous()
-        o_c = out.contiguous()
-        do_c = grad_out.contiguous()
-        lse_c = lse.contiguous().to(torch.float32)
+        q_c = q if q.is_contiguous() else q.contiguous()
+        k_c = k if k.is_contiguous() else k.contiguous()
+        v_c = v if v.is_contiguous() else v.contiguous()
+        o_c = out if out.is_contiguous() else out.contiguous()
+        do_c = grad_out if grad_out.is_contiguous() else grad_out.contiguous()
+        lse_c = (lse if lse.is_contiguous() else lse.contiguous()).to(torch.float32)
 
-        philox_seed = torch.zeros((), dtype=torch.int64, device=q.device)
-        philox_offset = torch.zeros((), dtype=torch.int64, device=q.device)
+        philox_seed, philox_offset = _get_sdpa_philox(q.device)
+        bwd_key = (resolve_cuda_dev_idx(q.device), q.dtype, d_qk, d_v, is_causal)
+        preferred = _SDPA_BWD_BACKEND_CACHE.get(bwd_key)
 
         # 1. Try cuDNN fused SDPA backward (Hopper/Blackwell FlashAttention-3 / cuDNN SOL)
-        if d_qk <= 256 and d_v <= 256:
+        if preferred in (None, "cudnn") and d_qk <= 256 and d_v <= 256:
             try:
                 dq, dk, dv = torch.ops.aten._scaled_dot_product_cudnn_attention_backward(
                     do_c, q_c, k_c, v_c, o_c,
@@ -1268,12 +1267,14 @@ def _sdpa_backward_from_cached_o_lse(
                     0.0, is_causal,
                     scale=sm_scale,
                 )
+                if preferred is None:
+                    _SDPA_BWD_BACKEND_CACHE[bwd_key] = "cudnn"
                 return dq, dk, dv
             except Exception:
-                pass
+                preferred = None
 
         # 2. Try FlashAttention backward (pad d_v -> d_qk with zeros; mathematically exact for dQ, dK, dV[:, :d_v])
-        if d_qk <= 256 and d_v <= d_qk:
+        if preferred in (None, "flash") and d_qk <= 256 and d_v <= d_qk:
             try:
                 if d_v < d_qk:
                     pad = d_qk - d_v
@@ -1290,25 +1291,30 @@ def _sdpa_backward_from_cached_o_lse(
                     philox_seed, philox_offset,
                     scale=sm_scale,
                 )
+                if preferred is None:
+                    _SDPA_BWD_BACKEND_CACHE[bwd_key] = "flash"
                 return dq, dk, dv_pad[..., :d_v].contiguous()
             except Exception:
-                pass
+                preferred = None
 
         # 3. Try Memory-Efficient SDPA backward (supports d_qk != d_v natively)
-        try:
-            # Efficient attention expects LSE padded along S_q to a multiple of 32
-            s_pad = ((S_q + 31) // 32) * 32
-            lse_eff = F.pad(lse_c, (0, s_pad - S_q)) if s_pad > S_q else lse_c
-            dq, dk, dv, _ = torch.ops.aten._scaled_dot_product_efficient_attention_backward(
-                do_c, q_c, k_c, v_c, None, o_c, lse_eff,
-                philox_seed, philox_offset,
-                0.0, [True, True, True, False],
-                is_causal=is_causal,
-                scale=sm_scale,
-            )
-            return dq, dk, dv
-        except Exception:
-            pass
+        if preferred in (None, "efficient"):
+            try:
+                # Efficient attention expects LSE padded along S_q to a multiple of 32
+                s_pad = ((S_q + 31) // 32) * 32
+                lse_eff = F.pad(lse_c, (0, s_pad - S_q)) if s_pad > S_q else lse_c
+                dq, dk, dv, _ = torch.ops.aten._scaled_dot_product_efficient_attention_backward(
+                    do_c, q_c, k_c, v_c, None, o_c, lse_eff,
+                    philox_seed, philox_offset,
+                    0.0, [True, True, True, False],
+                    is_causal=is_causal,
+                    scale=sm_scale,
+                )
+                if preferred is None:
+                    _SDPA_BWD_BACKEND_CACHE[bwd_key] = "efficient"
+                return dq, dk, dv
+            except Exception:
+                _SDPA_BWD_BACKEND_CACHE[bwd_key] = "math"
 
     # 4. Exact FP32 reference backward directly seeded by (O_abs, LSE_abs) — ZERO second softmax forward!
     qf = q.float()
@@ -1347,41 +1353,22 @@ def _sdpa_backward_from_cached_o_lse(
 
 
 def _async_offload_o_lse(
-    o_abs: torch.Tensor, lse_abs: torch.Tensor
+    o_abs: torch.Tensor,
+    lse_abs: torch.Tensor,
+    *,
+    key: int | str = 0,
+    pool: PinnedHostOffloadPool = _DEFAULT_MLA_OFFLOAD_POOL,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.cuda.Event, torch.device]:
-    """Asynchronously offload `(o_abs, lse_abs)` to pinned host memory with strict `record_stream` safety."""
-    dev = o_abs.device
-    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
-    d2h_stream, _ = _get_offload_streams(dev_idx)
-    cur_stream = torch.cuda.current_stream(dev)
-    d2h_stream.wait_stream(cur_stream)
-    # Prevent PyTorch's caching allocator from recycling source GPU buffers before DMA finishes
-    o_abs.record_stream(d2h_stream)
-    lse_abs.record_stream(d2h_stream)
-    with torch.cuda.stream(d2h_stream):
-        o_cpu = torch.empty(o_abs.shape, dtype=o_abs.dtype, pin_memory=True)
-        lse_cpu = torch.empty(lse_abs.shape, dtype=lse_abs.dtype, pin_memory=True)
-        o_cpu.copy_(o_abs, non_blocking=True)
-        lse_cpu.copy_(lse_abs, non_blocking=True)
-        ev = torch.cuda.Event()
-        ev.record(d2h_stream)
-    return o_cpu, lse_cpu, ev, dev
+    """Asynchronously offload `(o_abs, lse_abs)` to reusable pinned host buffers with `record_stream` safety."""
+    host_bufs, ev, dev = pool.async_offload(key, (o_abs, lse_abs))
+    return host_bufs[0], host_bufs[1], ev, dev
 
 
 def _async_restore_o_lse(
     o_cpu: torch.Tensor, lse_cpu: torch.Tensor, ev: torch.cuda.Event, dev: torch.device
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Asynchronously restore pinned `(o_cpu, lse_cpu)` to `dev` with strict `record_stream` safety."""
-    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
-    _, h2d_stream = _get_offload_streams(dev_idx)
-    cur_stream = torch.cuda.current_stream(dev)
-    h2d_stream.wait_event(ev)
-    with torch.cuda.stream(h2d_stream):
-        o_gpu = o_cpu.to(dev, non_blocking=True)
-        lse_gpu = lse_cpu.to(dev, non_blocking=True)
-    cur_stream.wait_stream(h2d_stream)
-    o_gpu.record_stream(cur_stream)
-    lse_gpu.record_stream(cur_stream)
+    """Asynchronously restore pinned `(o_cpu, lse_cpu)` to `dev` with `record_stream` safety."""
+    o_gpu, lse_gpu = PinnedHostOffloadPool.async_restore((o_cpu, lse_cpu), ev, dev)
     return o_gpu, lse_gpu
 
 
@@ -1391,26 +1378,29 @@ class MLAPrimalCacheTape:
 
     When an entire MLA + MoE transformer block is wrapped in `checkpoint(..., use_reentrant=False)`,
     primal forward computes absorbed MLA once and stashes `(O_abs, LSE_abs)` here (optionally
-    async-offloaded to pinned host DRAM over PCIe). During checkpoint recomputation inside
-    `backward`, `AsymmetricMLAFn` retrieves `(O_abs, LSE_abs)` with **0 attention FLOPs** and
+    async-offloaded to pooled pinned host DRAM over PCIe). During checkpoint recomputation inside
+    `backward`, `AsymmetricMLAFn` consumes `(O_abs, LSE_abs)` with **0 attention FLOPs** and
     preserves the exact 8-tensor `saved_tensors` signature.
     """
 
     def __init__(self, offload_to_host: bool = False) -> None:
         self.offload_to_host = offload_to_host
         self._entries: dict[int, tuple[torch.Tensor, torch.Tensor, torch.cuda.Event | None, torch.device]] = {}
+        self._offload_pool = PinnedHostOffloadPool()
 
     def put(self, layer_id: int, o_abs: torch.Tensor, lse_abs: torch.Tensor) -> None:
         if self.offload_to_host and o_abs.is_cuda:
-            self._entries[layer_id] = _async_offload_o_lse(o_abs, lse_abs)
+            self._entries[layer_id] = _async_offload_o_lse(
+                o_abs, lse_abs, key=layer_id, pool=self._offload_pool
+            )
         else:
             self._entries[layer_id] = (o_abs.detach(), lse_abs.detach(), None, o_abs.device)
 
     def has(self, layer_id: int) -> bool:
         return layer_id in self._entries
 
-    def get(self, layer_id: int) -> tuple[torch.Tensor, torch.Tensor]:
-        o_buf, lse_buf, ev, dev = self._entries[layer_id]
+    def get(self, layer_id: int, *, consume: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
+        o_buf, lse_buf, ev, dev = self._entries.pop(layer_id) if consume else self._entries[layer_id]
         if ev is not None:
             return _async_restore_o_lse(o_buf, lse_buf, ev, dev)
         return o_buf, lse_buf
@@ -1428,7 +1418,8 @@ class MLAPrimalCacheTape:
 
 class MoETopKReplayTape:
     """
-    Compact discrete routing control tape (`8 * uint8 = 8 B/tok/layer` for `E <= 256, k = 8`).
+    Compact discrete routing control tape (`8 * uint8 = 8 B/tok/layer` for `E <= 256, k = 8`),
+    backed by :class:`DeterministicControlTape`.
 
     Records primal `topk_idx` inside `torch.no_grad()` on the first pass for `layer_id` and
     replays the exact same discrete expert routing on checkpoint recomputation (`use_reentrant=False`),
@@ -1439,28 +1430,31 @@ class MoETopKReplayTape:
         if num_experts <= 0 or num_experts > 32767:
             raise ValueError(f"num_experts={num_experts} must be in [1, 32767]")
         self.num_experts = num_experts
-        self._storage_dtype = torch.uint8 if num_experts <= 256 else torch.int16
-        self._entries: dict[int, torch.Tensor] = {}
+        self._tape = DeterministicControlTape()
+
+    @staticmethod
+    def _layer_key(layer_id: int) -> str:
+        return f"moe_L{layer_id}"
 
     def record_or_replay(self, layer_id: int, router_logits: torch.Tensor, top_k: int) -> torch.Tensor:
         """Return exact primal `int64` `topk_idx` `[..., top_k]` with zero autograd side-effects."""
+        key = self._layer_key(layer_id)
         with torch.no_grad():
-            cached = self._entries.get(layer_id)
-            if cached is not None:
-                return cached.to(dtype=torch.int64)
+            if self._tape.has_key(key):
+                return self._tape.replay_int_tensor(key, device=router_logits.device, dtype=torch.int64)
             _, idx = torch.topk(router_logits.detach(), k=top_k, dim=-1, sorted=True)
-            self._entries[layer_id] = idx.to(dtype=self._storage_dtype).contiguous()
+            self._tape.store_int_tensor(key, idx, max_value=self.num_experts - 1, kind="indices")
             return idx
 
     def is_replaying(self, layer_id: int) -> bool:
         """Return True iff `layer_id` has already recorded its primal pass (i.e. now in recompute)."""
-        return layer_id in self._entries
+        return self._tape.has_key(self._layer_key(layer_id))
 
     def nbytes(self) -> int:
-        return sum(t.numel() * t.element_size() for t in self._entries.values())
+        return self._tape.total_bytes()
 
     def clear(self) -> None:
-        self._entries.clear()
+        self._tape.clear()
 
     def __enter__(self):
         self.clear()
@@ -1468,88 +1462,6 @@ class MoETopKReplayTape:
 
     def __exit__(self, *args: object) -> None:
         self.clear()
-
-
-class _AsymmetricLinearFn(torch.autograd.Function):
-    """
-    Fleet-invariant primal linear + unconstrained speed-of-light cuBLAS backward.
-
-    Preserves an identical 2-tensor `(x, weight)` `saved_tensors` signature across primal and
-    checkpoint recomputation so `torch.utils.checkpoint(..., use_reentrant=False)` never trips
-    shape/count metadata checks when recomputation uses unconstrained cuBLAS.
-    """
-
-    @staticmethod
-    def forward(
-        ctx,
-        x: torch.Tensor,
-        weight: torch.Tensor,
-        bias: torch.Tensor | None,
-        use_invariant_fwd: bool,
-    ) -> torch.Tensor:
-        with torch.no_grad():
-            out = batch_invariant_linear(x, weight, bias) if use_invariant_fwd else F.linear(x, weight, bias)
-        ctx.save_for_backward(x, weight)
-        ctx.has_bias = bias is not None
-        return out
-
-    @staticmethod
-    def backward(ctx, grad_output: torch.Tensor):
-        x, weight = ctx.saved_tensors
-        grad_x = torch.matmul(grad_output, weight) if ctx.needs_input_grad[0] else None
-        if ctx.needs_input_grad[1]:
-            dy_2d = grad_output.reshape(-1, weight.shape[0])
-            x_2d = x.reshape(-1, weight.shape[1])
-            grad_w = torch.matmul(dy_2d.t(), x_2d)
-        else:
-            grad_w = None
-        if ctx.has_bias and ctx.needs_input_grad[2]:
-            grad_b = grad_output.reshape(-1, weight.shape[0]).float().sum(dim=0).to(grad_output.dtype)
-        else:
-            grad_b = None
-        return grad_x, grad_w, grad_b, None
-
-
-def asymmetric_linear(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    bias: torch.Tensor | None = None,
-    *,
-    use_invariant_fwd: bool = True,
-) -> torch.Tensor:
-    """Linear layer with optional fleet-invariant primal forward and unconstrained cuBLAS backward."""
-    if not torch.is_grad_enabled() or not (
-        x.requires_grad or weight.requires_grad or (bias is not None and bias.requires_grad)
-    ):
-        return batch_invariant_linear(x, weight, bias) if use_invariant_fwd else F.linear(x, weight, bias)
-    return _AsymmetricLinearFn.apply(x, weight, bias, use_invariant_fwd)
-
-
-class _AsymmetricLogSoftmaxFn(torch.autograd.Function):
-    """Fleet-invariant primal `log_softmax` + unconstrained speed-of-light backward."""
-
-    @staticmethod
-    def forward(ctx, x: torch.Tensor, dim: int) -> torch.Tensor:
-        with torch.no_grad():
-            out = batch_invariant_log_softmax(x, dim=dim)
-        ctx.save_for_backward(out)
-        ctx.dim = dim
-        return out
-
-    @staticmethod
-    def backward(ctx, grad_output: torch.Tensor):
-        (log_probs,) = ctx.saved_tensors
-        dim = ctx.dim
-        probs = torch.exp(log_probs)
-        grad_in = grad_output - probs * grad_output.sum(dim=dim, keepdim=True)
-        return grad_in, None
-
-
-def asymmetric_log_softmax(x: torch.Tensor, dim: int = -1) -> torch.Tensor:
-    """Fleet-invariant primal `log_softmax` with unconstrained autograd backward (`KL = 0` RL logprobs)."""
-    if not torch.is_grad_enabled() or not x.requires_grad:
-        return batch_invariant_log_softmax(x, dim=dim)
-    return _AsymmetricLogSoftmaxFn.apply(x, dim)
 
 
 class AsymmetricMLAFn(torch.autograd.Function):
@@ -1603,7 +1515,7 @@ class AsymmetricMLAFn(torch.autograd.Function):
         ctx.offload_o_lse = offload_o_lse and o_abs.is_cuda
 
         if ctx.offload_o_lse:
-            ctx._offload_payload = _async_offload_o_lse(o_abs, lse_abs)
+            ctx._offload_payload = _async_offload_o_lse(o_abs, lse_abs, key=f"fn_L{layer_id}")
             # Uniform 6-tensor signature when offload_o_lse=True (GPU O/LSE HBM freed immediately)
             ctx.save_for_backward(q_nope, q_rope, c_kv, k_rope, w_uk, w_uv)
         else:
@@ -1618,6 +1530,7 @@ class AsymmetricMLAFn(torch.autograd.Function):
         if ctx.offload_o_lse:
             q_nope, q_rope, c_kv, k_rope, w_uk, w_uv = ctx.saved_tensors
             o_cpu, lse_cpu, ev, dev = ctx._offload_payload
+            ctx._offload_payload = None
             o_abs, lse_abs = _async_restore_o_lse(o_cpu, lse_cpu, ev, dev)
         else:
             q_nope, q_rope, c_kv, k_rope, w_uk, w_uv, o_abs, lse_abs = ctx.saved_tensors
@@ -1628,7 +1541,8 @@ class AsymmetricMLAFn(torch.autograd.Function):
         d_rope = q_rope.shape[3]
         d_v = w_uv.shape[1]
 
-        # 1. Uncompress K_nope and V via two unconstrained cuBLAS GEMMs (speed-of-light!)
+        # 1. Uncompress K_nope and V via two unconstrained cuBLAS GEMMs (speed-of-light!),
+        # transposing views before `torch.cat` so `q_full` and `k_full` materialize once in `[B, H, S, d_qk]`.
         c_kv_2d = c_kv.reshape(B * S_kv, d_c)
         w_uk_2d = w_uk.reshape(H * d_nope, d_c)
         w_uv_2d = w_uv.reshape(H * d_v, d_c)
@@ -1636,12 +1550,15 @@ class AsymmetricMLAFn(torch.autograd.Function):
         k_nope = torch.matmul(c_kv_2d, w_uk_2d.t()).view(B, S_kv, H, d_nope)
         v = torch.matmul(c_kv_2d, w_uv_2d.t()).view(B, S_kv, H, d_v)
 
-        q_full = torch.cat([q_nope, q_rope], dim=-1).transpose(1, 2)  # [B, H, S_q, d_qk]
-        k_rope_exp = k_rope.unsqueeze(2).expand(B, S_kv, H, d_rope)
-        k_full = torch.cat([k_nope, k_rope_exp], dim=-1).transpose(1, 2)  # [B, H, S_kv, d_qk]
-        v_bhsd = v.transpose(1, 2)
-        o_bhsd = o_abs.transpose(1, 2)
-        do_bhsd = grad_out.transpose(1, 2)
+        q_full = torch.cat([q_nope.transpose(1, 2), q_rope.transpose(1, 2)], dim=-1)
+        k_full = torch.cat(
+            [k_nope.transpose(1, 2), k_rope.unsqueeze(1).expand(B, H, S_kv, d_rope)],
+            dim=-1,
+        )
+        v_bhsd = v.transpose(1, 2).contiguous()
+        del k_nope, v
+        o_bhsd = o_abs.transpose(1, 2).contiguous()
+        do_bhsd = grad_out.transpose(1, 2).contiguous()
 
         # 2. Unconstrained SDPA backward directly seeded by (O_abs, LSE_abs) — ZERO second forward pass!
         dq_bhsd, dk_bhsd, dv_bhsd = _sdpa_backward_from_cached_o_lse(

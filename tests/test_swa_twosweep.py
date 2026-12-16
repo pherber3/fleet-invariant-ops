@@ -32,8 +32,10 @@ from fleet_invariant_ops.swa import (
     swa_forward,
     swa_ring_num_pages,
 )
+from tests._helpers import bit_flips as _u16_flips
+from tests._helpers import get_test_device
 
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+DEVICE = get_test_device()
 
 
 def _eager_swa_oracle(
@@ -62,10 +64,6 @@ def _eager_swa_oracle(
     else:
         probs = torch.softmax(scores, dim=-1)
     return torch.matmul(probs, vf).float()
-
-
-def _u16_flips(a: torch.Tensor, b: torch.Tensor) -> int:
-    return int((a.contiguous().view(torch.uint16) != b.contiguous().view(torch.uint16)).sum().item())
 
 
 @pytest.mark.parametrize("use_sinks", [False, True])

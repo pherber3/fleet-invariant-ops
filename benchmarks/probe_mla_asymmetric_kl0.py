@@ -905,18 +905,24 @@ def _build_rl_mla_moe_model(device: Any):
                     B, S, D = h2.shape
                     K = topk_idx.shape[-1]
                     hf = h2.reshape(B * S, D)
-                    iflat = topk_idx.reshape(B * S, K)
-                    wflat = topk_w.reshape(B * S, K).to(h2.dtype)
+                    flat_e = topk_idx.reshape(-1)
+                    wflat = topk_w.reshape(-1).to(h2.dtype)
+                    sorted_e, perm = torch.sort(flat_e, stable=True)
+                    counts = torch.bincount(sorted_e, minlength=gate_up_w.shape[0]).tolist()
+                    tids_all = perm // K
                     out_f = torch.zeros_like(hf)
                     I_dim = down_w.shape[2]
-                    for e in range(gate_up_w.shape[0]):
-                        m_e = iflat == e
-                        if m_e.any():
-                            tids, sids = m_e.nonzero(as_tuple=True)
-                            gu = F.linear(hf.index_select(0, tids), gate_up_w[e])
-                            act = F.silu(gu[:, :I_dim].float()).to(h2.dtype) * gu[:, I_dim:]
-                            ye = F.linear(act, down_w[e])
-                            out_f.index_add_(0, tids, ye * wflat[tids, sids].unsqueeze(-1))
+                    off = 0
+                    for e, cnt in enumerate(counts):
+                        if cnt == 0:
+                            continue
+                        tids = tids_all[off : off + cnt]
+                        s_perm = perm[off : off + cnt]
+                        gu = F.linear(hf.index_select(0, tids), gate_up_w[e])
+                        act = F.silu(gu[:, :I_dim].float()).to(h2.dtype) * gu[:, I_dim:]
+                        ye = F.linear(act, down_w[e])
+                        out_f.index_add_(0, tids, ye * wflat.index_select(0, s_perm).unsqueeze(-1))
+                        off += cnt
                     out = out_f.view(B, S, D)
             ctx.save_for_backward(h2, topk_idx, topk_w, gate_up_w, down_w)
             return out
@@ -929,35 +935,42 @@ def _build_rl_mla_moe_model(device: Any):
             I_dim = down_w.shape[2]
             hf = h2.reshape(B * S, D)
             dof = grad_out.reshape(B * S, D)
-            iflat = topk_idx.reshape(B * S, K)
-            wflat = topk_w.reshape(B * S, K)
+            flat_e = topk_idx.reshape(-1)
+            wflat_1d = topk_w.reshape(-1)
+
+            sorted_e, perm = torch.sort(flat_e, stable=True)
+            counts = torch.bincount(sorted_e, minlength=gate_up_w.shape[0]).tolist()
+            tids_all = perm // K
 
             grad_h = torch.zeros_like(hf)
-            grad_tw = torch.zeros_like(wflat)
+            grad_tw_1d = torch.zeros_like(wflat_1d)
             grad_gu = torch.zeros_like(gate_up_w)
             grad_dn = torch.zeros_like(down_w)
 
-            for e in range(gate_up_w.shape[0]):
-                m_e = iflat == e
-                if m_e.any():
-                    tids, sids = m_e.nonzero(as_tuple=True)
-                    xe = hf.index_select(0, tids).detach().requires_grad_(True)
-                    we = wflat[tids, sids].detach().requires_grad_(True)
-                    gue_w = gate_up_w[e].detach().requires_grad_(True)
-                    dne_w = down_w[e].detach().requires_grad_(True)
-                    with torch.enable_grad():
-                        gu = F.linear(xe, gue_w)
-                        act = F.silu(gu[:, :I_dim].float()).to(h2.dtype) * gu[:, I_dim:]
-                        ye = F.linear(act, dne_w) * we.to(h2.dtype).unsqueeze(-1)
-                    gx, gw, ggu, gdn = torch.autograd.grad(
-                        ye, (xe, we, gue_w, dne_w), dof.index_select(0, tids),
-                    )
-                    grad_h.index_add_(0, tids, gx)
-                    grad_tw[tids, sids] = gw
-                    grad_gu[e] = ggu
-                    grad_dn[e] = gdn
+            off = 0
+            for e, cnt in enumerate(counts):
+                if cnt == 0:
+                    continue
+                tids = tids_all[off : off + cnt]
+                s_perm = perm[off : off + cnt]
+                xe = hf.index_select(0, tids).detach().requires_grad_(True)
+                we = wflat_1d.index_select(0, s_perm).detach().requires_grad_(True)
+                gue_w = gate_up_w[e].detach().requires_grad_(True)
+                dne_w = down_w[e].detach().requires_grad_(True)
+                with torch.enable_grad():
+                    gu = F.linear(xe, gue_w)
+                    act = F.silu(gu[:, :I_dim].float()).to(h2.dtype) * gu[:, I_dim:]
+                    ye = F.linear(act, dne_w) * we.to(h2.dtype).unsqueeze(-1)
+                gx, gw, ggu, gdn = torch.autograd.grad(
+                    ye, (xe, we, gue_w, dne_w), dof.index_select(0, tids),
+                )
+                grad_h.index_add_(0, tids, gx)
+                grad_tw_1d[s_perm] = gw
+                grad_gu[e] = ggu
+                grad_dn[e] = gdn
+                off += cnt
 
-            return grad_h.view(B, S, D), None, grad_tw.view(B, S, K), grad_gu, grad_dn, None
+            return grad_h.view(B, S, D), None, grad_tw_1d.view(B, S, K), grad_gu, grad_dn, None
 
     class MLAMoELayer(nn.Module):
         def __init__(

@@ -46,18 +46,10 @@ from fleet_invariant_ops.asymmetric_general import (
 )
 from fleet_invariant_ops.hybrid import batch_invariant_gated_deltanet
 from fleet_invariant_ops.ops import batch_invariant_linear
+from fleet_invariant_ops.reductions import batch_invariant_rmsnorm
 from tests._helpers import bit_equal as _bit_equal
+from tests._helpers import cosine_sim as _cosine
 from tests._helpers import get_test_device as _device
-
-
-def _cosine(a: torch.Tensor, b: torch.Tensor) -> float:
-    af = a.detach().float().reshape(-1)
-    bf = b.detach().float().reshape(-1)
-    denom = float(af.norm().item() * bf.norm().item())
-    if denom == 0.0:
-        return 1.0 if float((af - bf).abs().max().item()) == 0.0 else 0.0
-    return float(torch.dot(af, bf).item() / denom)
-
 
 # ==============================================================================
 # 1. Pillar 1: Asymmetric Gated DeltaNet, Two-Sweep BPTT, & Mamba-2 SSD
@@ -516,8 +508,7 @@ def test_optimistic_inference_auditor_honest_sdc_and_fraud_localization() -> Non
 
     def run_layer(layer_idx: int, h: torch.Tensor) -> torch.Tensor:
         # Canonical residual layer: h + linear(rmsnorm(h), W_l)
-        hn = h.float()
-        hn = (hn * torch.rsqrt((hn * hn).mean(dim=-1, keepdim=True) + 1e-6) * norms[layer_idx].float()).to(h.dtype)
+        hn = batch_invariant_rmsnorm(h, norms[layer_idx], eps=1e-6)
         proj = batch_invariant_linear(hn, weights[layer_idx])
         return (h.float() + proj.float() * 0.25).to(h.dtype)
 
@@ -587,8 +578,7 @@ def test_optimistic_inference_auditor_honest_sdc_and_fraud_localization() -> Non
     with torch.no_grad():
         for l_idx in range(L):
             if l_idx == fraud_layer:
-                hn = h_fr.float()
-                hn = (hn * torch.rsqrt((hn * hn).mean(dim=-1, keepdim=True) + 1e-6) * norms[l_idx].float()).to(h_fr.dtype)
+                hn = batch_invariant_rmsnorm(h_fr, norms[l_idx], eps=1e-6)
                 # Stealth low-precision weight rounding
                 w_q = (torch.round(weights[l_idx].float() * 16.0) / 16.0).to(h_fr.dtype)
                 h_fr = (h_fr.float() + batch_invariant_linear(hn, w_q).float() * 0.25).to(h_fr.dtype)

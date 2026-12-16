@@ -37,6 +37,9 @@ from fleet_invariant_ops.mla import (
 )
 from fleet_invariant_ops.ops import batch_invariant_linear
 from fleet_invariant_ops.reductions import batch_invariant_log_softmax, batch_invariant_rmsnorm
+from tests._helpers import bit_flips as _bf16_bit_flips
+from tests._helpers import bit_flips as _fp32_bit_flips
+from tests._helpers import cosine_sim as _cosine_sim
 
 
 def _fp64_uncompressed_mla_oracle(
@@ -81,20 +84,6 @@ def _fp64_uncompressed_mla_oracle(
     probs = torch.softmax(scores, dim=-1)
     out = torch.matmul(probs, v_bhsd).transpose(1, 2)  # [B, S_q, H, d_v]
     return out, lse
-
-
-def _bf16_bit_flips(a: torch.Tensor, b: torch.Tensor) -> int:
-    return int((a.contiguous().view(torch.uint16) != b.contiguous().view(torch.uint16)).sum().item())
-
-
-def _fp32_bit_flips(a: torch.Tensor, b: torch.Tensor) -> int:
-    return int((a.contiguous().view(torch.uint32) != b.contiguous().view(torch.uint32)).sum().item())
-
-
-def _cosine_sim(a: torch.Tensor, b: torch.Tensor) -> float:
-    af = a.detach().to(torch.float64).reshape(-1)
-    bf = b.detach().to(torch.float64).reshape(-1)
-    return float(F.cosine_similarity(af.unsqueeze(0), bf.unsqueeze(0)).item())
 
 
 @pytest.mark.parametrize(

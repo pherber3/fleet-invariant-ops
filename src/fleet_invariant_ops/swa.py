@@ -40,6 +40,15 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from ._prim_rn import HAS_TRITON, _next_pow2
+from ._runtime_cache import (
+    PinnedHostOffloadPool,
+    get_dummy_f32,
+    get_q_pos_int32_slice,
+    get_stream_f32_workspace,
+    resolve_cuda_dev_idx,
+)
+from ._runtime_cache import bfly_row_sum_64 as _bfly_row_sum_64
+from .gemm import _get_dev_meta, _is_stream_capturing
 from .ops import set_batch_invariant_mode
 
 if HAS_TRITON:
@@ -55,26 +64,14 @@ if HAS_TRITON:
         _log_f32,
         _reduce_sum_axis1_rn,
     )
-    from .gemm import _get_dev_meta
 
 SWA_BLOCK_N: int = 64
-
-_Q_POS_INT32_CACHE: dict[int, torch.Tensor] = {}
+_SWA_SPLITKV_STREAM_WS: dict[tuple[int, int], torch.Tensor] = {}
 
 
 def _get_q_pos_int32_slice(device: torch.device, start: int, end: int) -> torch.Tensor:
-    """Return a cached contiguous `int32` slice `arange(start, end)` without per-call kernel launches."""
-    dev_idx = (
-        -1
-        if device.type != "cuda"
-        else (device.index if device.index is not None else torch.cuda.current_device())
-    )
-    buf = _Q_POS_INT32_CACHE.get(dev_idx)
-    if buf is None or end > int(buf.shape[0]):
-        cap = _next_pow2(max(end, 4096), min_val=4096)
-        buf = torch.arange(0, cap, dtype=torch.int32, device=device)
-        _Q_POS_INT32_CACHE[dev_idx] = buf
-    return buf[start:end]
+    """Return a cached contiguous `int32` slice `arange(start, end)` with CUDAGraph capture guard."""
+    return get_q_pos_int32_slice(device, start, end, capturing=_is_stream_capturing())
 
 
 def swa_ring_num_pages(window_size: int, block_n: int = SWA_BLOCK_N) -> int:
@@ -89,6 +86,101 @@ def swa_ring_num_pages(window_size: int, block_n: int = SWA_BLOCK_N) -> int:
 # ==============================================================================
 
 if HAS_TRITON:
+
+    @triton.jit
+    def _swa_prefill_run_page_range(
+        q,
+        q_pos,
+        k_base,
+        v_base,
+        s_kt,
+        s_kd,
+        s_vt,
+        s_vd,
+        n_offs,
+        n_offs_64,
+        d_offs_64,
+        d_mask,
+        m_mask,
+        base_page,
+        p_lo,
+        p_hi,
+        sm_scale,
+        K_BASE_POS,
+        K_END_POS,
+        WINDOW,
+        N_RING_PAGES: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        D_H: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        IS_RING: tl.constexpr,
+        HAS_TAIL_PAGE: tl.constexpr,
+    ):
+        z64 = tl.zeros((), dtype=tl.int64)
+        m_i = tl.full([BLOCK_M], -1.0e30, dtype=tl.float32)
+        l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
+        acc = tl.zeros([BLOCK_M, BLOCK_D], dtype=tl.float32)
+
+        for p in range(p_lo, p_hi):
+            t0 = p * BLOCK_N
+            k_pos = t0 + n_offs
+            phys_p = p % N_RING_PAGES if IS_RING else p - base_page
+            phys_t_64 = (phys_p + z64) * BLOCK_N + n_offs_64
+            k_ptrs = k_base + phys_t_64[:, None] * s_kt + d_offs_64[None, :] * s_kd
+            v_ptrs = v_base + phys_t_64[:, None] * s_vt + d_offs_64[None, :] * s_vd
+
+            if IS_RING or (not HAS_TAIL_PAGE):
+                if D_H == BLOCK_D:
+                    k = tl.load(k_ptrs)
+                    v = tl.load(v_ptrs)
+                else:
+                    kv_mask = (n_offs[:, None] < BLOCK_N) & d_mask[None, :]
+                    k = tl.load(k_ptrs, mask=kv_mask, other=0.0)
+                    v = tl.load(v_ptrs, mask=kv_mask, other=0.0)
+                valid = (
+                    (k_pos[None, :] <= q_pos[:, None])
+                    & (k_pos[None, :] > (q_pos[:, None] - WINDOW))
+                    & m_mask[:, None]
+                )
+            else:
+                in_bounds = (k_pos >= K_BASE_POS) & (k_pos < K_END_POS)
+                kv_mask = in_bounds[:, None] & d_mask[None, :]
+                k = tl.load(k_ptrs, mask=kv_mask, other=0.0)
+                v = tl.load(v_ptrs, mask=kv_mask, other=0.0)
+                valid = (
+                    (k_pos[None, :] <= q_pos[:, None])
+                    & (k_pos[None, :] > (q_pos[:, None] - WINDOW))
+                    & in_bounds[None, :]
+                    & m_mask[:, None]
+                )
+
+            qk = _fmul_rn(tl.dot(q, tl.trans(k)), sm_scale)
+            qk = tl.where(valid, qk, -1.0e30)
+
+            m_p = tl.max(qk, axis=1)
+            p_valid = m_p > -1.0e20
+            m_p_safe = tl.where(p_valid, m_p, 0.0)
+            p_exp = tl.where(valid, _exp_f32(_fsub_rn(qk, m_p_safe[:, None])), 0.0)
+            l_p = _reduce_sum_axis1_rn(p_exp, BLOCK_M, BLOCK_N)
+
+            m_new = tl.maximum(m_i, m_p)
+            has_prev = m_i > -1.0e20
+            m_new_valid = m_new > -1.0e20
+            m_i_safe = tl.where(has_prev, m_i, 0.0)
+            m_new_safe = tl.where(m_new_valid, m_new, 0.0)
+            alpha = tl.where(has_prev & m_new_valid, _exp_f32(_fsub_rn(m_i_safe, m_new_safe)), 0.0)
+            beta = tl.where(p_valid, _exp_f32(_fsub_rn(m_p_safe, m_new_safe)), 0.0)
+            l_upd = _fadd_rn(_fmul_rn(l_i, alpha), _fmul_rn(l_p, beta))
+            p_scaled = _fmul_rn(p_exp, beta[:, None]).to(q.dtype)
+            acc_upd = _fadd_rn(_fmul_rn(acc, alpha[:, None]), tl.dot(p_scaled, v))
+
+            # Guarded all-masked boundary-page IEEE identity: preserve (m_i, l_i, acc) bit-for-bit
+            m_i = tl.where(p_valid, m_new, m_i)
+            l_i = tl.where(p_valid, l_upd, l_i)
+            acc = tl.where(p_valid[:, None], acc_upd, acc)
+
+        return m_i, l_i, acc
 
     @triton.jit
     def _swa_prefill_bm64_kernel(
@@ -172,67 +264,13 @@ if HAS_TRITON:
         s_vd = stride_vd + z64
 
         if SLAB_PAGES == 0:
-            m_i = tl.full([BLOCK_M], -1.0e30, dtype=tl.float32)
-            l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
-            acc = tl.zeros([BLOCK_M, BLOCK_D], dtype=tl.float32)
-
-            for p in range(p_start, p_end):
-                t0 = p * BLOCK_N
-                k_pos = t0 + n_offs
-                phys_p = p % N_RING_PAGES if IS_RING else p - base_page
-                phys_t_64 = (phys_p + z64) * BLOCK_N + n_offs_64
-                k_ptrs = k_base + phys_t_64[:, None] * s_kt + d_offs_64[None, :] * s_kd
-                v_ptrs = v_base + phys_t_64[:, None] * s_vt + d_offs_64[None, :] * s_vd
-
-                if IS_RING or (not HAS_TAIL_PAGE):
-                    if D_H == BLOCK_D:
-                        k = tl.load(k_ptrs)
-                        v = tl.load(v_ptrs)
-                    else:
-                        kv_mask = (n_offs[:, None] < BLOCK_N) & d_mask[None, :]
-                        k = tl.load(k_ptrs, mask=kv_mask, other=0.0)
-                        v = tl.load(v_ptrs, mask=kv_mask, other=0.0)
-                    valid = (
-                        (k_pos[None, :] <= q_pos[:, None])
-                        & (k_pos[None, :] > (q_pos[:, None] - WINDOW))
-                        & m_mask[:, None]
-                    )
-                else:
-                    in_bounds = (k_pos >= K_BASE_POS) & (k_pos < K_END_POS)
-                    kv_mask = in_bounds[:, None] & d_mask[None, :]
-                    k = tl.load(k_ptrs, mask=kv_mask, other=0.0)
-                    v = tl.load(v_ptrs, mask=kv_mask, other=0.0)
-                    valid = (
-                        (k_pos[None, :] <= q_pos[:, None])
-                        & (k_pos[None, :] > (q_pos[:, None] - WINDOW))
-                        & in_bounds[None, :]
-                        & m_mask[:, None]
-                    )
-
-                qk = _fmul_rn(tl.dot(q, tl.trans(k)), sm_scale)
-                qk = tl.where(valid, qk, -1.0e30)
-
-                m_p = tl.max(qk, axis=1)
-                p_valid = m_p > -1.0e20
-                m_p_safe = tl.where(p_valid, m_p, 0.0)
-                p_exp = tl.where(valid, _exp_f32(_fsub_rn(qk, m_p_safe[:, None])), 0.0)
-                l_p = _reduce_sum_axis1_rn(p_exp, BLOCK_M, BLOCK_N)
-
-                m_new = tl.maximum(m_i, m_p)
-                has_prev = m_i > -1.0e20
-                m_new_valid = m_new > -1.0e20
-                m_i_safe = tl.where(has_prev, m_i, 0.0)
-                m_new_safe = tl.where(m_new_valid, m_new, 0.0)
-                alpha = tl.where(has_prev & m_new_valid, _exp_f32(_fsub_rn(m_i_safe, m_new_safe)), 0.0)
-                beta = tl.where(p_valid, _exp_f32(_fsub_rn(m_p_safe, m_new_safe)), 0.0)
-                l_upd = _fadd_rn(_fmul_rn(l_i, alpha), _fmul_rn(l_p, beta))
-                p_scaled = _fmul_rn(p_exp, beta[:, None]).to(q.dtype)
-                acc_upd = _fadd_rn(_fmul_rn(acc, alpha[:, None]), tl.dot(p_scaled, v))
-
-                # Guarded all-masked boundary-page IEEE identity: preserve (m_i, l_i, acc) bit-for-bit
-                m_i = tl.where(p_valid, m_new, m_i)
-                l_i = tl.where(p_valid, l_upd, l_i)
-                acc = tl.where(p_valid[:, None], acc_upd, acc)
+            m_i, l_i, acc = _swa_prefill_run_page_range(
+                q, q_pos, k_base, v_base, s_kt, s_kd, s_vt, s_vd,
+                n_offs, n_offs_64, d_offs_64, d_mask, m_mask, base_page,
+                p_start, p_end, sm_scale, K_BASE_POS, K_END_POS, WINDOW,
+                N_RING_PAGES=N_RING_PAGES, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N,
+                D_H=D_H, BLOCK_D=BLOCK_D, IS_RING=IS_RING, HAS_TAIL_PAGE=HAS_TAIL_PAGE,
+            )
 
             if HAS_SINKS:
                 sk_val = tl.load(Sinks_ptr + hq_idx.to(tl.int64) * (stride_sk_h + z64)).to(tl.float32)
@@ -269,66 +307,13 @@ if HAS_TRITON:
                 sp_p0 = tl.maximum(slab_id * SLAB_PAGES, p_start)
                 sp_p1 = tl.minimum((slab_id + 1) * SLAB_PAGES, p_end)
 
-                m_i = tl.full([BLOCK_M], -1.0e30, dtype=tl.float32)
-                l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
-                acc = tl.zeros([BLOCK_M, BLOCK_D], dtype=tl.float32)
-
-                for p in range(sp_p0, sp_p1):
-                    t0 = p * BLOCK_N
-                    k_pos = t0 + n_offs
-                    phys_p = p % N_RING_PAGES if IS_RING else p - base_page
-                    phys_t_64 = (phys_p + z64) * BLOCK_N + n_offs_64
-                    k_ptrs = k_base + phys_t_64[:, None] * s_kt + d_offs_64[None, :] * s_kd
-                    v_ptrs = v_base + phys_t_64[:, None] * s_vt + d_offs_64[None, :] * s_vd
-
-                    if IS_RING or (not HAS_TAIL_PAGE):
-                        if D_H == BLOCK_D:
-                            k = tl.load(k_ptrs)
-                            v = tl.load(v_ptrs)
-                        else:
-                            kv_mask = (n_offs[:, None] < BLOCK_N) & d_mask[None, :]
-                            k = tl.load(k_ptrs, mask=kv_mask, other=0.0)
-                            v = tl.load(v_ptrs, mask=kv_mask, other=0.0)
-                        valid = (
-                            (k_pos[None, :] <= q_pos[:, None])
-                            & (k_pos[None, :] > (q_pos[:, None] - WINDOW))
-                            & m_mask[:, None]
-                        )
-                    else:
-                        in_bounds = (k_pos >= K_BASE_POS) & (k_pos < K_END_POS)
-                        kv_mask = in_bounds[:, None] & d_mask[None, :]
-                        k = tl.load(k_ptrs, mask=kv_mask, other=0.0)
-                        v = tl.load(v_ptrs, mask=kv_mask, other=0.0)
-                        valid = (
-                            (k_pos[None, :] <= q_pos[:, None])
-                            & (k_pos[None, :] > (q_pos[:, None] - WINDOW))
-                            & in_bounds[None, :]
-                            & m_mask[:, None]
-                        )
-
-                    qk = _fmul_rn(tl.dot(q, tl.trans(k)), sm_scale)
-                    qk = tl.where(valid, qk, -1.0e30)
-
-                    m_p = tl.max(qk, axis=1)
-                    p_valid = m_p > -1.0e20
-                    m_p_safe = tl.where(p_valid, m_p, 0.0)
-                    p_exp = tl.where(valid, _exp_f32(_fsub_rn(qk, m_p_safe[:, None])), 0.0)
-                    l_p = _reduce_sum_axis1_rn(p_exp, BLOCK_M, BLOCK_N)
-
-                    m_new = tl.maximum(m_i, m_p)
-                    has_prev = m_i > -1.0e20
-                    m_new_valid = m_new > -1.0e20
-                    m_i_safe = tl.where(has_prev, m_i, 0.0)
-                    m_new_safe = tl.where(m_new_valid, m_new, 0.0)
-                    alpha = tl.where(has_prev & m_new_valid, _exp_f32(_fsub_rn(m_i_safe, m_new_safe)), 0.0)
-                    beta = tl.where(p_valid, _exp_f32(_fsub_rn(m_p_safe, m_new_safe)), 0.0)
-                    l_upd = _fadd_rn(_fmul_rn(l_i, alpha), _fmul_rn(l_p, beta))
-                    p_scaled = _fmul_rn(p_exp, beta[:, None]).to(q.dtype)
-                    acc_upd = _fadd_rn(_fmul_rn(acc, alpha[:, None]), tl.dot(p_scaled, v))
-
-                    m_i = tl.where(p_valid, m_new, m_i)
-                    l_i = tl.where(p_valid, l_upd, l_i)
-                    acc = tl.where(p_valid[:, None], acc_upd, acc)
+                m_i, l_i, acc = _swa_prefill_run_page_range(
+                    q, q_pos, k_base, v_base, s_kt, s_kd, s_vt, s_vd,
+                    n_offs, n_offs_64, d_offs_64, d_mask, m_mask, base_page,
+                    sp_p0, sp_p1, sm_scale, K_BASE_POS, K_END_POS, WINDOW,
+                    N_RING_PAGES=N_RING_PAGES, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N,
+                    D_H=D_H, BLOCK_D=BLOCK_D, IS_RING=IS_RING, HAS_TAIL_PAGE=HAS_TAIL_PAGE,
+                )
 
                 slab_valid = l_i > 0.0
                 s_inv_l = tl.where(slab_valid, _fdiv_rn(1.0, tl.maximum(l_i, 1.0e-30)), 0.0)
@@ -970,13 +955,6 @@ if HAS_TRITON:
 # ==============================================================================
 
 
-def _bfly_row_sum_64(p_exp: torch.Tensor) -> torch.Tensor:
-    cur = p_exp
-    while cur.shape[-1] > 1:
-        cur = cur[..., 0::2] + cur[..., 1::2]
-    return cur[..., 0]
-
-
 def _normalize_sinks_1d(sinks: torch.Tensor | None, H_q: int) -> torch.Tensor | None:
     if sinks is None:
         return None
@@ -1253,10 +1231,11 @@ def _swa_forward_cuda(
     k_end_pos = k_base_pos + T_phys
     has_tail_page = (not is_ring) and ((T_phys % SWA_BLOCK_N) != 0)
 
+    capturing = _is_stream_capturing()
+    dev_idx = resolve_cuda_dev_idx(q.device)
+    dummy_f32 = get_dummy_f32(dev_idx, q.device, capturing)
     out = torch.empty((B, H_q, S_q, D_h), dtype=q.dtype, device=q.device)
-    lse = torch.empty((B, H_q, S_q), dtype=torch.float32, device=q.device) if return_lse else torch.empty(
-        (1,), dtype=torch.float32, device=q.device
-    )
+    lse = torch.empty((B, H_q, S_q), dtype=torch.float32, device=q.device) if return_lse else dummy_f32
 
     sm_num, _ = _get_dev_meta(q.device)
     num_stages = 3 if sm_num >= 100 else 2
@@ -1269,19 +1248,22 @@ def _swa_forward_cuda(
         k_3d = k_c.view(bh_kv, T_phys, D_h)
         v_3d = v_c.view(bh_kv, T_phys, D_h)
         o_4d = out.view(bh_kv, G, S_q, D_h).transpose(1, 2)
-        l_3d = lse.view(bh_kv, G, S_q).transpose(1, 2) if return_lse else lse.view(1, 1, 1)
+        l_3d = lse.view(bh_kv, G, S_q).transpose(1, 2) if return_lse else dummy_f32.view(1, 1, 1)
 
         block_m_dec = 16
         num_g_chunks = (G + block_m_dec - 1) // block_m_dec
         if slab_pages > 0:
             max_active_pages = (window_size + SWA_BLOCK_N - 1) // SWA_BLOCK_N + 1
             max_splits = (max_active_pages + slab_pages - 1) // slab_pages + 1
-            part_o = torch.empty((bh_kv, S_q, max_splits, G, D_h), dtype=torch.float32, device=q.device)
-            part_lse = torch.empty((bh_kv, S_q, max_splits, G), dtype=torch.float32, device=q.device)
+            n_po = bh_kv * S_q * max_splits * G * D_h
+            n_pl = bh_kv * S_q * max_splits * G
+            flat_ws = get_stream_f32_workspace(_SWA_SPLITKV_STREAM_WS, q.device, n_po + n_pl, capturing=capturing)
+            part_o = flat_ws[:n_po].view(bh_kv, S_q, max_splits, G, D_h)
+            part_lse = flat_ws[n_po : n_po + n_pl].view(bh_kv, S_q, max_splits, G)
         else:
             max_splits = 1
-            part_o = torch.empty((1, 1, 1, 1, 1), dtype=torch.float32, device=q.device)
-            part_lse = torch.empty((1, 1, 1, 1), dtype=torch.float32, device=q.device)
+            part_o = dummy_f32.view(1, 1, 1, 1, 1)
+            part_lse = dummy_f32.view(1, 1, 1, 1)
 
         _swa_decode_gqa_stage1_kernel[(bh_kv, max_splits, S_q * num_g_chunks)](
             q_4d, k_3d, v_3d, q_pos_c, sk_c,
@@ -1698,29 +1680,31 @@ class SWARingKVCache:
             self.seq_len = max(self.seq_len, end_pos)
             return end_pos
 
-        # Keep only the most recent `capacity` tokens if a single chunk exceeds ring capacity
+        # Keep only the most recent `capacity` tokens if a single chunk exceeds ring capacity.
+        # Because `((t // 64) % N_ring) * 64 + (t % 64) == t % capacity` for all `t >= 0`,
+        # `[keep_start, end_pos)` maps to at most 2 contiguous physical slices in `[0, capacity)`.
         keep_start = max(pos0, end_pos - self.capacity)
+        keep_len = end_pos - keep_start
         src_offset = keep_start - pos0
         k_src = k_new[:, :, src_offset:, :]
         v_src = v_new[:, :, src_offset:, :]
 
-        # Zero any newly entered physical pages (and tail slots of the final page)
-        first_p = keep_start // SWA_BLOCK_N
+        phys_start = keep_start % self.capacity
+        first_len = min(keep_len, self.capacity - phys_start)
+        self.k_cache[:, :, phys_start : phys_start + first_len, :].copy_(k_src[:, :, :first_len, :])
+        self.v_cache[:, :, phys_start : phys_start + first_len, :].copy_(v_src[:, :, :first_len, :])
+        rem_len = keep_len - first_len
+        if rem_len > 0:
+            self.k_cache[:, :, :rem_len, :].copy_(k_src[:, :, first_len:, :])
+            self.v_cache[:, :, :rem_len, :].copy_(v_src[:, :, first_len:, :])
+
+        # Zero unwritten tail slots of a newly entered final page
+        tail_rem = end_pos % SWA_BLOCK_N
         last_p = (end_pos - 1) // SWA_BLOCK_N
-        for p in range(first_p, last_p + 1):
-            p_lo = max(keep_start, p * SWA_BLOCK_N)
-            p_hi = min(end_pos, (p + 1) * SWA_BLOCK_N)
-            phys_p = p % self.n_ring_pages
-            base = phys_p * SWA_BLOCK_N
-            if p_lo == p * SWA_BLOCK_N:
-                self.k_cache[:, :, base : base + SWA_BLOCK_N, :].zero_()
-                self.v_cache[:, :, base : base + SWA_BLOCK_N, :].zero_()
-            r0 = p_lo - p * SWA_BLOCK_N
-            r1 = p_hi - p * SWA_BLOCK_N
-            s0 = p_lo - keep_start
-            s1 = p_hi - keep_start
-            self.k_cache[:, :, base + r0 : base + r1, :].copy_(k_src[:, :, s0:s1, :])
-            self.v_cache[:, :, base + r0 : base + r1, :].copy_(v_src[:, :, s0:s1, :])
+        if tail_rem != 0 and (last_p * SWA_BLOCK_N) >= keep_start:
+            base_last = (last_p % self.n_ring_pages) * SWA_BLOCK_N
+            self.k_cache[:, :, base_last + tail_rem : base_last + SWA_BLOCK_N, :].zero_()
+            self.v_cache[:, :, base_last + tail_rem : base_last + SWA_BLOCK_N, :].zero_()
 
         self.seq_len = max(self.seq_len, end_pos)
         return end_pos
@@ -1735,19 +1719,18 @@ class SWARingKVCache:
             empty = self.k_cache[:, :, :0, :]
             return empty, empty, 0
         first_needed_page = max(0, ep - self.window_size + 1) // SWA_BLOCK_N
-        last_page = (ep - 1) // SWA_BLOCK_N
         base_pos = first_needed_page * SWA_BLOCK_N
         n_tok = ep - base_pos
         k_out = torch.empty((self.batch_size, self.num_kv_heads, n_tok, self.head_dim), dtype=self.dtype, device=self.device)
         v_out = torch.empty((self.batch_size, self.num_kv_heads, n_tok, self.head_dim), dtype=self.dtype, device=self.device)
-        dst = 0
-        for p in range(first_needed_page, last_page + 1):
-            take = min(SWA_BLOCK_N, ep - p * SWA_BLOCK_N)
-            phys_p = p % self.n_ring_pages
-            base = phys_p * SWA_BLOCK_N
-            k_out[:, :, dst : dst + take, :].copy_(self.k_cache[:, :, base : base + take, :])
-            v_out[:, :, dst : dst + take, :].copy_(self.v_cache[:, :, base : base + take, :])
-            dst += take
+        phys_start = base_pos % self.capacity
+        first_len = min(n_tok, self.capacity - phys_start)
+        k_out[:, :, :first_len, :].copy_(self.k_cache[:, :, phys_start : phys_start + first_len, :])
+        v_out[:, :, :first_len, :].copy_(self.v_cache[:, :, phys_start : phys_start + first_len, :])
+        rem_len = n_tok - first_len
+        if rem_len > 0:
+            k_out[:, :, first_len:, :].copy_(self.k_cache[:, :, :rem_len, :])
+            v_out[:, :, first_len:, :].copy_(self.v_cache[:, :, :rem_len, :])
         return k_out, v_out, base_pos
 
     def forward_chunk(
@@ -1881,8 +1864,8 @@ class SWATransformerBlock(nn.Module):
         B, S_c, _ = x.shape
         h = self._rmsnorm(x, self.norm1_w)
         q = self.q_proj(h).view(B, S_c, self.num_heads, self.head_dim).transpose(1, 2).contiguous()
-        k_new = self.k_proj(h).view(B, S_c, self.num_kv_heads, self.head_dim).transpose(1, 2).contiguous()
-        v_new = self.v_proj(h).view(B, S_c, self.num_kv_heads, self.head_dim).transpose(1, 2).contiguous()
+        k_new = self.k_proj(h).view(B, S_c, self.num_kv_heads, self.head_dim).transpose(1, 2)
+        v_new = self.v_proj(h).view(B, S_c, self.num_kv_heads, self.head_dim).transpose(1, 2)
 
         if k_halo is not None and k_halo.shape[2] > 0:
             assert v_halo is not None
@@ -1890,8 +1873,8 @@ class SWATransformerBlock(nn.Module):
             v_cat = torch.cat([v_halo, v_new], dim=2)
             base_p = k_base_pos
         else:
-            k_cat = k_new
-            v_cat = v_new
+            k_cat = k_new.contiguous()
+            v_cat = v_new.contiguous()
             base_p = start_pos
 
         attn_out = swa_forward(
@@ -2016,33 +1999,7 @@ class TwoSweepChunkedSWATrainer:
         self.chunk_size = chunk_size
         self.offload_boundaries_to_cpu = offload_boundaries_to_cpu
         self.asymmetric_sweep2 = asymmetric_sweep2
-        # Reusable pinned host buffer pool keyed by cut index so async PCIe offload
-        # avoids per-step `cudaHostAlloc` syscalls.
-        self._pinned_pool: dict[int, list[tuple[torch.Tensor, torch.Tensor]]] = {}
-        self._copy_stream: torch.cuda.Stream | None = None
-
-    def _get_pinned_cut_buffers(
-        self, cut_idx: int, kv_list: list[tuple[torch.Tensor, torch.Tensor]]
-    ) -> list[tuple[torch.Tensor, torch.Tensor]]:
-        cached = self._pinned_pool.get(cut_idx)
-        if (
-            cached is not None
-            and len(cached) == len(kv_list)
-            and all(
-                hk.shape == k.shape and hk.dtype == k.dtype and hv.shape == v.shape and hv.dtype == v.dtype
-                for (hk, hv), (k, v) in zip(cached, kv_list, strict=True)
-            )
-        ):
-            return cached
-        fresh = [
-            (
-                torch.empty(k.shape, dtype=k.dtype, device="cpu", pin_memory=True),
-                torch.empty(v.shape, dtype=v.dtype, device="cpu", pin_memory=True),
-            )
-            for k, v in kv_list
-        ]
-        self._pinned_pool[cut_idx] = fresh
-        return fresh
+        self._offload_pool = PinnedHostOffloadPool()
 
     @staticmethod
     def _boundary_base_pos(cut_pos: int, window_size: int) -> int:
@@ -2055,43 +2012,29 @@ class TwoSweepChunkedSWATrainer:
         self,
         cut_idx: int,
         kv_list: list[tuple[torch.Tensor, torch.Tensor]],
-        copy_stream: torch.cuda.Stream | None,
     ) -> tuple[list[tuple[torch.Tensor, torch.Tensor]], torch.cuda.Event | None]:
         if not self.offload_boundaries_to_cpu or not kv_list[0][0].is_cuda:
             # `kv_list` entries are freshly sliced contiguous boundary tensors never mutated in-place
             return [(k.detach(), v.detach()) for k, v in kv_list], None
-        assert copy_stream is not None
-        ready_ev = torch.cuda.Event()
-        ready_ev.record(torch.cuda.current_stream(kv_list[0][0].device))
-        host_list = self._get_pinned_cut_buffers(cut_idx, kv_list)
-        with torch.cuda.stream(copy_stream):
-            copy_stream.wait_event(ready_ev)
-            for (hk, hv), (k, v) in zip(host_list, kv_list, strict=True):
-                # Keep `k, v` alive in PyTorch's caching allocator until `copy_stream` DMA finishes
-                k.record_stream(copy_stream)
-                v.record_stream(copy_stream)
-                hk.copy_(k, non_blocking=True)
-                hv.copy_(v, non_blocking=True)
-            done_ev = torch.cuda.Event()
-            done_ev.record(copy_stream)
-        return host_list, done_ev
+        flat_src = [t for pair in kv_list for t in pair]
+        host_flat, done_ev, _ = self._offload_pool.async_offload(cut_idx, flat_src)
+        host_pairs = [(host_flat[2 * i], host_flat[2 * i + 1]) for i in range(len(kv_list))]
+        return host_pairs, done_ev
 
+    @staticmethod
     def _restore_from_storage(
-        self,
         stored: list[tuple[torch.Tensor, torch.Tensor]],
         done_ev: torch.cuda.Event | None,
         device: torch.device,
     ) -> list[tuple[torch.Tensor, torch.Tensor]]:
         if done_ev is not None:
-            torch.cuda.current_stream(device).wait_event(done_ev)
-        restored: list[tuple[torch.Tensor, torch.Tensor]] = []
-        for k, v in stored:
-            kd = k.to(device=device, non_blocking=True) if k.device != device else k.detach()
-            vd = v.to(device=device, non_blocking=True) if v.device != device else v.detach()
-            kd.requires_grad_(True)
-            vd.requires_grad_(True)
-            restored.append((kd, vd))
-        return restored
+            flat_host = [t for pair in stored for t in pair]
+            flat_gpu = PinnedHostOffloadPool.async_restore(flat_host, done_ev, device)
+            return [
+                (flat_gpu[2 * i].requires_grad_(True), flat_gpu[2 * i + 1].requires_grad_(True))
+                for i in range(len(stored))
+            ]
+        return [(k.detach().requires_grad_(True), v.detach().requires_grad_(True)) for k, v in stored]
 
     def forward_and_backward(
         self,
@@ -2113,12 +2056,6 @@ class TwoSweepChunkedSWATrainer:
         C = self.chunk_size
         n_chunks = (S + C - 1) // C
         device = x.device
-        if self.offload_boundaries_to_cpu and x.is_cuda:
-            if self._copy_stream is None or self._copy_stream.device != device:
-                self._copy_stream = torch.cuda.Stream(device=device)
-            copy_stream = self._copy_stream
-        else:
-            copy_stream = None
 
         # ------------------------------------------------------------------
         # SWEEP 1 (`torch.no_grad()`, `1F`): Stream left-to-right, snapshot
@@ -2132,14 +2069,19 @@ class TwoSweepChunkedSWATrainer:
         bytes_per_cut = 0
         total_snap_bytes = 0
 
-        with torch.no_grad():
+        sweep1_ctx = (
+            set_batch_invariant_mode(True)
+            if (self.asymmetric_sweep2 and x.dtype != torch.float64)
+            else contextlib.nullcontext()
+        )
+        with torch.no_grad(), sweep1_ctx:
             for c in range(n_chunks):
                 t0 = c * C
                 t1 = min(S, t0 + C)
                 if live_kv is None:
                     snapshots.append((None, None, 0))
                 else:
-                    snap_kv, done_ev = self._snapshot_to_storage(c, live_kv, copy_stream)
+                    snap_kv, done_ev = self._snapshot_to_storage(c, live_kv)
                     snapshots.append((snap_kv, done_ev, live_base_pos))
                     cut_bytes = sum(k.numel() * k.element_size() + v.numel() * v.element_size() for k, v in live_kv)
                     bytes_per_cut = max(bytes_per_cut, cut_bytes)
@@ -2208,6 +2150,7 @@ class TwoSweepChunkedSWATrainer:
                 x_c = x[:, t0:t1, :].detach().requires_grad_(x.requires_grad)
 
                 h = x_c
+                need_kv_carry = d_boundary_kv is not None
                 k_new_list: list[torch.Tensor] = []
                 v_new_list: list[torch.Tensor] = []
                 for layer_idx in range(L):
@@ -2218,8 +2161,9 @@ class TwoSweepChunkedSWATrainer:
                     h, k_new, v_new = layer.forward_chunk(
                         h, k_halo=kh, v_halo=vh, start_pos=t0, k_base_pos=b_base_pos
                     )
-                    k_new_list.append(k_new)
-                    v_new_list.append(v_new)
+                    if need_kv_carry:
+                        k_new_list.append(k_new)
+                        v_new_list.append(v_new)
 
                 logits_c = self.model.forward_head(h)
                 loss_c = chunk_loss_fn(logits_c, c, t0, t1)

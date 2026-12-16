@@ -293,7 +293,6 @@ def _cpu_strahler_butterfly_gemm(
     k_slab, _, _ = compute_strahler_slab_spec(K, n_local_slabs, block_k)
     a_f32 = a.float()
     w_nk_f32 = b_raw.float() if b_transposed else b_raw.t().contiguous().float()
-    bk = min(block_k, max(1, k_slab))
 
     stack: list[torch.Tensor | None] = [None, None, None, None]
     final_res: torch.Tensor | None = None
@@ -301,14 +300,9 @@ def _cpu_strahler_butterfly_gemm(
     for s in range(n_local_slabs):
         lo = s * k_slab
         hi = min(lo + k_slab, K)
-        if lo >= K or lo >= hi:
-            cur = torch.zeros((M, N), device=a.device, dtype=torch.float32)
-        else:
-            cur = torch.zeros((M, N), device=a.device, dtype=torch.float32)
-            for k0 in range(lo, hi, bk):
-                k1 = min(k0 + bk, hi)
-                for kk in range(k0, k1):
-                    cur = cur + a_f32[:, kk : kk + 1] * w_nk_f32[:, kk : kk + 1].t()
+        cur = torch.zeros((M, N), device=a.device, dtype=torch.float32)
+        for kk in range(lo, hi):
+            cur = cur + a_f32[:, kk : kk + 1] * w_nk_f32[:, kk : kk + 1].t()
 
         merges = _ctz_pos(s + 1)
         for lvl in range(merges):
@@ -375,7 +369,13 @@ def _strahler_butterfly_gemm_impl(
             lib = _STRAHLER_LIB.get(sm_num)
             if lib is not None:
                 a_c = a if a.is_contiguous() else a.contiguous()
-                b_c = b_raw if b_raw.is_contiguous() else b_raw.contiguous()
+                if b_raw.is_contiguous():
+                    b_c = b_raw
+                elif b_raw.ndim == 2 and b_raw.t().is_contiguous():
+                    b_c = b_raw.t()
+                    b_transposed = not b_transposed
+                else:
+                    b_c = b_raw.contiguous()
                 bias_c = (bias if bias.is_contiguous() else bias.contiguous()) if bias is not None else None
                 out = torch.empty((M, N), device=a.device, dtype=eff_out_dtype)
                 dev_idx = a.device.index if a.device.index is not None else torch.cuda.current_device()

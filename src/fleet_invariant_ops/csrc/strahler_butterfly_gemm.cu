@@ -1756,6 +1756,52 @@ __device__ __forceinline__ void compute_slab_mma_sync(
     }
 }
 
+__device__ __forceinline__ void store_mma_quad_epilogue(
+    void* __restrict__ C_raw,
+    const __nv_bfloat16* __restrict__ bias,
+    int M,
+    int N,
+    int out_fp32,
+    int r0,
+    int c0,
+    float v0,
+    float v1,
+    float v2,
+    float v3
+) {
+    const int r1 = r0 + 8;
+    const int c1 = c0 + 1;
+    if (bias != nullptr) {
+        const float b0 = (c0 < N) ? __bfloat162float(bias[c0]) : 0.0f;
+        const float b1 = (c1 < N) ? __bfloat162float(bias[c1]) : 0.0f;
+        v0 = fadd_rn(v0, b0);
+        v1 = fadd_rn(v1, b1);
+        v2 = fadd_rn(v2, b0);
+        v3 = fadd_rn(v3, b1);
+    }
+    if (out_fp32) {
+        float* C = reinterpret_cast<float*>(C_raw);
+        if (r0 < M) {
+            if (c0 < N) C[(int64_t)r0 * N + c0] = v0;
+            if (c1 < N) C[(int64_t)r0 * N + c1] = v1;
+        }
+        if (r1 < M) {
+            if (c0 < N) C[(int64_t)r1 * N + c0] = v2;
+            if (c1 < N) C[(int64_t)r1 * N + c1] = v3;
+        }
+    } else {
+        __nv_bfloat16* C = reinterpret_cast<__nv_bfloat16*>(C_raw);
+        if (r0 < M) {
+            if (c0 < N) C[(int64_t)r0 * N + c0] = __float2bfloat16_rn(v0);
+            if (c1 < N) C[(int64_t)r0 * N + c1] = __float2bfloat16_rn(v1);
+        }
+        if (r1 < M) {
+            if (c0 < N) C[(int64_t)r1 * N + c0] = __float2bfloat16_rn(v2);
+            if (c1 < N) C[(int64_t)r1 * N + c1] = __float2bfloat16_rn(v3);
+        }
+    }
+}
+
 template <int BM, int BN, bool B_TRANSPOSED>
 __global__ __launch_bounds__(128)
 void splitk_l2_butterfly_kernel(
@@ -1805,40 +1851,13 @@ void splitk_l2_butterfly_kernel(
         #pragma unroll
         for (int im = 0; im < WM; ++im) {
             int r0 = row0 + wm_id * (WM * 16) + im * 16 + g_id;
-            int r1 = r0 + 8;
             #pragma unroll
             for (int in = 0; in < WN; ++in) {
                 int c0 = col0 + wn_id * (WN * 8) + in * 8 + t_in_g * 2;
-                int c1 = c0 + 1;
-                float v0 = acc[im][in][0], v1 = acc[im][in][1];
-                float v2 = acc[im][in][2], v3 = acc[im][in][3];
-                if (bias != nullptr) {
-                    float b0 = (c0 < N) ? __bfloat162float(bias[c0]) : 0.0f;
-                    float b1 = (c1 < N) ? __bfloat162float(bias[c1]) : 0.0f;
-                    v0 = fadd_rn(v0, b0); v1 = fadd_rn(v1, b1);
-                    v2 = fadd_rn(v2, b0); v3 = fadd_rn(v3, b1);
-                }
-                if (out_fp32) {
-                    float* C = reinterpret_cast<float*>(C_raw);
-                    if (r0 < M) {
-                        if (c0 < N) C[(int64_t)r0 * N + c0] = v0;
-                        if (c1 < N) C[(int64_t)r0 * N + c1] = v1;
-                    }
-                    if (r1 < M) {
-                        if (c0 < N) C[(int64_t)r1 * N + c0] = v2;
-                        if (c1 < N) C[(int64_t)r1 * N + c1] = v3;
-                    }
-                } else {
-                    __nv_bfloat16* C = reinterpret_cast<__nv_bfloat16*>(C_raw);
-                    if (r0 < M) {
-                        if (c0 < N) C[(int64_t)r0 * N + c0] = __float2bfloat16_rn(v0);
-                        if (c1 < N) C[(int64_t)r0 * N + c1] = __float2bfloat16_rn(v1);
-                    }
-                    if (r1 < M) {
-                        if (c0 < N) C[(int64_t)r1 * N + c0] = __float2bfloat16_rn(v2);
-                        if (c1 < N) C[(int64_t)r1 * N + c1] = __float2bfloat16_rn(v3);
-                    }
-                }
+                store_mma_quad_epilogue(
+                    C_raw, bias, M, N, out_fp32, r0, c0,
+                    acc[im][in][0], acc[im][in][1], acc[im][in][2], acc[im][in][3]
+                );
             }
         }
         return;
@@ -2024,41 +2043,14 @@ void strahler_generic_64x64_kernel(
             #pragma unroll
             for (int im = 0; im < 2; ++im) {
                 int r0 = row0 + wm_id * 32 + im * 16 + g_id;
-                int r1 = r0 + 8;
                 #pragma unroll
                 for (int in = 0; in < 4; ++in) {
                     int c0 = col0 + wn_id * 32 + in * 8 + t_in_g * 2;
-                    int c1 = c0 + 1;
                     int base = im * 16 + in * 4;
-                    float v0 = cur[base + 0], v1 = cur[base + 1];
-                    float v2 = cur[base + 2], v3 = cur[base + 3];
-                    if (bias != nullptr) {
-                        float b0 = (c0 < N) ? __bfloat162float(bias[c0]) : 0.0f;
-                        float b1 = (c1 < N) ? __bfloat162float(bias[c1]) : 0.0f;
-                        v0 = fadd_rn(v0, b0); v1 = fadd_rn(v1, b1);
-                        v2 = fadd_rn(v2, b0); v3 = fadd_rn(v3, b1);
-                    }
-                    if (out_fp32) {
-                        float* C = reinterpret_cast<float*>(C_raw);
-                        if (r0 < M) {
-                            if (c0 < N) C[(int64_t)r0 * N + c0] = v0;
-                            if (c1 < N) C[(int64_t)r0 * N + c1] = v1;
-                        }
-                        if (r1 < M) {
-                            if (c0 < N) C[(int64_t)r1 * N + c0] = v2;
-                            if (c1 < N) C[(int64_t)r1 * N + c1] = v3;
-                        }
-                    } else {
-                        __nv_bfloat16* C = reinterpret_cast<__nv_bfloat16*>(C_raw);
-                        if (r0 < M) {
-                            if (c0 < N) C[(int64_t)r0 * N + c0] = __float2bfloat16_rn(v0);
-                            if (c1 < N) C[(int64_t)r0 * N + c1] = __float2bfloat16_rn(v1);
-                        }
-                        if (r1 < M) {
-                            if (c0 < N) C[(int64_t)r1 * N + c0] = __float2bfloat16_rn(v2);
-                            if (c1 < N) C[(int64_t)r1 * N + c1] = __float2bfloat16_rn(v3);
-                        }
-                    }
+                    store_mma_quad_epilogue(
+                        C_raw, bias, M, N, out_fp32, r0, c0,
+                        cur[base + 0], cur[base + 1], cur[base + 2], cur[base + 3]
+                    );
                 }
             }
         } else {
@@ -2211,6 +2203,20 @@ void h100_swapab_wgmma_f2_probe_kernel(
 // Compact Host Launchers
 // ----------------------------------------------------------------------------
 
+template <auto Fn, int SMEM_BYTES>
+static inline bool ensure_max_dyn_smem(int dev_idx) {
+    static bool attr_set[64] = {false};
+    int dev = dev_idx;
+    if (dev < 0) cudaGetDevice(&dev);
+    if (dev >= 0 && dev < 64 && !attr_set[dev]) {
+        if (cudaFuncSetAttribute(Fn, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES) != cudaSuccess) {
+            return false;
+        }
+        attr_set[dev] = true;
+    }
+    return true;
+}
+
 #ifdef FIO_TARGET_SM100
 template <int MODE, int NUM_STAGES, bool B_TRANSPOSED>
 int launch_b200_impl(
@@ -2227,13 +2233,7 @@ int launch_b200_impl(
         }
         constexpr int SMEM_BYTES = NUM_STAGES * (128 * 64 * 2 + 64 * 128 * 2) + 10240 + 512;
         auto* fn = b200_strahler_128x128_kernel<NUM_STAGES, B_TRANSPOSED>;
-        static bool attr_set[64] = {false};
-        int dev = dev_idx;
-        if (dev < 0) cudaGetDevice(&dev);
-        if (dev >= 0 && dev < 64 && !attr_set[dev]) {
-            if (cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES) != cudaSuccess) return -3;
-            attr_set[dev] = true;
-        }
+        if (!ensure_max_dyn_smem<b200_strahler_128x128_kernel<NUM_STAGES, B_TRANSPOSED>, SMEM_BYTES>(dev_idx)) return -3;
         int num_tiles = ((M + 127) / 128) * ((N + 127) / 128);
         int grid_x = num_tiles < num_sms ? num_tiles : num_sms;
         fn<<<grid_x, 192, SMEM_BYTES, stream>>>(
@@ -2250,13 +2250,7 @@ int launch_b200_impl(
         }
         constexpr int SMEM_BYTES = NUM_STAGES * (128 * 64 * 2 + 64 * 64 * 2) + 32768 + 512;
         auto* fn = b200_strahler_128x64_kernel<NUM_STAGES, B_TRANSPOSED>;
-        static bool attr_set[64] = {false};
-        int dev = dev_idx;
-        if (dev < 0) cudaGetDevice(&dev);
-        if (dev >= 0 && dev < 64 && !attr_set[dev]) {
-            if (cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES) != cudaSuccess) return -3;
-            attr_set[dev] = true;
-        }
+        if (!ensure_max_dyn_smem<b200_strahler_128x64_kernel<NUM_STAGES, B_TRANSPOSED>, SMEM_BYTES>(dev_idx)) return -3;
         int num_tiles = ((M + 127) / 128) * ((N + 63) / 64);
         int grid_x = num_tiles < num_sms ? num_tiles : num_sms;
         fn<<<grid_x, 192, SMEM_BYTES, stream>>>(
@@ -2287,13 +2281,7 @@ int launch_h100_impl(
         constexpr int STAGE_BYTES = 128 * 64 * 2 + 64 * 128 * 2;
         constexpr int SMEM_BYTES = NUM_STAGES * STAGE_BYTES + 2 * 32768 + 512;
         auto* fn = h100_strahler_128x128_kernel<NUM_STAGES, B_TRANSPOSED>;
-        static bool attr_set[64] = {false};
-        int dev = dev_idx;
-        if (dev < 0) cudaGetDevice(&dev);
-        if (dev >= 0 && dev < 64 && !attr_set[dev]) {
-            if (cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES) != cudaSuccess) return -3;
-            attr_set[dev] = true;
-        }
+        if (!ensure_max_dyn_smem<h100_strahler_128x128_kernel<NUM_STAGES, B_TRANSPOSED>, SMEM_BYTES>(dev_idx)) return -3;
         int num_tiles = ((M + 127) / 128) * ((N + 127) / 128);
         int grid_x = num_tiles < num_sms ? num_tiles : num_sms;
         fn<<<grid_x, 256, SMEM_BYTES, stream>>>(
@@ -2306,13 +2294,7 @@ int launch_h100_impl(
         constexpr int STAGE_BYTES = 64 * 64 * 2 + 64 * 128 * 2;
         constexpr int SMEM_BYTES = NUM_STAGES * STAGE_BYTES + 3 * 32768 + 512;
         auto* fn = h100_strahler_64x128_kernel<NUM_STAGES, B_TRANSPOSED>;
-        static bool attr_set[64] = {false};
-        int dev = dev_idx;
-        if (dev < 0) cudaGetDevice(&dev);
-        if (dev >= 0 && dev < 64 && !attr_set[dev]) {
-            if (cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES) != cudaSuccess) return -3;
-            attr_set[dev] = true;
-        }
+        if (!ensure_max_dyn_smem<h100_strahler_64x128_kernel<NUM_STAGES, B_TRANSPOSED>, SMEM_BYTES>(dev_idx)) return -3;
         int num_tiles = ((M + 63) / 64) * ((N + 127) / 128);
         int grid_x = num_tiles < num_sms ? num_tiles : num_sms;
         fn<<<grid_x, 160, SMEM_BYTES, stream>>>(
@@ -2357,13 +2339,7 @@ int launch_generic_impl(
 ) {
     constexpr int SMEM_BYTES = 4 * 64 * 72 * 2 + 4 * 64 * 64 * 4;
     auto* fn = strahler_generic_64x64_kernel<B_TRANSPOSED>;
-    static bool attr_set[64] = {false};
-    int dev = dev_idx;
-    if (dev < 0) cudaGetDevice(&dev);
-    if (dev >= 0 && dev < 64 && !attr_set[dev]) {
-        if (cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES) != cudaSuccess) return -3;
-        attr_set[dev] = true;
-    }
+    if (!ensure_max_dyn_smem<strahler_generic_64x64_kernel<B_TRANSPOSED>, SMEM_BYTES>(dev_idx)) return -3;
     int num_tiles = ((M + 63) / 64) * ((N + 63) / 64);
     fn<<<num_tiles, 128, SMEM_BYTES, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(A),
