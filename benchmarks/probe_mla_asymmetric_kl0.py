@@ -391,6 +391,7 @@ def _run_part_a_on_gpu() -> dict[str, Any]:
         _mla_latent_attention_forward,
         asymmetric_linear,
         asymmetric_mla_attention,
+        load_flash_mla_extension,
         mla_absorbed_forward,
     )
     from fleet_invariant_ops.ops import batch_invariant_bmm
@@ -401,6 +402,8 @@ def _run_part_a_on_gpu() -> dict[str, Any]:
     cc_maj, cc_min = torch.cuda.get_device_capability(0)
     cc_str = f"sm_{cc_maj}{cc_min}"
     fio.init_fleet_invariant_ops(dev)
+    flash_mla_cuda_meta = load_flash_mla_extension(dev)
+    assert flash_mla_cuda_meta.get("available", False), f"C++ FlashMLA extension failed: {flash_mla_cuda_meta}"
 
     # Strict >= 3x B200 L2 (126 MiB * 3 = 378 MiB -> 400 MiB flush buffer)
     l2_flush = torch.empty((100 * 1024 * 1024,), dtype=torch.float32, device=dev)
@@ -511,8 +514,16 @@ def _run_part_a_on_gpu() -> dict[str, Any]:
         uncomp_fb_ms = bench_cold_ms(uncomp_fwd_bwd, n_warm=3, n_rep=n_rep)
         uncomp_bwd_ms = max(uncomp_fb_ms - uncomp_fwd_ms, 0.0)
 
-        # 2. Ours: Fleet-invariant absorbed primal forward + AsymmetricMLAFn cached-(O_abs, LSE_abs) backward
+        # 2. Ours: C++ wgmma/tcgen05 absorbed primal forward (`backend="auto"`) + AsymmetricMLAFn cached-(O_abs, LSE_abs) bwd
         o_abs, lse_abs = mla_absorbed_forward(qn, qr, ck, kr, wuk, wuv, s_split=s_split, is_causal=True)
+        o_triton, lse_triton = mla_absorbed_forward(
+            qn, qr, ck, kr, wuk, wuv, s_split=s_split, is_causal=True, backend="triton"
+        )
+        cpp_vs_triton_o_flips = int((o_abs.view(torch.uint16) != o_triton.view(torch.uint16)).sum().item())
+        cpp_vs_triton_lse_flips = int((lse_abs.view(torch.uint32) != lse_triton.view(torch.uint32)).sum().item())
+        assert cpp_vs_triton_o_flips == 0 and cpp_vs_triton_lse_flips == 0, (
+            f"C++ vs Triton mismatch at S={S}: o_flips={cpp_vs_triton_o_flips}, lse_flips={cpp_vs_triton_lse_flips}"
+        )
         parity_hashes[f"prefill_S{S}_o"] = _sha256_tensor(o_abs)
         parity_hashes[f"prefill_S{S}_lse"] = _sha256_tensor(lse_abs)
 
@@ -522,7 +533,32 @@ def _run_part_a_on_gpu() -> dict[str, Any]:
         def ours_fwd_only(qn_=qn, qr_=qr, ck_=ck, kr_=kr):
             return mla_absorbed_forward(qn_, qr_, ck_, kr_, wuk, wuv, s_split=s_split, is_causal=True)
 
+        def triton_fwd_only(qn_=qn, qr_=qr, ck_=ck, kr_=kr):
+            return mla_absorbed_forward(qn_, qr_, ck_, kr_, wuk, wuv, s_split=s_split, is_causal=True, backend="triton")
+
         ours_fwd_ms = bench_cold_ms(ours_fwd_only, n_warm=4, n_rep=n_rep)
+        triton_fwd_ms = bench_cold_ms(triton_fwd_only, n_warm=3, n_rep=max(5, n_rep - 4))
+
+        # Also isolate core absorbed latent attention ms/TFLOP/s (excluding q_abs / o_abs BMMs)
+        with torch.no_grad():
+            qn_h = qn.reshape(S, H, d_nope).transpose(0, 1)
+            q_abs_pre = batch_invariant_bmm(qn_h, wuk).transpose(0, 1).contiguous().view(1, S, H, d_c)
+            q_pos_s = torch.arange(S, device=dev, dtype=torch.int32)
+            o_lat_pre, lse_pre = _mla_latent_attention_forward(q_abs_pre, qr, ck, kr, q_pos_s, sm_scale, s_split=s_split)
+
+        def latent_cpp_only(qa_=q_abs_pre, qr_=qr, ck_=ck, kr_=kr, qp_=q_pos_s):
+            return _mla_latent_attention_forward(qa_, qr_, ck_, kr_, qp_, sm_scale, s_split=s_split, backend="cuda")
+
+        def latent_triton_only(qa_=q_abs_pre, qr_=qr, ck_=ck, kr_=kr, qp_=q_pos_s):
+            return _mla_latent_attention_forward(qa_, qr_, ck_, kr_, qp_, sm_scale, s_split=s_split, backend="triton")
+
+        ours_latent_fwd_ms = bench_cold_ms(latent_cpp_only, n_warm=4, n_rep=n_rep)
+        triton_latent_fwd_ms = bench_cold_ms(latent_triton_only, n_warm=3, n_rep=max(5, n_rep - 4))
+
+        # Causal absorbed latent core attention FLOPs: 2 * H * (S*(S+1)/2) * (d_c + d_rope + d_c)
+        latent_flops = float(H) * float(S) * float(S + 1) * float(2 * d_c + d_rope)
+        ours_latent_tflops = (latent_flops / (ours_latent_fwd_ms * 1e-3)) / 1e12
+        triton_latent_tflops = (latent_flops / (triton_latent_fwd_ms * 1e-3)) / 1e12
 
         def ours_fwd_bwd(qn_=qn, qr_=qr, ck_=ck, kr_=kr, go_=grad_o):
             qn_g = qn_.detach().requires_grad_(True)
@@ -555,12 +591,6 @@ def _run_part_a_on_gpu() -> dict[str, Any]:
             offload_fb_ms = bench_cold_ms(ours_offload_fb, n_warm=2, n_rep=max(5, n_rep - 4))
 
         # 3. Symmetric Absorbed (F_1): absorbed forward + real tiled Triton absorbed backward
-        with torch.no_grad():
-            qn_h = qn.reshape(S, H, d_nope).transpose(0, 1)
-            q_abs_pre = batch_invariant_bmm(qn_h, wuk).transpose(0, 1).contiguous().view(1, S, H, d_c)
-            q_pos_s = torch.arange(S, device=dev, dtype=torch.int32)
-            o_lat_pre, lse_pre = _mla_latent_attention_forward(q_abs_pre, qr, ck, kr, q_pos_s, sm_scale, s_split=s_split)
-
         def sym_bwd_call(qn_=qn, qa_=q_abs_pre, qr_=qr, ck_=ck, kr_=kr, ol_=o_lat_pre, lp_=lse_pre, go_=grad_o):
             return run_sym_abs_bwd(qn_, qa_, qr_, ck_, kr_, wuk, wuv, ol_, lp_, go_, sm_scale)
 
@@ -569,11 +599,9 @@ def _run_part_a_on_gpu() -> dict[str, Any]:
         sym_abs_4f_ms = 2.0 * ours_fwd_ms + sym_abs_bwd_ms
 
         # Effective 4F (activation ckpt) and 5F (veRL old_log_prob) MLA layer times:
-        # Stock Uncompressed 4F = 2*fwd_uncomp + bwd_uncomp; 5F = 3*fwd_uncomp + bwd_uncomp
-        # Ours Cached-(O_abs, LSE_abs) 4F = 1*fwd_abs + 1*bwd_uncomp (0 second attn fwd!) and deletes 1F old_log_prob!
         uncomp_4f_ms = 2.0 * uncomp_fwd_ms + uncomp_bwd_ms
         uncomp_5f_ms = 3.0 * uncomp_fwd_ms + uncomp_bwd_ms
-        ours_cached_4f_ms = ours_fb_ms  # 1x absorbed fwd + 1x cached-O/LSE uncomp bwd (0 recompute attn fwd!)
+        ours_cached_4f_ms = ours_fb_ms
 
         prefill_results[f"S_{S}"] = {
             "S": S,
@@ -587,6 +615,15 @@ def _run_part_a_on_gpu() -> dict[str, Any]:
             "sym_absorbed_bwd_ms": round(sym_abs_bwd_ms, 4),
             "sym_absorbed_3f_ms": round(sym_abs_3f_ms, 4),
             "sym_absorbed_4f_ms": round(sym_abs_4f_ms, 4),
+            "triton_fwd_ms": round(triton_fwd_ms, 4),
+            "triton_latent_fwd_ms": round(triton_latent_fwd_ms, 4),
+            "triton_latent_tflops": round(triton_latent_tflops, 2),
+            "ours_latent_fwd_ms": round(ours_latent_fwd_ms, 4),
+            "ours_latent_tflops": round(ours_latent_tflops, 2),
+            "cpp_vs_triton_latent_speedup": round(triton_latent_fwd_ms / ours_latent_fwd_ms, 3),
+            "cpp_vs_triton_fwd_speedup": round(triton_fwd_ms / ours_fwd_ms, 3),
+            "cpp_vs_triton_o_flips": cpp_vs_triton_o_flips,
+            "cpp_vs_triton_lse_flips": cpp_vs_triton_lse_flips,
             "ours_fwd_ms": round(ours_fwd_ms, 4),
             "ours_bwd_ms": round(ours_bwd_ms, 4),
             "ours_cached_4f_ms": round(ours_cached_4f_ms, 4),
@@ -619,18 +656,25 @@ def _run_part_a_on_gpu() -> dict[str, Any]:
             qn_all[:, t : t + 1], qr_all[:, t : t + 1], ck_all, kr_all,
             wuk, wuv, q_pos=q_pos_t, s_split=s_split, is_causal=True, force_path="inkernel",
         )
+        o_tri_t, lse_tri_t = mla_absorbed_forward(
+            qn_all[:, t : t + 1], qr_all[:, t : t + 1], ck_all, kr_all,
+            wuk, wuv, q_pos=q_pos_t, s_split=s_split, is_causal=True, backend="triton",
+        )
         flips_dyn = int((o_dyn.view(torch.uint16) != o_16k[:, t : t + 1].view(torch.uint16)).sum().item())
         flips_stat = int((o_stat.view(torch.uint16) != o_16k[:, t : t + 1].view(torch.uint16)).sum().item())
         flips_ab = int((o_path_a.view(torch.uint16) != o_path_b.view(torch.uint16)).sum().item())
+        flips_cpp_tri = int((o_stat.view(torch.uint16) != o_tri_t.view(torch.uint16)).sum().item())
         lse_flips = (
             int((lse_dyn.view(torch.uint32) != lse_16k[:, :, t : t + 1].view(torch.uint32)).sum().item())
             + int((lse_stat.view(torch.uint32) != lse_16k[:, :, t : t + 1].view(torch.uint32)).sum().item())
             + int((lse_path_a.view(torch.uint32) != lse_path_b.view(torch.uint32)).sum().item())
+            + int((lse_stat.view(torch.uint32) != lse_tri_t.view(torch.uint32)).sum().item())
         )
         decode_prefill_parity[f"pos_{t}"] = {
             "dynamic_o_flips": flips_dyn,
             "static_o_flips": flips_stat,
             "path_a_vs_b_o_flips": flips_ab,
+            "cpp_vs_triton_o_flips": flips_cpp_tri,
             "lse_fp32_flips": lse_flips,
         }
         parity_hashes[f"decode_pos{t}_o"] = _sha256_tensor(o_dyn)
@@ -662,16 +706,29 @@ def _run_part_a_on_gpu() -> dict[str, Any]:
             o_cur, lse_cur = mla_absorbed_forward(
                 qn_b, qr_b, ck_b, kr_b, wuk, wuv, q_pos=q_pos_d, s_split=s_split, is_causal=True
             )
+            o_cur_tri, lse_cur_tri = mla_absorbed_forward(
+                qn_b, qr_b, ck_b, kr_b, wuk, wuv, q_pos=q_pos_d, s_split=s_split, is_causal=True, backend="triton"
+            )
             batch_o_flips = int((o_cur.view(torch.uint16) != o_b16_ref[:B_cur].view(torch.uint16)).sum().item())
             batch_lse_flips = int((lse_cur.view(torch.uint32) != lse_b16_ref[:B_cur].view(torch.uint32)).sum().item())
+            cpp_tri_dec_flips = (
+                int((o_cur.view(torch.uint16) != o_cur_tri.view(torch.uint16)).sum().item())
+                + int((lse_cur.view(torch.uint32) != lse_cur_tri.view(torch.uint32)).sum().item())
+            )
 
             def ours_dec_call(qn_=qn_b, qr_=qr_b, ck_=ck_b, kr_=kr_b, qp_=q_pos_d):
                 return mla_absorbed_forward(qn_, qr_, ck_, kr_, wuk, wuv, q_pos=qp_, s_split=s_split, is_causal=True)
+
+            def triton_dec_call(qn_=qn_b, qr_=qr_b, ck_=ck_b, kr_=kr_b, qp_=q_pos_d):
+                return mla_absorbed_forward(
+                    qn_, qr_, ck_, kr_, wuk, wuv, q_pos=qp_, s_split=s_split, is_causal=True, backend="triton"
+                )
 
             def unsplit_dec_call(qn_=qn_b, qr_=qr_b, ck_=ck_b, kr_=kr_b, qp_=q_pos_d, sp_=S_kv):
                 return mla_absorbed_forward(qn_, qr_, ck_, kr_, wuk, wuv, q_pos=qp_, s_split=sp_, is_causal=True)
 
             ours_us = bench_cold_ms(ours_dec_call, n_warm=5, n_rep=20) * 1e3
+            triton_us = bench_cold_ms(triton_dec_call, n_warm=4, n_rep=15) * 1e3
             unsplit_us = bench_cold_ms(unsplit_dec_call, n_warm=5, n_rep=20) * 1e3
 
             # Uncompressed decode roofline wall (only for B <= 4 so we don't OOM 16 * 32K * 128 * 192!)
@@ -691,12 +748,16 @@ def _run_part_a_on_gpu() -> dict[str, Any]:
                 "B": B_cur,
                 "S_kv": S_kv,
                 "ours_split2048_us": round(ours_us, 2),
+                "triton_split2048_us": round(triton_us, 2),
                 "unsplit_absorbed_us": round(unsplit_us, 2),
                 "uncomp_decode_us": round(uncomp_dec_us, 2) if uncomp_dec_us is not None else None,
+                "cpp_vs_triton_speedup": round(triton_us / ours_us, 3),
                 "speedup_vs_unsplit": round(unsplit_us / ours_us, 3),
+                "triton_speedup_vs_unsplit": round(unsplit_us / triton_us, 3),
                 "speedup_vs_uncomp": round(uncomp_dec_us / ours_us, 2) if uncomp_dec_us is not None else None,
                 "batch_invariance_o_flips": batch_o_flips,
                 "batch_invariance_lse_flips": batch_lse_flips,
+                "cpp_vs_triton_flips": cpp_tri_dec_flips,
             }
 
     # --- GPU Gradient Fidelity vs Exact FP64 Oracle (H=16, d_nope=128, d_rope=64, d_c=512, d_v=128, S=512) ---
@@ -826,6 +887,7 @@ def _run_part_a_on_gpu() -> dict[str, Any]:
         "device": dev_name,
         "cc": cc_str,
         "sdpa_bwd_backend": sdpa_bwd_backend,
+        "flash_mla_cuda_meta": flash_mla_cuda_meta,
         "prefill": prefill_results,
         "decode": decode_results,
         "decode_prefill_parity": decode_prefill_parity,
@@ -855,7 +917,7 @@ def run_part_a_b200() -> dict[str, Any]:
 
 
 def _build_rl_mla_moe_model(device: Any):
-    """4-layer MLA (H=8, d_nope=64, d_rope=32, d_c=128, d_v=64, D=256) + Top-8-of-64 SwiGLU MoE transformer."""
+    """4-layer MLA (H=8, d_nope=64, d_rope=64, d_c=128, d_v=64, D=256) + Top-8-of-64 SwiGLU MoE transformer."""
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
@@ -979,7 +1041,7 @@ def _build_rl_mla_moe_model(device: Any):
             D: int = 256,
             H: int = 8,
             d_nope: int = 64,
-            d_rope: int = 32,
+            d_rope: int = 64,
             d_c: int = 128,
             d_v: int = 64,
             E: int = 64,
@@ -1148,14 +1210,17 @@ def _unpack_state_dict(raw: bytes, device: Any) -> dict[str, Any]:
 
 def _send_weights(q: Any, arm: str, step: int, raw: bytes, chunk_bytes: int = 768 * 1024) -> None:
     n_parts = (len(raw) + chunk_bytes - 1) // chunk_bytes
-    for idx in range(n_parts):
-        q.put({
+    items = [
+        {
             "arm": arm,
             "step": step,
             "idx": idx,
             "n_parts": n_parts,
             "data": raw[idx * chunk_bytes : (idx + 1) * chunk_bytes],
-        })
+        }
+        for idx in range(n_parts)
+    ]
+    q.put_many(items)
 
 
 def _recv_weights(q: Any, arm: str, step: int) -> bytes:
@@ -1163,10 +1228,12 @@ def _recv_weights(q: Any, arm: str, step: int) -> bytes:
     assert first["arm"] == arm and first["step"] == step and first["idx"] == 0
     n_parts = first["n_parts"]
     parts = [first["data"]]
-    for expected in range(1, n_parts):
-        part = q.get(timeout=300)
-        assert part["arm"] == arm and part["step"] == step and part["idx"] == expected
-        parts.append(part["data"])
+    while len(parts) < n_parts:
+        batch = q.get_many(n_parts - len(parts), block=True, timeout=300)
+        for part in batch:
+            expected = len(parts)
+            assert part["arm"] == arm and part["step"] == step and part["idx"] == expected
+            parts.append(part["data"])
     return b"".join(parts)
 
 
@@ -1357,19 +1424,23 @@ def main() -> None:
     print(f"  Cross-chip SHA-256 parity: {sum(1 for v in cross_chip.values() if v['match'])}/{len(cross_chip)} EXACT MATCH")
 
     for label, res in (("H100", res_h100), ("B200", res_b200)):
-        print(f"\n  === {label} DeepSeek-V3 MLA Prefill/Trainer (ms, cold-L2) ===")
+        cu_meta = res["flash_mla_cuda_meta"]
+        print(f"\n  === {label} DeepSeek-V3 MLA Prefill/Trainer (ms, cold-L2; C++ {cu_meta.get('arch_flag')}, zero_spills={cu_meta.get('all_zero_spills')}) ===")
         for sk, rv in res["prefill"].items():
             print(
                 f"    {sk}: Uncomp(4F={rv['uncomp_4f_ms']}ms, 5F={rv['uncomp_5f_verl_ms']}ms, flips={rv['uncomp_bf16_flip_pct_vs_absorbed']}%) | "
                 f"SymAbs(4F={rv['sym_absorbed_4f_ms']}ms) | "
-                f"Ours(fwd={rv['ours_fwd_ms']}ms, bwd={rv['ours_bwd_ms']}ms, 4F={rv['ours_cached_4f_ms']}ms, "
-                f"vsSymAbs4F={rv['speedup_vs_sym_absorbed_4f']}x, vsUncomp5F={rv['ratio_vs_uncomp_5f_verl']}x)"
+                f"TritonFwd={rv['triton_fwd_ms']}ms (lat={rv['triton_latent_fwd_ms']}ms, {rv['triton_latent_tflops']}TF) | "
+                f"OursC++(fwd={rv['ours_fwd_ms']}ms [lat={rv['ours_latent_fwd_ms']}ms, {rv['ours_latent_tflops']}TF, {rv['cpp_vs_triton_latent_speedup']}x], "
+                f"bwd={rv['ours_bwd_ms']}ms, 4F={rv['ours_cached_4f_ms']}ms, "
+                f"vsSymAbs4F={rv['speedup_vs_sym_absorbed_4f']}x, vsUncomp4F={rv['ratio_vs_uncomp_4f']}x, vsUncomp5F={rv['ratio_vs_uncomp_5f_verl']}x)"
             )
         print(f"  === {label} DeepSeek-V3 MLA Decode (us, cold-L2) ===")
         for dk, dv in res["decode"].items():
             print(
-                f"    {dk}: Ours(S_split=2048)={dv['ours_split2048_us']}us | Unsplit={dv['unsplit_absorbed_us']}us ({dv['speedup_vs_unsplit']}x) | "
-                f"Uncomp={dv['uncomp_decode_us']}us | batch_flips={dv['batch_invariance_o_flips']}"
+                f"    {dk}: OursC++={dv['ours_split2048_us']}us | TritonFixed={dv['triton_split2048_us']}us ({dv['cpp_vs_triton_speedup']}x) | "
+                f"Unsplit={dv['unsplit_absorbed_us']}us (C++ {dv['speedup_vs_unsplit']}x, Tri {dv['triton_speedup_vs_unsplit']}x) | "
+                f"Uncomp={dv['uncomp_decode_us']}us | flips(batch={dv['batch_invariance_o_flips']}, cpp_vs_tri={dv['cpp_vs_triton_flips']})"
             )
         print(f"  {label} grad cosines vs FP64: {res['grad_cosines_vs_fp64']}")
         print(f"  {label} 256-MoE CheckpointError test: {res['moe_256_checkpoint_test']}")
@@ -1414,7 +1485,7 @@ def main() -> None:
                 "b_roll": b_prompts * g_group,
                 "l_prompt": l_prompt,
                 "n_gen": n_gen,
-                "model": "4L_MLA(H=8,dn=64,dr=32,dc=128,dv=64,D=256)+SwiGLUMoE(E=64,k=8,dffn=64)",
+                "model": "4L_MLA(H=8,dn=64,dr=64,dc=128,dv=64,D=256)+SwiGLUMoE(E=64,k=8,dffn=64)",
             },
             "sampler": res_samp,
             "trainer": res_trn,
