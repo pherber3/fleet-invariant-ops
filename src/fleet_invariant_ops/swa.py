@@ -74,11 +74,53 @@ def _get_q_pos_int32_slice(device: torch.device, start: int, end: int) -> torch.
     return get_q_pos_int32_slice(device, start, end, capturing=_is_stream_capturing())
 
 
-def swa_ring_num_pages(window_size: int, block_n: int = SWA_BLOCK_N) -> int:
-    """Return minimum physical ring-buffer page count `(W + P - 1) // P + 1` (`17` for `W=1024, P=64`)."""
+def _resolve_swa_window(
+    window_size: int | None = None,
+    window_size_left: int | None = None,
+) -> int:
+    """
+    Resolve sliding-window width into canonical total attended token count `W >= 1` (`q - W + 1 <= k <= q`).
+
+    Accepts mutually exclusively:
+      - `window_size=W` (HuggingFace convention: total attended tokens including `q`, `W >= 1`), or
+      - `window_size_left=L` (FlashAttention / vLLM convention: strictly preceding tokens, `L >= 0`, `W = L + 1`).
+    """
+    if isinstance(window_size, tuple) or isinstance(window_size_left, tuple):
+        raise TypeError(
+            "Tuple window arguments like (left, right) are ambiguous between total-width W and FlashAttention "
+            "window_size=(W-1, 0); pass either window_size=W (total tokens) or window_size_left=W-1 (preceding tokens)."
+        )
+    if window_size is not None and window_size_left is not None:
+        raise ValueError(
+            "Pass either window_size=W (total tokens) or window_size_left=W-1 (preceding tokens), not both."
+        )
+    if window_size is None and window_size_left is None:
+        raise ValueError(
+            "Must specify either window_size=W (total tokens) or window_size_left=W-1 (preceding tokens)."
+        )
+    if window_size_left is not None:
+        if isinstance(window_size_left, bool) or not isinstance(window_size_left, int):
+            raise TypeError(f"window_size_left must be an int >= 0, got {type(window_size_left).__name__}")
+        if window_size_left < 0:
+            raise ValueError(f"window_size_left must be >= 0, got {window_size_left}")
+        return window_size_left + 1
+    assert window_size is not None
+    if isinstance(window_size, bool) or not isinstance(window_size, int):
+        raise TypeError(f"window_size must be an int >= 1, got {type(window_size).__name__}")
     if window_size < 1:
         raise ValueError(f"window_size must be >= 1, got {window_size}")
-    return (window_size + block_n - 1) // block_n + 1
+    return window_size
+
+
+def swa_ring_num_pages(
+    window_size: int | None = None,
+    block_n: int = SWA_BLOCK_N,
+    *,
+    window_size_left: int | None = None,
+) -> int:
+    """Return minimum physical ring-buffer page count `(W + P - 1) // P + 1` (`17` for `W=1024, P=64`)."""
+    w = _resolve_swa_window(window_size, window_size_left)
+    return (w + block_n - 1) // block_n + 1
 
 
 # ==============================================================================
@@ -1526,7 +1568,8 @@ def swa_forward(
     k: torch.Tensor,
     v: torch.Tensor,
     *,
-    window_size: int,
+    window_size: int | None = None,
+    window_size_left: int | None = None,
     q_pos: torch.Tensor | None = None,
     q_start_pos: int | None = None,
     sinks: torch.Tensor | None = None,
@@ -1543,11 +1586,11 @@ def swa_forward(
       - `(W/64)+1`-page ring-buffer decode (`S = 1..k`), irregular chunked prefill, and full prefill
       - Cross-chip `H100 (sm_90)` == `B200 (sm_100a)` (BF16/FP16)
     Supports optional per-head attention `sinks` and exact `O(S * W)` Tensor-Core autograd backward.
+    Accepts either `window_size=W` (total attended tokens) or `window_size_left=W-1` (strictly preceding tokens).
     Pass `q_start_pos` for contiguous causal ranges `[q_start_pos, q_start_pos + S_q)` to avoid
     GPU->CPU syncs during differentiable training.
     """
-    if window_size < 1:
-        raise ValueError(f"window_size must be >= 1, got {window_size}")
+    w_resolved = _resolve_swa_window(window_size, window_size_left)
     _B, _H_q, S_q, D_h = q.shape
     scale = (1.0 / math.sqrt(D_h)) if sm_scale is None else float(sm_scale)
 
@@ -1568,13 +1611,13 @@ def swa_forward(
             else:
                 q_sp = int(q_pos[0].item())
             return _SWAAutogradFn.apply(
-                q, k, v, sinks, q_sp, k_base_pos, window_size, scale, slab_pages
+                q, k, v, sinks, q_sp, k_base_pos, w_resolved, scale, slab_pages
             )
         if q_pos is None:
             q_sp = (k_base_pos + int(k.shape[2]) - S_q) if q_start_pos is None else int(q_start_pos)
             q_pos = _get_q_pos_int32_slice(q.device, q_sp, q_sp + S_q)
         return _swa_eager_differentiable_ref(
-            q, k, v, q_pos, window_size, sm_scale=scale, sinks=sinks, k_base_pos=k_base_pos
+            q, k, v, q_pos, w_resolved, sm_scale=scale, sinks=sinks, k_base_pos=k_base_pos
         )
 
     if q_pos is None:
@@ -1588,7 +1631,7 @@ def swa_forward(
 
     if q.is_cuda and HAS_TRITON and q.dtype in (torch.bfloat16, torch.float16):
         out, _ = _swa_forward_cuda(
-            q, k, v, q_pos, window_size,
+            q, k, v, q_pos, w_resolved,
             sm_scale=scale,
             sinks=sinks,
             k_base_pos=k_base_pos,
@@ -1600,11 +1643,11 @@ def swa_forward(
 
     if q.dtype == torch.float64 and kv_ring_pages == 0 and slab_pages == 0:
         return _swa_eager_differentiable_ref(
-            q, k, v, q_pos, window_size, sm_scale=scale, sinks=sinks, k_base_pos=k_base_pos
+            q, k, v, q_pos, w_resolved, sm_scale=scale, sinks=sinks, k_base_pos=k_base_pos
         )
 
     res = _swa_forward_cpu_ref(
-        q, k, v, q_pos, window_size,
+        q, k, v, q_pos, w_resolved,
         sm_scale=scale,
         sinks=sinks,
         k_base_pos=k_base_pos,
@@ -1632,17 +1675,21 @@ class SWARingKVCache:
         self,
         batch_size: int,
         num_kv_heads: int,
-        window_size: int,
-        head_dim: int,
+        window_size: int | None = None,
+        head_dim: int | None = None,
         *,
+        window_size_left: int | None = None,
         dtype: torch.dtype = torch.bfloat16,
         device: torch.device | str = "cpu",
     ) -> None:
+        if head_dim is None:
+            raise TypeError("SWARingKVCache requires head_dim")
+        w_resolved = _resolve_swa_window(window_size, window_size_left)
         self.batch_size = batch_size
         self.num_kv_heads = num_kv_heads
-        self.window_size = window_size
+        self.window_size = w_resolved
         self.head_dim = head_dim
-        self.n_ring_pages = swa_ring_num_pages(window_size, SWA_BLOCK_N)
+        self.n_ring_pages = swa_ring_num_pages(w_resolved, SWA_BLOCK_N)
         self.capacity = self.n_ring_pages * SWA_BLOCK_N
         self.dtype = dtype
         self.device = torch.device(device)
@@ -1801,8 +1848,9 @@ class SWATransformerBlock(nn.Module):
         hidden_size: int,
         num_heads: int,
         num_kv_heads: int,
-        window_size: int,
+        window_size: int | None = None,
         *,
+        window_size_left: int | None = None,
         intermediate_size: int | None = None,
         use_sinks: bool = False,
         slab_pages: int = 0,
@@ -1812,11 +1860,12 @@ class SWATransformerBlock(nn.Module):
         super().__init__()
         if hidden_size % num_heads != 0:
             raise ValueError(f"hidden_size={hidden_size} must be divisible by num_heads={num_heads}")
+        w_resolved = _resolve_swa_window(window_size, window_size_left)
         self.hidden_size = hidden_size
         self.num_heads = num_heads
         self.num_kv_heads = num_kv_heads
         self.head_dim = hidden_size // num_heads
-        self.window_size = window_size
+        self.window_size = w_resolved
         self.slab_pages = slab_pages
 
         factory = {"dtype": dtype, "device": device}
@@ -1909,9 +1958,10 @@ class SWAStackModel(nn.Module):
         hidden_size: int,
         num_heads: int,
         num_kv_heads: int,
-        window_size: int,
+        window_size: int | None = None,
         vocab_size: int = 128,
         *,
+        window_size_left: int | None = None,
         intermediate_size: int | None = None,
         use_sinks: bool = False,
         slab_pages: int = 0,
@@ -1919,12 +1969,13 @@ class SWAStackModel(nn.Module):
         device: torch.device | str = "cpu",
     ) -> None:
         super().__init__()
+        w_resolved = _resolve_swa_window(window_size, window_size_left)
         self.num_layers = num_layers
         self.hidden_size = hidden_size
         self.num_heads = num_heads
         self.num_kv_heads = num_kv_heads
         self.head_dim = hidden_size // num_heads
-        self.window_size = window_size
+        self.window_size = w_resolved
         self.vocab_size = vocab_size
         self.layers = nn.ModuleList(
             [
@@ -1932,7 +1983,7 @@ class SWAStackModel(nn.Module):
                     hidden_size=hidden_size,
                     num_heads=num_heads,
                     num_kv_heads=num_kv_heads,
-                    window_size=window_size,
+                    window_size=w_resolved,
                     intermediate_size=intermediate_size,
                     use_sinks=use_sinks,
                     slab_pages=slab_pages,

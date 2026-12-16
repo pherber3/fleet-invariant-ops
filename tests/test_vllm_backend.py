@@ -947,3 +947,261 @@ def test_fused_qk_rmsnorm_and_qwen3_attention_hook_bit_exact(monkeypatch: pytest
         restored_out = attn_mod(pos, hs)
     assert calls["separate_rms"] == 2
     assert _bit_equal(restored_out, ref_out)
+
+
+@pytest.mark.parametrize("kv_block_size", [16, 64])
+@pytest.mark.parametrize("use_sinks", [True, False])
+def test_vllm_paged_swa_evicted_nan_blocks_and_sinks_match_swa_forward_bit_exact(
+    kv_block_size: int, use_sinks: bool
+) -> None:
+    """
+    Evicted-block NaN-poison parity test (Horace's 512-vs-513 W-1 convention + Ivan's paged SWA boundary):
+      - Sequence length L = 1,152 with W = 512 (`window_left = 511`) and `KV_BLOCK_SIZE in (16, 64)`.
+      - Physical block 0 is filled with IEEE NaNs; every expired physical block (`last_tok < ctx_len - 511`)
+        has its `block_table` slot reset to `0` (exact vLLM V1 `SlidingWindowManager` eviction).
+      - Verifies 0 NaNs and 0 raw `uint16` bit flips across 1-token decode, irregular chunked prefill,
+        and multi-token speculative verification chunks against `swa_forward(..., window_size=512)`
+        and `SWARingKVCache(..., window_size_left=511)`.
+    """
+    from fleet_invariant_ops.swa import SWARingKVCache, swa_forward
+
+    dev = _device()
+    gen = torch.Generator(device="cpu").manual_seed(20261222 + kv_block_size + int(use_sinks))
+    H_q, H_kv, D_h = 8, 2, 64
+    L = 1152
+    W = 512
+    w_left = W - 1  # 511 (FlashAttention / vLLM convention)
+    dtype = torch.bfloat16
+
+    q_seq = (torch.randn((L, H_q, D_h), generator=gen, dtype=dtype).to(dev) * 0.25).contiguous()
+    k_seq = (torch.randn((L, H_kv, D_h), generator=gen, dtype=dtype).to(dev) * 0.25).contiguous()
+    v_seq = (torch.randn((L, H_kv, D_h), generator=gen, dtype=dtype).to(dev) * 0.25).contiguous()
+    sinks = (
+        (torch.randn((H_q,), generator=gen, dtype=torch.float32).to(dev) * 0.6).contiguous()
+        if use_sinks
+        else None
+    )
+
+    # Reference 1: monolithic training `swa_forward(..., window_size=512, slab_pages=0)`
+    q_4d = q_seq.transpose(0, 1).unsqueeze(0).contiguous()
+    k_4d = k_seq.transpose(0, 1).unsqueeze(0).contiguous()
+    v_4d = v_seq.transpose(0, 1).unsqueeze(0).contiguous()
+    ref_swa = swa_forward(q_4d, k_4d, v_4d, window_size=W, sinks=sinks, slab_pages=0)[0].transpose(0, 1).contiguous()
+
+    # Reference 2: 9-page (`512 // 64 + 1`) circular `SWARingKVCache(..., window_size_left=511)`
+    ring = SWARingKVCache(1, H_kv, head_dim=D_h, window_size_left=w_left, dtype=dtype, device=dev)
+    ref_ring = (
+        ring.forward_chunk(q_4d, k_4d, v_4d, sinks=sinks, slab_pages=0)[0].transpose(0, 1).contiguous()
+    )
+    assert _bit_equal(ref_swa, ref_ring)
+
+    # Build paged KV cache where physical block 0 is permanently poisoned with IEEE NaNs
+    blocks_per_seq = (L + kv_block_size - 1) // kv_block_size
+    num_phys_blocks = blocks_per_seq + 8
+    key_cache = torch.full((num_phys_blocks, kv_block_size, H_kv, D_h), float("nan"), dtype=dtype, device=dev)
+    value_cache = torch.full((num_phys_blocks, kv_block_size, H_kv, D_h), float("nan"), dtype=dtype, device=dev)
+    # Non-zero physical block IDs in shuffled order; block 0 stays all-NaN null block!
+    non_null_perm = (torch.randperm(num_phys_blocks - 1, generator=gen) + 1).tolist()
+    seq_blocks = non_null_perm[:blocks_per_seq]
+    _scatter_kv_to_paged_cache(k_seq, v_seq, key_cache, value_cache, seq_blocks, start_pos=0)
+    assert torch.isnan(key_cache[0]).all() and torch.isnan(value_cache[0]).all()
+
+    def _evicted_bt_for_step(ctx_len: int) -> torch.Tensor:
+        min_needed_tok = max(0, ctx_len - w_left)
+        row = [
+            0 if ((b_idx + 1) * kv_block_size - 1) < min_needed_tok else blk_id
+            for b_idx, blk_id in enumerate(seq_blocks)
+        ]
+        return torch.tensor([row], dtype=torch.int32, device=dev)
+
+    # 1. Irregular chunked prefill ([333, 277, 193, 349] = 1,152) with active block eviction to NaN block 0
+    chunks = [333, 277, 193, 349]
+    chunk_outs = []
+    pos = 0
+    for c in chunks:
+        bt_step = _evicted_bt_for_step(pos)
+        if pos > W + kv_block_size:
+            assert int((bt_step == 0).sum().item()) > 0, "Expected evicted prefix blocks reset to null block 0"
+        cu_c = torch.tensor([0, c], dtype=torch.int32, device=dev)
+        sl_c = torch.tensor([pos + c], dtype=torch.int32, device=dev)
+        out_c = fleet_packed_paged_attention_forward(
+            q_seq[pos : pos + c],
+            key_cache,
+            value_cache,
+            cu_c,
+            sl_c,
+            bt_step,
+            max_query_len=c,
+            window_left=w_left,
+            sinks=sinks,
+        )
+        assert not torch.isnan(out_c).any(), f"NaN leaked from evicted block 0 at chunk start={pos}"
+        chunk_outs.append(out_c)
+        pos += c
+    out_chunked = torch.cat(chunk_outs, dim=0)
+    assert _bit_equal(out_chunked, ref_swa), (
+        f"vLLM chunked prefill SWA diverged from swa_forward (kv_block_size={kv_block_size}, sinks={use_sinks})"
+    )
+
+    # 2. 1-token decode across every sub-page 16-token eviction boundary inside 64-token logical pages
+    decode_probes = [0, 15, 63, 64, 510, 511, 512, 527, 528, 543, 544, 559, 560, 575, 576, 1024, 1151]
+    for p in decode_probes:
+        bt_d = _evicted_bt_for_step(p)
+        cu_d = torch.tensor([0, 1], dtype=torch.int32, device=dev)
+        sl_d = torch.tensor([p + 1], dtype=torch.int32, device=dev)
+        out_d = fleet_packed_paged_attention_forward(
+            q_seq[p : p + 1],
+            key_cache,
+            value_cache,
+            cu_d,
+            sl_d,
+            bt_d,
+            max_query_len=1,
+            window_left=w_left,
+            sinks=sinks,
+        )
+        assert not torch.isnan(out_d).any(), f"NaN leaked at decode pos={p}"
+        assert _bit_equal(out_d[0], ref_swa[p]), (
+            f"vLLM S=1 decode SWA diverged from swa_forward at pos={p} (kv_block_size={kv_block_size})"
+        )
+
+    # 3. Speculative verification multi-token query tile (`S = 17`) straddling both sub-page & 64-page boundaries
+    spec_start, spec_len = 520, 17
+    bt_spec = _evicted_bt_for_step(spec_start)
+    out_spec = fleet_packed_paged_attention_forward(
+        q_seq[spec_start : spec_start + spec_len],
+        key_cache,
+        value_cache,
+        torch.tensor([0, spec_len], dtype=torch.int32, device=dev),
+        torch.tensor([spec_start + spec_len], dtype=torch.int32, device=dev),
+        bt_spec,
+        max_query_len=spec_len,
+        window_left=w_left,
+        sinks=sinks,
+    )
+    assert not torch.isnan(out_spec).any()
+    assert _bit_equal(out_spec, ref_swa[spec_start : spec_start + spec_len])
+
+
+def test_vllm_hook_routes_swa_and_sinks_and_falls_back_on_bidirectional(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify `enable_vllm_fleet_invariant_mode` routes SWA + `sinks` to fleet kernel and rejects bidirectional windows."""
+    from fleet_invariant_ops.swa import swa_forward
+
+    dev = _device()
+    H_q, H_kv, D_h = 4, 2, 32
+    W = 64
+    w_left = W - 1
+    L = 96
+
+    class _AttnType(enum.Enum):
+        DECODER = "decoder"
+
+    class _TritonBackend:
+        pass
+
+    class _FallbackBackend:
+        pass
+
+    fallback_calls = {"fwd": 0, "sel": 0}
+
+    class _TritonImpl:
+        def __init__(
+            self,
+            sliding_window: tuple[int, int] = (-1, -1),
+            sinks: torch.Tensor | None = None,
+        ) -> None:
+            self.attn_type = _AttnType.DECODER
+            self.head_size = D_h
+            self.scale = 1.0 / math.sqrt(D_h)
+            self.kv_cache_dtype = "auto"
+            self.alibi_slopes = None
+            self.logits_soft_cap = 0
+            self.sliding_window = sliding_window
+            self.sinks = sinks
+
+        def forward(self, layer, query, key, value, kv_cache, attn_metadata, output, output_scale=None, output_block_scale=None):
+            fallback_calls["fwd"] += 1
+            return output.fill_(-42.0)
+
+    def _orig_sel(head_size, dtype, kv_cache_dtype, block_size, use_mla=False, has_sink=False, attn_type=None):
+        fallback_calls["sel"] += 1
+        return _FallbackBackend
+
+    for name in (
+        "vllm",
+        "vllm.v1",
+        "vllm.v1.attention",
+        "vllm.v1.attention.backend",
+        "vllm.v1.attention.backends",
+        "vllm.v1.attention.backends.triton_attn",
+        "vllm.v1.attention.selector",
+    ):
+        m = types.ModuleType(name)
+        monkeypatch.setitem(sys.modules, name, m)
+    sys.modules["vllm.v1.attention.backend"].AttentionType = _AttnType  # type: ignore[attr-defined]
+    sys.modules["vllm.v1.attention.backends.triton_attn"].TritonAttentionImpl = _TritonImpl  # type: ignore[attr-defined]
+    sys.modules["vllm.v1.attention.backends.triton_attn"].TritonAttentionBackend = _TritonBackend  # type: ignore[attr-defined]
+    sys.modules["vllm.v1.attention.selector"].get_attn_backend = _orig_sel  # type: ignore[attr-defined]
+
+    @dataclass
+    class _Meta:
+        num_actual_tokens: int
+        query_start_loc: torch.Tensor
+        seq_lens: torch.Tensor
+        block_table: torch.Tensor
+        max_query_len: int
+        causal: bool = True
+
+    gen = torch.Generator(device="cpu").manual_seed(20261223)
+    q = (torch.randn((L, H_q, D_h), generator=gen, dtype=torch.bfloat16).to(dev) * 0.25).contiguous()
+    k = (torch.randn((L, H_kv, D_h), generator=gen, dtype=torch.bfloat16).to(dev) * 0.25).contiguous()
+    v = (torch.randn((L, H_kv, D_h), generator=gen, dtype=torch.bfloat16).to(dev) * 0.25).contiguous()
+    sinks = nn.Parameter(torch.randn((H_q,), generator=gen, dtype=torch.float32).to(dev) * 0.5)
+
+    # vLLM TritonAttentionImpl kv_cache layout: [num_blocks, H_kv, block_size, 2 * D_h] (transposed(1,2) inside impl)
+    block_size = 16
+    n_blks = L // block_size
+    kv_cache_vllm = torch.full((n_blks + 2, H_kv, block_size, 2 * D_h), float("nan"), dtype=torch.bfloat16, device=dev)
+    blk_ids = list(range(1, n_blks + 1))
+    for pos in range(L):
+        pb = blk_ids[pos // block_size]
+        bo = pos % block_size
+        kv_cache_vllm[pb, :, bo, :D_h] = k[pos]
+        kv_cache_vllm[pb, :, bo, D_h:] = v[pos]
+
+    meta = _Meta(
+        num_actual_tokens=L,
+        query_start_loc=torch.tensor([0, L], dtype=torch.int32, device=dev),
+        seq_lens=torch.tensor([L], dtype=torch.int32, device=dev),
+        block_table=torch.tensor([blk_ids], dtype=torch.int32, device=dev),
+        max_query_len=L,
+    )
+
+    with vllm_fleet_invariant_mode(True, prewarm_before_cudagraph_capture=False), torch.no_grad():
+        # Selector now picks TritonAttentionBackend even when has_sink=True (since _TritonImpl accepts sinks)
+        picked = sys.modules["vllm.v1.attention.selector"].get_attn_backend(
+            D_h, torch.bfloat16, "auto", block_size, has_sink=True, attn_type=_AttnType.DECODER
+        )
+        assert picked is _TritonBackend
+
+        impl_swa_sink = _TritonImpl(sliding_window=(w_left, 0), sinks=sinks)
+        out = torch.empty_like(q)
+        impl_swa_sink.forward(nn.Identity(), q, k, v, kv_cache_vllm, meta, out)
+        assert fallback_calls["fwd"] == 0, "Expected fleet paged kernel, not fallback orig_attn_fwd"
+
+        ref = swa_forward(
+            q.transpose(0, 1).unsqueeze(0).contiguous(),
+            k.transpose(0, 1).unsqueeze(0).contiguous(),
+            v.transpose(0, 1).unsqueeze(0).contiguous(),
+            window_size=W,
+            sinks=sinks,
+            slab_pages=0,
+        )[0].transpose(0, 1).contiguous()
+        assert _bit_equal(out, ref)
+
+        # Bidirectional window `(w_left, 16)` must fall back cleanly to orig_attn_fwd
+        impl_bidir = _TritonImpl(sliding_window=(w_left, 16), sinks=sinks)
+        out_bidir = torch.empty_like(q)
+        impl_bidir.forward(nn.Identity(), q, k, v, kv_cache_vllm, meta, out_bidir)
+        assert fallback_calls["fwd"] == 1
+        assert torch.all(out_bidir == -42.0)

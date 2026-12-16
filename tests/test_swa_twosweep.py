@@ -344,3 +344,46 @@ def test_twosweep_bf16_zero_bit_forward_and_naive_bounded_replay_diverges() -> N
         kl_naive = (lp_mono.exp() * (lp_mono - lp_naive)).sum(dim=-1).mean().item()
         assert _u16_flips(logits_naive, logits_mono) > 0
         assert kl_naive > 1e-5, f"Expected naive R=W replay to corrupt multi-layer SWA (KL > 0), got {kl_naive}"
+
+
+def test_swa_window_size_vs_window_size_left_conventions_and_guards() -> None:
+    """
+    Verify explicit `window_size=W` (HuggingFace total tokens) vs. `window_size_left=W-1`
+    (FlashAttention / vLLM preceding tokens) 0-ULP equivalence and unambiguous error guards.
+    """
+    gen = torch.Generator(device="cpu").manual_seed(20261221)
+    B, H_q, H_kv, S, D = 2, 4, 2, 160, 16
+    W = 64
+    q = torch.randn((B, H_q, S, D), generator=gen).to(torch.bfloat16).to(DEVICE)
+    k = torch.randn((B, H_kv, S, D), generator=gen).to(torch.bfloat16).to(DEVICE)
+    v = torch.randn((B, H_kv, S, D), generator=gen).to(torch.bfloat16).to(DEVICE)
+    sinks = torch.randn((H_q,), generator=gen, dtype=torch.float32).to(DEVICE)
+
+    assert swa_ring_num_pages(W) == swa_ring_num_pages(window_size_left=W - 1)
+    out_total = swa_forward(q, k, v, window_size=W, sinks=sinks)
+    out_left = swa_forward(q, k, v, window_size_left=W - 1, sinks=sinks)
+    assert _u16_flips(out_total, out_left) == 0
+
+    # Verify off-by-one (513 vs 512 analogue: W+1 vs W) actually changes output bits
+    out_off_by_one = swa_forward(q, k, v, window_size_left=W, sinks=sinks)
+    assert _u16_flips(out_total, out_off_by_one) > 0
+
+    ring_total = SWARingKVCache(B, H_kv, window_size=W, head_dim=D, dtype=torch.bfloat16, device=DEVICE)
+    ring_left = SWARingKVCache(B, H_kv, head_dim=D, window_size_left=W - 1, dtype=torch.bfloat16, device=DEVICE)
+    assert ring_total.window_size == ring_left.window_size == W
+    assert _u16_flips(ring_total.forward_chunk(q, k, v, sinks=sinks), ring_left.forward_chunk(q, k, v, sinks=sinks)) == 0
+
+    m_left = SWAStackModel(2, 32, 4, 2, window_size_left=W - 1, vocab_size=16, dtype=torch.bfloat16, device=DEVICE)
+    assert m_left.window_size == W and all(layer.window_size == W for layer in m_left.layers)
+
+    # Ambiguous tuples, missing both, passing both, booleans, and out-of-range values must raise cleanly
+    with pytest.raises(TypeError, match="window_size_left"):
+        swa_forward(q, k, v, window_size=(W - 1, 0))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="not both"):
+        swa_forward(q, k, v, window_size=W, window_size_left=W - 1)
+    with pytest.raises(ValueError, match="Must specify"):
+        swa_forward(q, k, v)
+    with pytest.raises(ValueError, match=">= 0"):
+        swa_forward(q, k, v, window_size_left=-1)
+    with pytest.raises(TypeError):
+        swa_forward(q, k, v, window_size=True)  # type: ignore[arg-type]
