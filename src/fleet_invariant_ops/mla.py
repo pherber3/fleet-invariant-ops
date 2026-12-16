@@ -5,16 +5,21 @@ Implements Mechanism #3 ("Zero-Overhead KL = 0 MLA"):
   1. `mla_absorbed_forward(...)`:
      - Fleet-invariant absorbed DeepSeek-V2/V3 MLA forward (`q_nope, q_rope, c_kv, k_rope, w_uk, w_uv`).
      - Uses canonical `batch_invariant_bmm` for query/value latent absorptions and `.rn`-sealed
-       Triton latent MQA attention with fixed page size `BLOCK_N = 64` and coarse fixed
+       absorbed latent MQA attention with fixed page size `BLOCK_N = 64` and coarse fixed
        `S_split = 2048` FP32 Split-KV + guarded canonical binary `(O_abs, LSE_abs)` tree merge.
-     - Automatically dispatches between:
-         * **L2-resident FP32 Split-KV** (`B * S_q < 16` and `N_SPLITS > 1`) for decode parallelism, and
-         * **Single-launch persistent in-kernel Horton-Strahler binary-tree fold** (`B * S_q >= 16` or
-           `N_SPLITS == 1`) for large-batch decode and causal prefill.
+     - Automatically dispatches to the CUDA C++ / PTX Hopper `wgmma` (`sm_90a`) & Blackwell
+       `tcgen05` (`sm_100a`) backend (`_flash_mla_cuda`) when supported (`BF16`, `d_c in {128, 256, 512}`,
+       `d_rope == 64`), falling back seamlessly to `.rn`-sealed Triton (and CPU reference) with
+       **0-ULP bit-identical** `(O_abs, LSE_abs)`.
+     - Occupancy-aware Split-KV vs. In-Kernel Fold dispatch:
+         * **Path A — L2-resident FP32 Split-KV** whenever `N_SPLITS > 1` and leaf query tiles
+           under-fill `2 * num_sms` (keeping `B = 1..16` decode saturated across all SMs), and
+         * **Path B — Single-launch persistent in-kernel Horton-Strahler binary-tree fold** once
+           leaf query tiles fill the GPU (`>= 2 * num_sms`, e.g. prefill) or `N_SPLITS == 1`.
        Because empty splits `(0.0, -1e30)` are a strict IEEE-754 identity for `_merge_split_pair_rn`,
-       both paths produce **bit-for-bit identical (`0` ULP flips)** `(O_abs, LSE_abs)` across batch
-       sizes `B = 1..64`, `1`-token paged decode vs. full prefill, arbitrary KV cache capacity `T_cap`,
-       and chip generations (`H100 sm_90 == B200 sm_100a`).
+       both paths and backends produce **bit-for-bit identical (`0` ULP flips)** `(O_abs, LSE_abs)`
+       across batch sizes `B = 1..64`, `1`-token paged decode vs. full prefill, arbitrary KV cache
+       capacity `T_cap`, and chip generations (`H100 sm_90a == B200 sm_100a`).
   2. `AsymmetricMLAFn` / `asymmetric_mla_attention(...)`:
      - Primal forward runs absorbed fleet-invariant MLA once, stashing `(O_abs, LSE_abs)`
        (with optional async host-pinned PCIe offload hook).
@@ -35,6 +40,12 @@ import math
 import torch
 import torch.nn.functional as F
 
+from ._flash_mla_cuda import _tile_geometry as _cuda_tile_geometry
+from ._flash_mla_cuda import (
+    can_use_flash_mla_cuda,
+    flash_mla_latent_attention_cuda,
+    load_flash_mla_extension,
+)
 from ._prim_rn import HAS_TRITON, _next_pow2
 from .ops import batch_invariant_bmm, batch_invariant_linear
 from .reductions import batch_invariant_log_softmax
@@ -56,7 +67,6 @@ if HAS_TRITON:
 
 CANONICAL_MLA_PAGE_SIZE: int = 64
 CANONICAL_MLA_SPLIT_SIZE: int = 2048
-_IN_KERNEL_FOLD_THRESHOLD: int = 16
 _MAX_TREE_SPLITS: int = 64  # Up to 64 * 2048 = 131,072 KV tokens
 
 # Per-device cached scratchpads and offload streams (zero per-call mallocs on hot paths)
@@ -986,6 +996,73 @@ def _mla_latent_cpu_ref(
 # ==============================================================================
 
 
+def _should_use_splitkv(
+    leaf_q_tiles: int,
+    n_splits: int,
+    num_sms: int,
+    force_path: str | None = None,
+) -> bool:
+    """Select Path A (Split-KV) whenever leaf query tiles before splitting under-fill `2 * num_sms`."""
+    if force_path == "splitkv":
+        return n_splits > 1
+    if force_path == "inkernel":
+        return False
+    if force_path is not None:
+        raise ValueError(f"force_path must be None, 'splitkv', or 'inkernel', got {force_path!r}")
+    return (n_splits > 1) and (leaf_q_tiles < 2 * num_sms)
+
+
+def get_mla_dispatch_plan(
+    batch_size: int,
+    s_q: int,
+    s_kv: int,
+    num_heads: int,
+    d_c: int,
+    d_rope: int = 64,
+    *,
+    s_split: int = CANONICAL_MLA_SPLIT_SIZE,
+    sm_num: int = 90,
+    num_sms: int = 132,
+    force_path: str | None = None,
+    backend: str = "auto",
+) -> dict[str, int | str | bool]:
+    """
+    Return the deterministic execution plan (`backend`, `path`, `leaf_q_tiles`, `n_splits`)
+    for absorbed MLA latent attention on a target GPU geometry `(sm_num, num_sms)`.
+    """
+    if s_split <= 0 or (s_split % CANONICAL_MLA_PAGE_SIZE) != 0:
+        raise ValueError(f"s_split={s_split} must be a positive multiple of {CANONICAL_MLA_PAGE_SIZE}")
+    if backend not in ("auto", "cuda", "triton"):
+        raise ValueError(f"backend must be 'auto', 'cuda', or 'triton', got {backend!r}")
+
+    pages_per_split = s_split // CANONICAL_MLA_PAGE_SIZE
+    n_pages_tot = (s_kv + CANONICAL_MLA_PAGE_SIZE - 1) // CANONICAL_MLA_PAGE_SIZE if s_kv > 0 else 0
+    n_splits = max((n_pages_tot + pages_per_split - 1) // pages_per_split, 1)
+
+    cuda_shape_ok = (sm_num in (90, 100)) and (d_c in (128, 256, 512)) and (d_rope == 64) and (n_splits <= _MAX_TREE_SPLITS)
+    selected_backend = "cuda" if (backend == "cuda" or (backend == "auto" and cuda_shape_ok)) else "triton"
+
+    if selected_backend == "cuda":
+        block_m = 128 if sm_num == 100 else 64
+        _, _, _, q_tiles_per_b = _cuda_tile_geometry(block_m, batch_size, s_q, num_heads)
+        leaf_q_tiles = batch_size * q_tiles_per_b
+    else:
+        block_h = _select_block_h(num_heads, d_c)
+        num_h_chunks = (num_heads + block_h - 1) // block_h
+        leaf_q_tiles = batch_size * s_q * num_h_chunks
+
+    use_splitkv = _should_use_splitkv(leaf_q_tiles, n_splits, num_sms, force_path)
+    return {
+        "backend": selected_backend,
+        "path": "splitkv" if use_splitkv else "inkernel",
+        "use_splitkv": use_splitkv,
+        "leaf_q_tiles": leaf_q_tiles,
+        "n_splits": n_splits,
+        "num_sms": num_sms,
+        "sm_num": sm_num,
+    }
+
+
 def _mla_latent_attention_forward(
     q_abs: torch.Tensor,
     q_rope: torch.Tensor,
@@ -997,10 +1074,27 @@ def _mla_latent_attention_forward(
     is_causal: bool = True,
     *,
     force_path: str | None = None,
+    backend: str = "auto",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Execute fleet-invariant absorbed latent MQA attention `(q_abs, q_rope, c_kv, k_rope) -> (o_lat, lse_abs)`."""
     if s_split <= 0 or (s_split % CANONICAL_MLA_PAGE_SIZE) != 0:
         raise ValueError(f"s_split={s_split} must be a positive multiple of {CANONICAL_MLA_PAGE_SIZE}")
+    if backend not in ("auto", "cuda", "triton"):
+        raise ValueError(f"backend must be 'auto', 'cuda', or 'triton', got {backend!r}")
+    if force_path not in (None, "splitkv", "inkernel"):
+        raise ValueError(f"force_path must be None, 'splitkv', or 'inkernel', got {force_path!r}")
+
+    if backend == "cuda":
+        return flash_mla_latent_attention_cuda(
+            q_abs, q_rope, c_kv, k_rope, q_pos, sm_scale,
+            s_split=s_split, is_causal=is_causal, force_path=force_path,
+        )
+
+    if backend == "auto" and can_use_flash_mla_cuda(q_abs, q_rope, c_kv, k_rope, s_split):
+        return flash_mla_latent_attention_cuda(
+            q_abs, q_rope, c_kv, k_rope, q_pos, sm_scale,
+            s_split=s_split, is_causal=is_causal, force_path=force_path,
+        )
 
     B, S_q, H, d_c = q_abs.shape
     S_kv = c_kv.shape[1]
@@ -1038,12 +1132,8 @@ def _mla_latent_attention_forward(
     lse_out = torch.empty((B, H, S_q), dtype=torch.float32, device=q_abs_c.device)
 
     bs_q = B * S_q
-    if force_path == "splitkv":
-        use_splitkv = n_splits > 1
-    elif force_path == "inkernel":
-        use_splitkv = False
-    else:
-        use_splitkv = (bs_q < _IN_KERNEL_FOLD_THRESHOLD) and (n_splits > 1)
+    leaf_q_tiles = bs_q * num_h_chunks
+    use_splitkv = _should_use_splitkv(leaf_q_tiles, n_splits, num_sms, force_path)
 
     if use_splitkv:
         part_o, part_lse = _get_splitkv_workspace(q_abs_c.device, bs_q, n_splits, H, d_c)
@@ -1152,6 +1242,7 @@ def mla_absorbed_forward(
     s_split: int = CANONICAL_MLA_SPLIT_SIZE,
     is_causal: bool = True,
     force_path: str | None = None,
+    backend: str = "auto",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Fleet-invariant absorbed Multi-Head Latent Attention forward.
@@ -1196,7 +1287,7 @@ def mla_absorbed_forward(
         # Step 2: Canonical S_split=2048 FP32 binary-tree absorbed MQA attention
         o_lat, lse_abs = _mla_latent_attention_forward(
             q_abs, q_rope, c_kv, k_rope, q_pos, sm_scale,
-            s_split=s_split, is_causal=is_causal, force_path=force_path,
+            s_split=s_split, is_causal=is_causal, force_path=force_path, backend=backend,
         )
 
         # Step 3: Canonical per-head output absorption: [H, B*S_q, d_c] @ [H, d_c, d_v]
@@ -1734,5 +1825,8 @@ __all__ = [
     "asymmetric_linear",
     "asymmetric_log_softmax",
     "asymmetric_mla_attention",
+    "can_use_flash_mla_cuda",
+    "get_mla_dispatch_plan",
+    "load_flash_mla_extension",
     "mla_absorbed_forward",
 ]

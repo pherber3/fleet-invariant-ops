@@ -112,5 +112,73 @@ DeepSeek-V2/V3 Multi-Head Latent Attention (`H=128, d_nope=128, d_rope=64, d_c=5
 - Consolidated `MLAPrimalCacheTape` and `AsymmetricMLAFn` PCIe offload paths into `_async_offload_o_lse` / `_async_restore_o_lse`, adding explicit `record_stream(d2h_stream)` on D2H source tensors and `record_stream(cur_stream)` on H2D destination tensors to prevent PyTorch caching-allocator reuse before async DMA completes (zero change to numerical kernels or `offload_o_lse=False` timings).
 - Verified `0` `.item()` D2H syncs anywhere in `src/fleet_invariant_ops/mla.py`, `uvx ruff check` `All checks passed!` (0 errors), and local `pytest` `7 passed in 9.25s`.
 
+---
+
+## Entry 5 — 2026-12-16 17:58 UTC: Stage 2 Integration — C++ Hopper `wgmma` (`sm_90a`) & Blackwell `tcgen05` (`sm_100a`) Wiring + `B = 16` Occupancy Fix (`ap-OBM8Ie3cdltEdwineXDdbv`)
+
+**Branch:** `feat/cpp-flash-mla` (based on Stage 1 commit `a71c674` from `@neon-cute-tp`)  
+**Artifact:** `benchmarks/results/probe_mla_asymmetric_kl0.json`  
+**Total wall-clock:** `300.0 s` (`Part A: 126.1 s` parallel H100+B200; `Part B: 167.5 s` concurrent H100 Sampler -> B200 Trainer 30-step GRPO x 2 arms with `q.put_many`/`q.get_many` weight transfer and `d_rope=64` so both chips execute the C++ FlashMLA path).  
+**Cold-L2 Protocol:** `400 MiB` float32 flush buffer (`>= 3x` B200 `126 MiB` L2, `8x` H100 `50 MiB` L2) zeroed before every timed CUDA-event repetition.  
+**Active Modal apps after run:** `0`.
+
+### 5.1 Integration Changes (`mla.py` & `tests/test_mla_asymmetric.py`)
+1. **Primary C++ Fast Path + Zero-ULP Seamless Fallback (`mla.py`):** Wired `_flash_mla_cuda.flash_mla_latent_attention_cuda` as the default primary path in `_mla_latent_attention_forward` (`backend="auto"`), automatically dispatching when `can_use_flash_mla_cuda` holds (`BF16`, `sm_90a`/`sm_100a`, `d_c in {128, 256, 512}`, `d_rope == 64`, `n_splits <= 64`) and falling back seamlessly to `.rn`-sealed Triton / CPU with `0` ULP difference. Added explicit `backend in {"auto", "cuda", "triton"}` and public `get_mla_dispatch_plan(...)`.
+2. **Occupancy-Aware Split-KV Threshold (`B = 16` Dip Eliminated):** Replaced the hardcoded `_IN_KERNEL_FOLD_THRESHOLD = 16` with `_should_use_splitkv(leaf_q_tiles, n_splits, num_sms)` (`(n_splits > 1) and (leaf_q_tiles < 2 * num_sms)`), keeping Path A Split-KV active across `B = 1..16` on both C++ and Triton backends until prefill/large-batch leaf tiles saturate `2 * num_sms`.
+
+### 5.2 Bitwise Parity Verification (`0` ULP Flips Across Chips, Backends & Regimes)
+- **Cross-chip SHA-256 (`H100 sm_90a == B200 sm_100a`):** **`22 / 22 EXACT MATCH`** — including exact bit-for-bit identity with Entry 3's pure-Triton hashes (e.g. `prefill_S16384_o = 647d121babef93fb...` across all `268,435,456` BF16 elements on all four `{H100, B200} x {C++, Triton}` combinations!).
+- **C++ (`backend="cuda"`) vs. Triton (`backend="triton"`):** **`0` BF16 `O_abs` flips and `0` FP32 `LSE_abs` flips** on BOTH H100 and B200 across `S in {1024, 4096, 16384}` causal prefill, all 6 decode probe positions `t in {0, 63, 2047, 2048, 4095, 16383}`, Path A (`splitkv`) vs Path B (`inkernel`), and all 8 `(B, S_kv)` decode points (`B=1..16`, `S_kv=16K..32K`).
+
+### 5.3 Part (a): DeepSeek-V3 MLA Layer Before vs. After (Cold-L2 `400 MiB` Flush)
+
+#### Prefill / Trainer (`H=128, d_nope=128, d_rope=64, d_c=512, d_v=128`, ms & TFLOP/s)
+
+| Chip | `S` | Stock Uncomp `4F` / `5F` (ms) | SymAbs `4F` (ms) | Triton Latent (ms / TF/s) | **Ours C++ Latent (ms / TF/s)** | C++ vs Triton Latent | Ours C++ Full Fwd (ms) | Ours Bwd (`cudnn_sdpa_bwd`, ms) | **Ours C++ Cached `4F` (ms)** | vs SymAbs `4F` | Ratio vs Uncomp `4F` / `5F` | Offload `4F` (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **H100** | 1,024 | 1.380 / 1.710 | 9.307 | 1.122 / 130.3 | **0.718 / 203.6** | **1.56x** | 1.514 | 1.293 | **2.807** | **3.32x** | 2.04x / 1.64x | — |
+| **H100** | 4,096 | 8.713 / 10.638 | 83.349 | 17.616 / 132.7 | **7.251 / 322.3** | **2.43x** | 10.464 | 6.950 | **17.414** | **4.79x** | 2.00x / 1.64x | 22.873 |
+| **H100** | 16,384 | 102.518 / 123.306 | 1,116.938 | 299.791 / 124.7 | **112.363 / 332.7** | **2.67x** | 124.596 | 73.457 | **198.053** | **5.64x** | 1.93x / 1.61x | 217.463 |
+| **B200** | 1,024 | 0.970 / 1.236 | 8.223 | 1.013 / 144.4 | **0.570 / 256.3** | **1.78x** | 1.239 | 0.971 | **2.211** | **3.72x** | 2.28x / 1.79x | — |
+| **B200** | 4,096 | 5.235 / 6.527 | 74.729 | 15.217 / 153.6 | **5.708 / 409.4** | **2.67x** | 8.408 | 4.608 | **13.016** | **5.74x** | 2.49x / 1.99x | 17.921 |
+| **B200** | 16,384 | 53.853 / 64.369 | 983.019 | 235.085 / 159.0 | **84.028 / 444.9** | **2.80x** | 94.809 | 42.052 | **136.861** | **7.18x** | 2.54x / 2.13x | 160.013 |
+
+- **Before-vs-After Cached `4F` Reduction (`S = 16,384`):** H100 dropped **`382.63 ms -> 198.05 ms` (`1.93x` faster E2E layer `4F`; `3.77x -> 1.93x` vs Uncomp `4F`, `3.12x -> 1.61x` vs Uncomp `5F`)**; B200 dropped **`288.68 ms -> 136.86 ms` (`2.11x` faster E2E layer `4F`; `5.20x -> 2.54x` vs Uncomp `4F`, `4.34x -> 2.13x` vs Uncomp `5F`)**.
+
+#### Decode (`S_q = 1`, Cold-L2 `us`) — `B = 16` Occupancy Dip Resolved
+
+| Chip | `(B, S_kv)` | Old Triton (Entry 3, us) | Fixed Triton (`2*SM`, us) | **Ours C++ (`S_split=2048`, us)** | Unsplit C++ (us) | C++ vs Unsplit | Fixed Triton vs Unsplit | C++ vs Uncomp | Flips (`batch / cpp_vs_tri`) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **H100** | `(1, 16384)` | 180.18 | 177.60 | **136.22** | 774.14 | **5.68x** | 4.36x | **22.72x** | **0 / 0** |
+| **H100** | `(4, 16384)` | 198.02 | 196.06 | **147.81** | 789.28 | **5.34x** | 4.03x | **79.49x** | **0 / 0** |
+| **H100** | `(8, 16384)` | 345.52 | 344.13 | **157.38** | 781.28 | **4.96x** | 2.27x | — | **0 / 0** |
+| **H100** | `(16, 16384)` | 1,291.39 (`0.86x`) | 658.75 | **272.14** | 790.26 | **2.90x** | **1.20x** | — | **0 / 0** |
+| **H100** | `(1, 32768)` | 179.79 | 180.90 | **140.75** | 1,513.47 | **10.75x** | 8.37x | **43.65x** | **0 / 0** |
+| **H100** | `(4, 32768)` | 345.33 | 346.85 | **159.50** | 1,525.14 | **9.56x** | 4.40x | **111.17x** | **0 / 0** |
+| **H100** | `(8, 32768)` | 669.26 | 670.62 | **272.51** | 1,528.69 | **5.61x** | 2.28x | — | **0 / 0** |
+| **H100** | `(16, 32768)` | 2,497.98 (`0.86x`) | 1,285.34 | **501.76** | 1,539.06 | **3.07x** | **1.20x** | — | **0 / 0** |
+| **B200** | `(1, 16384)` | 164.91 | 165.92 | **156.69** | 1,273.92 | **8.13x** | 7.68x | **20.31x** | **0 / 0** |
+| **B200** | `(4, 16384)` | 182.35 | 186.37 | **167.76** | 1,292.94 | **7.71x** | 6.94x | **69.94x** | **0 / 0** |
+| **B200** | `(8, 16384)` | 327.68 | 329.66 | **174.10** | 1,289.20 | **7.41x** | 3.91x | — | **0 / 0** |
+| **B200** | `(16, 16384)` | 1,187.34 (`0.94x`) | 616.51 | **245.76** | 1,287.02 | **5.24x** | **2.09x** | — | **0 / 0** |
+| **B200** | `(1, 32768)` | 170.99 | 169.95 | **161.76** | 2,494.51 | **15.42x** | 14.68x | **39.12x** | **0 / 0** |
+| **B200** | `(4, 32768)` | 331.79 | 331.78 | **178.13** | 2,508.35 | **14.08x** | 7.56x | **70.20x** | **0 / 0** |
+| **B200** | `(8, 32768)` | 622.11 | 620.54 | **245.87** | 2,501.68 | **10.18x** | 4.03x | — | **0 / 0** |
+| **B200** | `(16, 32768)` | 2,340.46 (`0.94x`) | 1,073.15 | **452.54** | 2,502.54 | **5.53x** | **2.33x** | — | **0 / 0** |
+
+### 5.4 Part (b): Real Cross-Chip `H100 C++ wgmma Sampler -> B200 C++ tcgen05 Trainer` 30-Step GRPO (`d_rope = 64`)
+- **Model:** 4-layer MLA (`H=8, d_nope=64, d_rope=64, d_c=128, d_v=64, D=256`) + Top-8-of-64 SwiGLU MoE (`d_ffn=64`), `B_roll=16, L_prompt=64, N_gen=64`, `30` steps (`30,720` generated tokens/arm).
+
+| Arm | Chosen-Token FP32 Flips | Flip Rate | `max_KL` (k3) | `mean_KL` (k3) | Reward (`step 0 -> 29`, peak) | H100 Sample (ms) | B200 Train (ms) | E2E Step (ms) |
+|---|---:|---:|---:|---:|---|---:|---:|---:|
+| **`ours_asymmetric_mla`** (C++ ckpt + replay) | **0 / 30,720** | **0.0000%** | **0.000e+00** | **0.000e+00** | `0.240 -> 0.280` (peak `0.750`)* | 237.93 | 199.43 | 1,433.86 |
+| **`stock_uncompressed_mla`** (unckpt) | 30,709 / 30,720 | 99.9642% | 3.483e-04 | 2.187e-05 | `0.240 -> 0.997` (peak `1.000`)* | **230.07** | **153.17** | **1,340.26** |
+
+### 5.5 Candid Remaining Caveats & Engineering Observations
+1. **Throughput ceiling & `ptxas -v` spills:** Core absorbed latent prefill jumped `2.67x–2.80x` to **`332.7 TF/s` (H100)** and **`444.9 TF/s` (B200)** at `S = 16,384` (still below `#207`'s stretch target of `400–550 / 800–1,050 TF/s`), constrained by two hard architectural bounds documented in Stage 1 (`#209`): (i) 0-ULP parity with Triton's `tl.math.exp` requires IEEE-exact `libdevice expf` (~2,110 cyc/page on B200 `BM=128` vs non-invariant `ex2.approx.ftz.f32`), and (ii) B200 `BM=128` SMEM (`226.75 / 227 KiB`) fits 1 `C_kv` TMA stage. Per `ptxas -v` captured in `probe_mla_asymmetric_kl0.json`, `all_zero_spills=False` because H100 `persistent<4>` spills `68 B stores / 88 B loads` (outer loop; 11/13 H100 kernels have 0 B spills) and B200 `persistent<4>` spills `368–372 B stores / 368–380 B loads` (7/15 B200 kernels have 0 B spills).
+2. **`batch_invariant_bmm` Absorption Overhead:** End-to-end `mla_absorbed_forward` adds **`12.23 ms` (H100)** and **`10.78 ms` (B200)** over the latent attention kernel at `S = 16,384` (`0.80 / 0.67 ms` at `S = 1,024`) because `q_abs` and `o_abs` still execute `BLOCK_M=16, BLOCK_N=64` Triton `batch_invariant_bmm`; replacing those two BMMs with a Strahler `BLOCK_M=64` C++ batched GEMM is a straightforward future win (~`10 ms` additional savings at `16K`).
+3. **\*Part (b) Single-Seed Reward Variance:** In the `d_rope=64` 30-step high-LR (`4e-3`) synthetic GRPO run, both arms started identically (`0.240`); `ours` learned to `0.750` then oscillated down to `0.280` at step 29 while `stock` reached `0.997` (reversing Entry 3's `d_rope=32` outcome where `ours` held `0.750` and `stock` dipped to `0.512`). The RL parity claim is strictly on bit-exactness and KL (`0 / 30,720` flips, `KL = 0.0` vs `99.96%` flips, `max_KL = 3.48e-4`).
+
+
 
 

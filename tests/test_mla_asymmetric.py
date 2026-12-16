@@ -33,6 +33,8 @@ from fleet_invariant_ops.mla import (
     asymmetric_linear,
     asymmetric_log_softmax,
     asymmetric_mla_attention,
+    can_use_flash_mla_cuda,
+    get_mla_dispatch_plan,
     mla_absorbed_forward,
 )
 from fleet_invariant_ops.ops import batch_invariant_linear
@@ -536,3 +538,107 @@ def test_mla_public_input_validation() -> None:
 
     with pytest.raises(ValueError, match="num_experts"):
         MoETopKReplayTape(num_experts=0)
+
+    with pytest.raises(ValueError, match="backend"):
+        mla_absorbed_forward(qn, qr, ck, kr, wuk, wuv, backend="unknown")
+
+    with pytest.raises(ValueError, match="force_path"):
+        mla_absorbed_forward(qn, qr, ck, kr, wuk, wuv, force_path="invalid")
+
+    if not torch.cuda.is_available():
+        with pytest.raises(RuntimeError, match="unavailable"):
+            mla_absorbed_forward(qn, qr, ck, kr, wuk, wuv, backend="cuda")
+
+
+def test_mla_occupancy_threshold_and_backend_fallback() -> None:
+    """Verify occupancy-aware Split-KV threshold eliminates B=16 under-occupancy and cleanly routes backends."""
+    # DeepSeek-V3 geometry on both H100 (sm_90, 132 SMs) and B200 (sm_100, 148 SMs)
+    for sm_num, num_sms in ((90, 132), (100, 148)):
+        for backend in ("auto", "cuda", "triton"):
+            # B=1, 4, 8, 16 decode at S_kv=16384..32768 must stay on Path A Split-KV (eliminating B=16 dip)
+            for b_dec in (1, 4, 8, 16):
+                for s_kv in (16384, 32768):
+                    plan = get_mla_dispatch_plan(
+                        b_dec, 1, s_kv, 128, 512, 64,
+                        s_split=2048, sm_num=sm_num, num_sms=num_sms, backend=backend,
+                    )
+                    assert plan["path"] == "splitkv", f"Expected splitkv for B={b_dec}, sm={sm_num}, {backend}: {plan}"
+                    assert plan["backend"] == ("triton" if backend == "triton" else "cuda")
+
+            # Causal prefill S=1024..16384 fills >= 2*num_sms -> Path B persistent in-kernel fold
+            for s_pref in (1024, 4096, 16384):
+                plan = get_mla_dispatch_plan(
+                    1, s_pref, s_pref, 128, 512, 64,
+                    s_split=2048, sm_num=sm_num, num_sms=num_sms, backend=backend,
+                )
+                assert plan["path"] == "inkernel", f"Expected inkernel for S={s_pref}, sm={sm_num}, {backend}: {plan}"
+
+            # Single-split S_kv <= 2048 always executes direct in-kernel path
+            plan_1sp = get_mla_dispatch_plan(
+                1, 1, 2048, 128, 512, 64, s_split=2048, sm_num=sm_num, num_sms=num_sms, backend=backend
+            )
+            assert plan_1sp["path"] == "inkernel" and plan_1sp["n_splits"] == 1
+
+    # Unsupported shapes or older SM architectures fall back to Triton cleanly under backend="auto"
+    assert get_mla_dispatch_plan(1, 16, 4096, 8, 64, 32, sm_num=90, num_sms=132, backend="auto")["backend"] == "triton"
+    assert get_mla_dispatch_plan(1, 16, 4096, 128, 512, 64, sm_num=80, num_sms=108, backend="auto")["backend"] == "triton"
+
+    # End-to-end bitwise parity across auto / triton / splitkv / inkernel overrides
+    torch.manual_seed(2026)
+    qn = (torch.randn(2, 160, 4, 16) * 0.2).to(torch.bfloat16)
+    qr = (torch.randn(2, 160, 4, 8) * 0.2).to(torch.bfloat16)
+    ck = (torch.randn(2, 160, 32) * 0.2).to(torch.bfloat16)
+    kr = (torch.randn(2, 160, 8) * 0.2).to(torch.bfloat16)
+    wuk = (torch.randn(4, 16, 32) * 0.15).to(torch.bfloat16)
+    wuv = (torch.randn(4, 16, 32) * 0.15).to(torch.bfloat16)
+
+    o_auto, lse_auto = mla_absorbed_forward(qn, qr, ck, kr, wuk, wuv, s_split=64, backend="auto")
+    o_tri, lse_tri = mla_absorbed_forward(qn, qr, ck, kr, wuk, wuv, s_split=64, backend="triton")
+    o_sp, lse_sp = mla_absorbed_forward(qn, qr, ck, kr, wuk, wuv, s_split=64, force_path="splitkv")
+    o_ik, lse_ik = mla_absorbed_forward(qn, qr, ck, kr, wuk, wuv, s_split=64, force_path="inkernel")
+    for o_cmp, lse_cmp in ((o_tri, lse_tri), (o_sp, lse_sp), (o_ik, lse_ik)):
+        assert _bf16_bit_flips(o_auto, o_cmp) == 0
+        assert _fp32_bit_flips(lse_auto, lse_cmp) == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU required for C++ vs Triton 0-ULP parity test")
+def test_mla_cuda_cpp_vs_triton_zero_ulp_parity() -> None:
+    """Verify C++ wgmma/tcgen05 backend matches Triton .rn backend bit-for-bit across shapes and paths."""
+    dev = torch.device("cuda:0")
+    torch.manual_seed(314)
+    for H, d_nope, d_c, d_v, S, s_split in (
+        (128, 128, 512, 128, 256, 128),  # DeepSeek-V3 head/latent dims across 2 splits
+        (8, 64, 128, 64, 192, 64),       # Multi-Q packed H < BM across 3 splits
+    ):
+        qn = (torch.randn(1, S, H, d_nope, device=dev) * 0.2).to(torch.bfloat16)
+        qr = (torch.randn(1, S, H, 64, device=dev) * 0.2).to(torch.bfloat16)
+        ck = (torch.randn(1, S, d_c, device=dev) * 0.2).to(torch.bfloat16)
+        kr = (torch.randn(1, S, 64, device=dev) * 0.2).to(torch.bfloat16)
+        wuk = (torch.randn(H, d_nope, d_c, device=dev) * (1.0 / math.sqrt(d_c))).to(torch.bfloat16)
+        wuv = (torch.randn(H, d_v, d_c, device=dev) * (1.0 / math.sqrt(d_c))).to(torch.bfloat16)
+
+        if not can_use_flash_mla_cuda(torch.empty(1, S, H, d_c, dtype=torch.bfloat16, device=dev), qr, ck, kr, s_split):
+            pytest.skip("C++ FlashMLA requires sm_90a or sm_100a with nvcc")
+
+        for force_path in (None, "splitkv", "inkernel"):
+            o_cu, lse_cu = mla_absorbed_forward(
+                qn, qr, ck, kr, wuk, wuv, s_split=s_split, is_causal=True, force_path=force_path, backend="cuda"
+            )
+            o_tr, lse_tr = mla_absorbed_forward(
+                qn, qr, ck, kr, wuk, wuv, s_split=s_split, is_causal=True, force_path=force_path, backend="triton"
+            )
+            assert _bf16_bit_flips(o_cu, o_tr) == 0
+            assert _fp32_bit_flips(lse_cu, lse_tr) == 0
+
+        # 1-token cached decode parity (C++ decode == Triton prefill)
+        t_pos = S - 1
+        qp = torch.tensor([t_pos], dtype=torch.int32, device=dev)
+        o_dec_cu, lse_dec_cu = mla_absorbed_forward(
+            qn[:, t_pos : t_pos + 1], qr[:, t_pos : t_pos + 1], ck, kr, wuk, wuv,
+            q_pos=qp, s_split=s_split, is_causal=True, backend="cuda",
+        )
+        o_pref_tr, lse_pref_tr = mla_absorbed_forward(
+            qn, qr, ck, kr, wuk, wuv, s_split=s_split, is_causal=True, backend="triton"
+        )
+        assert _bf16_bit_flips(o_dec_cu, o_pref_tr[:, t_pos : t_pos + 1]) == 0
+        assert _fp32_bit_flips(lse_dec_cu, lse_pref_tr[:, :, t_pos : t_pos + 1]) == 0
