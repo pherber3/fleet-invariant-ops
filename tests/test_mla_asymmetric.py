@@ -24,6 +24,8 @@ import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import CheckpointError, checkpoint
+
 from fleet_invariant_ops.mla import (
     AsymmetricMLAFn,
     MLAPrimalCacheTape,
@@ -35,7 +37,6 @@ from fleet_invariant_ops.mla import (
 )
 from fleet_invariant_ops.ops import batch_invariant_linear
 from fleet_invariant_ops.reductions import batch_invariant_log_softmax, batch_invariant_rmsnorm
-from torch.utils.checkpoint import CheckpointError, checkpoint
 
 
 def _fp64_uncompressed_mla_oracle(

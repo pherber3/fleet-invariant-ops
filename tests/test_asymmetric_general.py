@@ -24,6 +24,8 @@ import math
 
 import pytest
 import torch
+from torch.utils.checkpoint import CheckpointError, checkpoint
+
 from fleet_invariant_ops.asymmetric_general import (
     AsymmetricAdaptiveLoopBlock,
     AsymmetricMoEBlock,
@@ -46,7 +48,6 @@ from fleet_invariant_ops.hybrid import batch_invariant_gated_deltanet
 from fleet_invariant_ops.ops import batch_invariant_linear
 from tests._helpers import bit_equal as _bit_equal
 from tests._helpers import get_test_device as _device
-from torch.utils.checkpoint import CheckpointError, checkpoint
 
 
 def _cosine(a: torch.Tensor, b: torch.Tensor) -> float:
