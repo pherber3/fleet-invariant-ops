@@ -59,6 +59,23 @@ if HAS_TRITON:
 
 SWA_BLOCK_N: int = 64
 
+_Q_POS_INT32_CACHE: dict[int, torch.Tensor] = {}
+
+
+def _get_q_pos_int32_slice(device: torch.device, start: int, end: int) -> torch.Tensor:
+    """Return a cached contiguous `int32` slice `arange(start, end)` without per-call kernel launches."""
+    dev_idx = (
+        -1
+        if device.type != "cuda"
+        else (device.index if device.index is not None else torch.cuda.current_device())
+    )
+    buf = _Q_POS_INT32_CACHE.get(dev_idx)
+    if buf is None or end > int(buf.shape[0]):
+        cap = _next_pow2(max(end, 4096), min_val=4096)
+        buf = torch.arange(0, cap, dtype=torch.int32, device=device)
+        _Q_POS_INT32_CACHE[dev_idx] = buf
+    return buf[start:end]
+
 
 def swa_ring_num_pages(window_size: int, block_n: int = SWA_BLOCK_N) -> int:
     """Return minimum physical ring-buffer page count `(W + P - 1) // P + 1` (`17` for `W=1024, P=64`)."""
@@ -1487,7 +1504,7 @@ class _SWAAutogradFn(torch.autograd.Function):
         slab_pages: int,
     ) -> torch.Tensor:
         S_q = q.shape[2]
-        q_pos = torch.arange(q_start_pos, q_start_pos + S_q, dtype=torch.int32, device=q.device)
+        q_pos = _get_q_pos_int32_slice(q.device, q_start_pos, q_start_pos + S_q)
         out, lse = _swa_forward_cuda(
             q, k, v, q_pos, window_size,
             sm_scale=sm_scale,
@@ -1529,6 +1546,7 @@ def swa_forward(
     *,
     window_size: int,
     q_pos: torch.Tensor | None = None,
+    q_start_pos: int | None = None,
     sinks: torch.Tensor | None = None,
     sm_scale: float | None = None,
     k_base_pos: int = 0,
@@ -1543,18 +1561,13 @@ def swa_forward(
       - `(W/64)+1`-page ring-buffer decode (`S = 1..k`), irregular chunked prefill, and full prefill
       - Cross-chip `H100 (sm_90)` == `B200 (sm_100a)` (BF16/FP16)
     Supports optional per-head attention `sinks` and exact `O(S * W)` Tensor-Core autograd backward.
+    Pass `q_start_pos` for contiguous causal ranges `[q_start_pos, q_start_pos + S_q)` to avoid
+    GPU->CPU syncs during differentiable training.
     """
     if window_size < 1:
         raise ValueError(f"window_size must be >= 1, got {window_size}")
     _B, _H_q, S_q, D_h = q.shape
     scale = (1.0 / math.sqrt(D_h)) if sm_scale is None else float(sm_scale)
-
-    if q_pos is None:
-        if kv_ring_pages > 0:
-            raise ValueError("q_pos must be provided explicitly when kv_ring_pages > 0")
-        T_kv = k.shape[2]
-        q_start = k_base_pos + T_kv - S_q
-        q_pos = torch.arange(q_start, q_start + S_q, dtype=torch.int32, device=q.device)
 
     need_grad = torch.is_grad_enabled() and (
         q.requires_grad
@@ -1566,13 +1579,30 @@ def swa_forward(
         if kv_ring_pages > 0:
             raise ValueError("Differentiable autograd SWA expects linear [halo, chunk] KV (kv_ring_pages=0)")
         if q.is_cuda and HAS_TRITON and q.dtype in (torch.bfloat16, torch.float16):
-            q_start_pos = int(q_pos[0].item())
+            if q_start_pos is not None:
+                q_sp = int(q_start_pos)
+            elif q_pos is None:
+                q_sp = k_base_pos + int(k.shape[2]) - S_q
+            else:
+                q_sp = int(q_pos[0].item())
             return _SWAAutogradFn.apply(
-                q, k, v, sinks, q_start_pos, k_base_pos, window_size, scale, slab_pages
+                q, k, v, sinks, q_sp, k_base_pos, window_size, scale, slab_pages
             )
+        if q_pos is None:
+            q_sp = (k_base_pos + int(k.shape[2]) - S_q) if q_start_pos is None else int(q_start_pos)
+            q_pos = _get_q_pos_int32_slice(q.device, q_sp, q_sp + S_q)
         return _swa_eager_differentiable_ref(
             q, k, v, q_pos, window_size, sm_scale=scale, sinks=sinks, k_base_pos=k_base_pos
         )
+
+    if q_pos is None:
+        if q_start_pos is not None:
+            q_pos = _get_q_pos_int32_slice(q.device, int(q_start_pos), int(q_start_pos) + S_q)
+        else:
+            if kv_ring_pages > 0:
+                raise ValueError("q_pos or q_start_pos must be provided explicitly when kv_ring_pages > 0")
+            q_sp = k_base_pos + int(k.shape[2]) - S_q
+            q_pos = _get_q_pos_int32_slice(q.device, q_sp, q_sp + S_q)
 
     if q.is_cuda and HAS_TRITON and q.dtype in (torch.bfloat16, torch.float16):
         out, _ = _swa_forward_cuda(
@@ -1737,7 +1767,6 @@ class SWARingKVCache:
         """
         pos0 = self.seq_len if start_pos is None else int(start_pos)
         S_q = int(q.shape[2])
-        q_pos = torch.arange(pos0, pos0 + S_q, dtype=torch.int32, device=q.device)
 
         first_needed_page = max(0, pos0 - self.window_size + 1) // SWA_BLOCK_N
         last_page = (pos0 + S_q - 1) // SWA_BLOCK_N
@@ -1747,7 +1776,7 @@ class SWARingKVCache:
             return swa_forward(
                 q, self.k_cache, self.v_cache,
                 window_size=self.window_size,
-                q_pos=q_pos,
+                q_start_pos=pos0,
                 sinks=sinks,
                 sm_scale=sm_scale,
                 kv_ring_pages=self.n_ring_pages,
@@ -1762,7 +1791,7 @@ class SWARingKVCache:
         out = swa_forward(
             q, k_cat, v_cat,
             window_size=self.window_size,
-            q_pos=q_pos,
+            q_start_pos=pos0,
             sinks=sinks,
             sm_scale=sm_scale,
             k_base_pos=base_pos,
@@ -1865,11 +1894,10 @@ class SWATransformerBlock(nn.Module):
             v_cat = v_new
             base_p = start_pos
 
-        q_pos = torch.arange(start_pos, start_pos + S_c, dtype=torch.int32, device=x.device)
         attn_out = swa_forward(
             q, k_cat, v_cat,
             window_size=self.window_size,
-            q_pos=q_pos,
+            q_start_pos=start_pos,
             sinks=self.sinks,
             k_base_pos=base_p,
             kv_ring_pages=0,
@@ -1988,6 +2016,33 @@ class TwoSweepChunkedSWATrainer:
         self.chunk_size = chunk_size
         self.offload_boundaries_to_cpu = offload_boundaries_to_cpu
         self.asymmetric_sweep2 = asymmetric_sweep2
+        # Reusable pinned host buffer pool keyed by cut index so async PCIe offload
+        # avoids per-step `cudaHostAlloc` syscalls.
+        self._pinned_pool: dict[int, list[tuple[torch.Tensor, torch.Tensor]]] = {}
+        self._copy_stream: torch.cuda.Stream | None = None
+
+    def _get_pinned_cut_buffers(
+        self, cut_idx: int, kv_list: list[tuple[torch.Tensor, torch.Tensor]]
+    ) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        cached = self._pinned_pool.get(cut_idx)
+        if (
+            cached is not None
+            and len(cached) == len(kv_list)
+            and all(
+                hk.shape == k.shape and hk.dtype == k.dtype and hv.shape == v.shape and hv.dtype == v.dtype
+                for (hk, hv), (k, v) in zip(cached, kv_list, strict=True)
+            )
+        ):
+            return cached
+        fresh = [
+            (
+                torch.empty(k.shape, dtype=k.dtype, device="cpu", pin_memory=True),
+                torch.empty(v.shape, dtype=v.dtype, device="cpu", pin_memory=True),
+            )
+            for k, v in kv_list
+        ]
+        self._pinned_pool[cut_idx] = fresh
+        return fresh
 
     @staticmethod
     def _boundary_base_pos(cut_pos: int, window_size: int) -> int:
@@ -1998,6 +2053,7 @@ class TwoSweepChunkedSWATrainer:
 
     def _snapshot_to_storage(
         self,
+        cut_idx: int,
         kv_list: list[tuple[torch.Tensor, torch.Tensor]],
         copy_stream: torch.cuda.Stream | None,
     ) -> tuple[list[tuple[torch.Tensor, torch.Tensor]], torch.cuda.Event | None]:
@@ -2007,15 +2063,15 @@ class TwoSweepChunkedSWATrainer:
         assert copy_stream is not None
         ready_ev = torch.cuda.Event()
         ready_ev.record(torch.cuda.current_stream(kv_list[0][0].device))
-        host_list: list[tuple[torch.Tensor, torch.Tensor]] = []
+        host_list = self._get_pinned_cut_buffers(cut_idx, kv_list)
         with torch.cuda.stream(copy_stream):
             copy_stream.wait_event(ready_ev)
-            for k, v in kv_list:
-                hk = torch.empty(k.shape, dtype=k.dtype, device="cpu", pin_memory=True)
-                hv = torch.empty(v.shape, dtype=v.dtype, device="cpu", pin_memory=True)
+            for (hk, hv), (k, v) in zip(host_list, kv_list, strict=True):
+                # Keep `k, v` alive in PyTorch's caching allocator until `copy_stream` DMA finishes
+                k.record_stream(copy_stream)
+                v.record_stream(copy_stream)
                 hk.copy_(k, non_blocking=True)
                 hv.copy_(v, non_blocking=True)
-                host_list.append((hk, hv))
             done_ev = torch.cuda.Event()
             done_ev.record(copy_stream)
         return host_list, done_ev
@@ -2057,11 +2113,12 @@ class TwoSweepChunkedSWATrainer:
         C = self.chunk_size
         n_chunks = (S + C - 1) // C
         device = x.device
-        copy_stream = (
-            torch.cuda.Stream(device=device)
-            if (self.offload_boundaries_to_cpu and x.is_cuda)
-            else None
-        )
+        if self.offload_boundaries_to_cpu and x.is_cuda:
+            if self._copy_stream is None or self._copy_stream.device != device:
+                self._copy_stream = torch.cuda.Stream(device=device)
+            copy_stream = self._copy_stream
+        else:
+            copy_stream = None
 
         # ------------------------------------------------------------------
         # SWEEP 1 (`torch.no_grad()`, `1F`): Stream left-to-right, snapshot
@@ -2071,7 +2128,7 @@ class TwoSweepChunkedSWATrainer:
         live_base_pos: int = 0
         snapshots: list[tuple[list[tuple[torch.Tensor, torch.Tensor]] | None, torch.cuda.Event | None, int]] = []
         logits_chunks: list[torch.Tensor] = []
-        total_loss_val = 0.0
+        total_loss_t = torch.zeros((), dtype=torch.float64, device=device)
         bytes_per_cut = 0
         total_snap_bytes = 0
 
@@ -2082,7 +2139,7 @@ class TwoSweepChunkedSWATrainer:
                 if live_kv is None:
                     snapshots.append((None, None, 0))
                 else:
-                    snap_kv, done_ev = self._snapshot_to_storage(live_kv, copy_stream)
+                    snap_kv, done_ev = self._snapshot_to_storage(c, live_kv, copy_stream)
                     snapshots.append((snap_kv, done_ev, live_base_pos))
                     cut_bytes = sum(k.numel() * k.element_size() + v.numel() * v.element_size() for k, v in live_kv)
                     bytes_per_cut = max(bytes_per_cut, cut_bytes)
@@ -2121,7 +2178,7 @@ class TwoSweepChunkedSWATrainer:
                             next_live_kv.append((k_new.contiguous(), v_new.contiguous()))
 
                 logits_c = self.model.forward_head(h)
-                total_loss_val += float(chunk_loss_fn(logits_c, c, t0, t1).item())
+                total_loss_t = total_loss_t + chunk_loss_fn(logits_c, c, t0, t1).double()
                 if return_logits:
                     logits_chunks.append(logits_c)
 
@@ -2222,7 +2279,7 @@ class TwoSweepChunkedSWATrainer:
             boundary_snapshot_bytes_per_cut=bytes_per_cut,
             total_boundary_snapshot_bytes=total_snap_bytes,
             offloaded_to_cpu=self.offload_boundaries_to_cpu,
-            loss_value=total_loss_val,
+            loss_value=float(total_loss_t.item()),
         )
         return logits_full, stats
 

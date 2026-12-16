@@ -302,16 +302,33 @@ def test_twosweep_bf16_zero_bit_forward_and_naive_bounded_replay_diverges() -> N
             lp_mono = F.log_softmax(logits_mono.float(), dim=-1)
 
         trainer = TwoSweepChunkedSWATrainer(model, chunk_size=C, offload_boundaries_to_cpu=True)
-        model.zero_grad(set_to_none=True)
-        x_two = x.clone().requires_grad_(True)
-        logits_two, stats = trainer.forward_and_backward(x_two, chunk_loss_fn, return_logits=True)
-        assert logits_two is not None
-        assert stats.replayed_halo_tokens == 0
-        assert _u16_flips(logits_two, logits_mono) == 0, "BF16 Two-Sweep forward must have 0 bit flips vs monolithic!"
+        for _step in range(2):
+            model.zero_grad(set_to_none=True)
+            x_two = x.clone().requires_grad_(True)
+            logits_two, stats = trainer.forward_and_backward(x_two, chunk_loss_fn, return_logits=True)
+            assert logits_two is not None
+            assert stats.replayed_halo_tokens == 0
+            assert _u16_flips(logits_two, logits_mono) == 0, "BF16 Two-Sweep forward must have 0 bit flips vs monolithic!"
+            assert x_two.grad is not None and torch.isfinite(x_two.grad).all() and x_two.grad.abs().max().item() > 0.0
 
         lp_two = F.log_softmax(logits_two.float(), dim=-1)
         kl_two = (lp_mono.exp() * (lp_mono - lp_two)).sum(dim=-1).mean().item()
         assert kl_two == 0.0, f"Expected bitwise KL == 0.0, got {kl_two}"
+
+        # Asymmetric Sweep 2 (primal-invariant Sweep 1 + unconstrained Sweep 2) must keep 0 fwd flips & valid grads
+        trainer_asym = TwoSweepChunkedSWATrainer(
+            model, chunk_size=C, offload_boundaries_to_cpu=True, asymmetric_sweep2=True
+        )
+        model.zero_grad(set_to_none=True)
+        x_asym = x.clone().requires_grad_(True)
+        logits_asym, stats_asym = trainer_asym.forward_and_backward(x_asym, chunk_loss_fn, return_logits=True)
+        assert logits_asym is not None
+        assert stats_asym.replayed_halo_tokens == 0
+        assert _u16_flips(logits_asym, logits_mono) == 0, "Asymmetric Sweep 2 must preserve 0 forward bit flips!"
+        assert x_asym.grad is not None and torch.isfinite(x_asym.grad).all() and x_asym.grad.abs().max().item() > 0.0
+        for name, p in model.named_parameters():
+            assert p.grad is not None and torch.isfinite(p.grad).all(), f"Invalid grad on {name} under asymmetric_sweep2"
+            assert p.grad.abs().max().item() > 0.0, f"Zero grad on {name} under asymmetric_sweep2"
 
         # Contrast: naive bounded replay (R = W prefix tokens per chunk, truncated at layer 0)
         # corrupts layers 1..L-1 and yields strictly positive KL divergence vs full sequence!

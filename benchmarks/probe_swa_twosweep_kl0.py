@@ -51,7 +51,7 @@ KERNEL_BATCHES = [1, 8, 64]
 KERNEL_SEQS = [2048, 8192, 32768]
 
 
-def _run_device_suite() -> dict[str, Any]:
+def _run_device_suite(*, run_part_a: bool = True) -> dict[str, Any]:
     import numpy as np
     import torch
     import torch.nn as nn
@@ -150,258 +150,251 @@ def _run_device_suite() -> dict[str, Any]:
     def _swa_mask_mod(_b, _h, q_idx, kv_idx):
         return (kv_idx <= q_idx) & (q_idx - kv_idx < W)
 
-    # 1. Cross-chip bitwise parity suite (B=1, S=2048, W=1024, H_q=32, H_kv=8, D=128)
     parity_results: dict[str, Any] = {}
-    with torch.no_grad():
-        gen_p = torch.Generator(device="cpu").manual_seed(20261216)
-        q_p = torch.randn((1, H_q, 2048, D_h), generator=gen_p, dtype=torch.float32).to(torch.bfloat16).to(dev)
-        k_p = torch.randn((1, H_kv, 2048, D_h), generator=gen_p, dtype=torch.float32).to(torch.bfloat16).to(dev)
-        v_p = torch.randn((1, H_kv, 2048, D_h), generator=gen_p, dtype=torch.float32).to(torch.bfloat16).to(dev)
-        sinks_p = (torch.randn((H_q,), generator=gen_p, dtype=torch.float32) * 0.5).to(dev)
+    prefill_bakeoff: dict[str, Any] = {}
+    decode_bakeoff: dict[str, Any] = {}
+    if run_part_a:
+        # 1. Cross-chip bitwise parity suite (B=1, S=2048, W=1024, H_q=32, H_kv=8, D=128)
+        with torch.no_grad():
+            gen_p = torch.Generator(device="cpu").manual_seed(20261216)
+            q_p = torch.randn((1, H_q, 2048, D_h), generator=gen_p, dtype=torch.float32).to(torch.bfloat16).to(dev)
+            k_p = torch.randn((1, H_kv, 2048, D_h), generator=gen_p, dtype=torch.float32).to(torch.bfloat16).to(dev)
+            v_p = torch.randn((1, H_kv, 2048, D_h), generator=gen_p, dtype=torch.float32).to(torch.bfloat16).to(dev)
+            sinks_p = (torch.randn((H_q,), generator=gen_p, dtype=torch.float32) * 0.5).to(dev)
 
-        for use_sinks in (False, True):
-            sk = sinks_p if use_sinks else None
-            for slab_pages in (0, 4):
-                tag = f"{'sinks' if use_sinks else 'nosinks'}_slab{slab_pages}"
-                out_full = swa_forward(q_p, k_p, v_p, window_size=W, sinks=sk, slab_pages=slab_pages)
+            for use_sinks in (False, True):
+                sk = sinks_p if use_sinks else None
+                for slab_pages in (0, 4):
+                    tag = f"{'sinks' if use_sinks else 'nosinks'}_slab{slab_pages}"
+                    out_full = swa_forward(q_p, k_p, v_p, window_size=W, sinks=sk, slab_pages=slab_pages)
 
-                # Irregular chunked prefill [333, 517, 421, 777] = 2048
-                cache_irreg = SWARingKVCache(1, H_kv, W, D_h, dtype=torch.bfloat16, device=dev)
-                irreg_outs = []
-                pos = 0
-                for clen in (333, 517, 421, 777):
-                    irreg_outs.append(
-                        cache_irreg.forward_chunk(
-                            q_p[:, :, pos : pos + clen, :],
-                            k_p[:, :, pos : pos + clen, :],
-                            v_p[:, :, pos : pos + clen, :],
-                            sinks=sk,
-                            slab_pages=slab_pages,
+                    # Irregular chunked prefill [333, 517, 421, 777] = 2048
+                    cache_irreg = SWARingKVCache(1, H_kv, W, D_h, dtype=torch.bfloat16, device=dev)
+                    irreg_outs = []
+                    pos = 0
+                    for clen in (333, 517, 421, 777):
+                        irreg_outs.append(
+                            cache_irreg.forward_chunk(
+                                q_p[:, :, pos : pos + clen, :],
+                                k_p[:, :, pos : pos + clen, :],
+                                v_p[:, :, pos : pos + clen, :],
+                                sinks=sk,
+                                slab_pages=slab_pages,
+                            )
                         )
-                    )
-                    pos += clen
-                out_irreg = torch.cat(irreg_outs, dim=2)
+                        pos += clen
+                    out_irreg = torch.cat(irreg_outs, dim=2)
 
-                # 17-page ring buffer prefill [0..1000] + 1-token ring decode [1000..2047]
-                cache_ring = SWARingKVCache(1, H_kv, W, D_h, dtype=torch.bfloat16, device=dev)
-                assert cache_ring.n_ring_pages == 17
-                out_ring_pref = cache_ring.forward_chunk(
-                    q_p[:, :, :1000, :], k_p[:, :, :1000, :], v_p[:, :, :1000, :],
-                    sinks=sk, slab_pages=slab_pages,
-                )
-                dec_steps = [
-                    cache_ring.forward_chunk(
-                        q_p[:, :, t : t + 1, :], k_p[:, :, t : t + 1, :], v_p[:, :, t : t + 1, :],
+                    # 17-page ring buffer prefill [0..1000] + 1-token ring decode [1000..2047]
+                    cache_ring = SWARingKVCache(1, H_kv, W, D_h, dtype=torch.bfloat16, device=dev)
+                    assert cache_ring.n_ring_pages == 17
+                    out_ring_pref = cache_ring.forward_chunk(
+                        q_p[:, :, :1000, :], k_p[:, :, :1000, :], v_p[:, :, :1000, :],
                         sinks=sk, slab_pages=slab_pages,
                     )
-                    for t in range(1000, 2048)
-                ]
-                out_ring_full = torch.cat([out_ring_pref, *dec_steps], dim=2)
-
-                # Batch parity B=1 vs B=8 (row 0)
-                q_b8 = q_p.expand(8, -1, -1, -1).contiguous()
-                k_b8 = k_p.expand(8, -1, -1, -1).contiguous()
-                v_b8 = v_p.expand(8, -1, -1, -1).contiguous()
-                out_b8 = swa_forward(q_b8, k_b8, v_b8, window_size=W, sinks=sk, slab_pages=slab_pages)
-
-                parity_results[tag] = {
-                    "n_ring_pages": swa_ring_num_pages(W),
-                    "total_bf16_elements": int(out_full.numel()),
-                    "flips_irreg_chunked_vs_full": u16_flips(out_irreg, out_full),
-                    "flips_ring17_decode_vs_full": u16_flips(out_ring_full, out_full),
-                    "flips_ring17_tail_1000_2048": u16_flips(out_ring_full[:, :, 1000:, :], out_full[:, :, 1000:, :]),
-                    "flips_batch8_row0_vs_b1": u16_flips(out_b8[:1], out_full),
-                    "sha256_full_prefill": sha64(out_full),
-                    "sha256_irreg_chunked": sha64(out_irreg),
-                    "sha256_ring17_decode": sha64(out_ring_full),
-                }
-                del q_b8, k_b8, v_b8, out_b8, out_full, out_irreg, out_ring_full
-        del q_p, k_p, v_p
-        torch.cuda.empty_cache()
-
-    # 2. Prefill Kernel Bake-Off across B in {1, 8, 64} and S in {2048, 8192, 32768} (with sinks)
-    prefill_bakeoff: dict[str, Any] = {}
-    scalar_b1_2048_ms: float | None = None
-    with torch.no_grad():
-        for S in KERNEL_SEQS:
-            block_mask = (
-                create_block_mask(_swa_mask_mod, B=None, H=None, Q_LEN=S, KV_LEN=S, device=dev)
-                if has_flex and create_block_mask is not None
-                else None
-            )
-            for B in KERNEL_BATCHES:
-                cell_key = f"B{B}_S{S}"
-                torch.manual_seed(20260000 + B * 100 + S)
-                q_c = torch.randn((B, H_q, S, D_h), device=dev, dtype=torch.bfloat16)
-                k_c = torch.randn((B, H_kv, S, D_h), device=dev, dtype=torch.bfloat16)
-                v_c = torch.randn((B, H_kv, S, D_h), device=dev, dtype=torch.bfloat16)
-                q_pos_c = torch.arange(0, S, dtype=torch.int32, device=dev)
-
-                n_rep = 12 if (B * S <= 65536) else 5
-                n_warm = 3 if (B * S <= 65536) else 1
-
-                # Ours Block-MMA SWA (sequential fold, slab_pages=0)
-                ours_seq_us = bench_cold_us(
-                    lambda q_c=q_c, k_c=k_c, v_c=v_c, q_pos_c=q_pos_c: swa_forward(
-                        q_c, k_c, v_c, window_size=W, q_pos=q_pos_c, sinks=sinks_p, slab_pages=0
-                    ),
-                    n_warm=n_warm,
-                    n_rep=n_rep,
-                )
-                # Ours Block-MMA SWA (fixed-slab Split-KV matched flush, slab_pages=4)
-                ours_slab4_us = bench_cold_us(
-                    lambda q_c=q_c, k_c=k_c, v_c=v_c, q_pos_c=q_pos_c: swa_forward(
-                        q_c, k_c, v_c, window_size=W, q_pos=q_pos_c, sinks=sinks_p, slab_pages=4
-                    ),
-                    n_warm=n_warm,
-                    n_rep=n_rep,
-                )
-
-                # Stock PyTorch flex_attention (compiled exact SWA W=1024, no sinks — lower bound)
-                stock_flex_us: float | None = None
-                if has_flex and flex_fn is not None and block_mask is not None:
-                    try:
-                        stock_flex_us = bench_cold_us(
-                            lambda q_c=q_c, k_c=k_c, v_c=v_c, bm=block_mask: flex_fn(
-                                q_c, k_c, v_c, block_mask=bm, enable_gqa=True
-                            ),
-                            n_warm=n_warm,
-                            n_rep=n_rep,
+                    dec_steps = [
+                        cache_ring.forward_chunk(
+                            q_p[:, :, t : t + 1, :], k_p[:, :, t : t + 1, :], v_p[:, :, t : t + 1, :],
+                            sinks=sk, slab_pages=slab_pages,
                         )
-                    except Exception:
-                        stock_flex_us = None
+                        for t in range(1000, 2048)
+                    ]
+                    out_ring_full = torch.cat([out_ring_pref, *dec_steps], dim=2)
 
-                # Stock PyTorch Flash SDPA causal (exact reference at S=2048; full causal at S>2048)
-                stock_sdpa_us: float | None = None
-                if S <= 8192 or B <= 8:
-                    try:
-                        stock_sdpa_us = bench_cold_us(
-                            lambda q_c=q_c, k_c=k_c, v_c=v_c: F.scaled_dot_product_attention(
-                                q_c, k_c, v_c, is_causal=True, enable_gqa=True
-                            ),
-                            n_warm=n_warm,
-                            n_rep=n_rep,
-                        )
-                    except Exception:
-                        stock_sdpa_us = None
+                    # Batch parity B=1 vs B=8 (row 0)
+                    q_b8 = q_p.expand(8, -1, -1, -1).contiguous()
+                    k_b8 = k_p.expand(8, -1, -1, -1).contiguous()
+                    v_b8 = v_p.expand(8, -1, -1, -1).contiguous()
+                    out_b8 = swa_forward(q_b8, k_b8, v_b8, window_size=W, sinks=sk, slab_pages=slab_pages)
 
-                # hybrid.py scalar SWA baseline (guarded against multi-minute O(B*S^2) stalls)
-                hybrid_scalar_us: float | None = None
-                hybrid_status = "measured"
-                est_ms = (
-                    scalar_b1_2048_ms * B * ((S / 2048.0) ** 2)
-                    if scalar_b1_2048_ms is not None
-                    else 0.0
+                    parity_results[tag] = {
+                        "n_ring_pages": swa_ring_num_pages(W),
+                        "total_bf16_elements": int(out_full.numel()),
+                        "flips_irreg_chunked_vs_full": u16_flips(out_irreg, out_full),
+                        "flips_ring17_decode_vs_full": u16_flips(out_ring_full, out_full),
+                        "flips_ring17_tail_1000_2048": u16_flips(out_ring_full[:, :, 1000:, :], out_full[:, :, 1000:, :]),
+                        "flips_batch8_row0_vs_b1": u16_flips(out_b8[:1], out_full),
+                        "sha256_full_prefill": sha64(out_full),
+                        "sha256_irreg_chunked": sha64(out_irreg),
+                        "sha256_ring17_decode": sha64(out_ring_full),
+                    }
+                    del q_b8, k_b8, v_b8, out_b8, out_full, out_irreg, out_ring_full
+            del q_p, k_p, v_p
+            torch.cuda.empty_cache()
+
+        # 2. Prefill Kernel Bake-Off across B in {1, 8, 64} and S in {2048, 8192, 32768} (with sinks)
+        scalar_b1_2048_ms: float | None = None
+        with torch.no_grad():
+            for S in KERNEL_SEQS:
+                block_mask = (
+                    create_block_mask(_swa_mask_mod, B=None, H=None, Q_LEN=S, KV_LEN=S, device=dev)
+                    if has_flex and create_block_mask is not None
+                    else None
                 )
-                if est_ms <= 4000.0:
-                    # Warm once + probe
-                    _ = batch_invariant_hf_attention_forward(
-                        dummy_mod, q_c, k_c, v_c, None, sm_scale, sinks=sinks_p, sliding_window=W
+                for B in KERNEL_BATCHES:
+                    cell_key = f"B{B}_S{S}"
+                    torch.manual_seed(20260000 + B * 100 + S)
+                    q_c = torch.randn((B, H_q, S, D_h), device=dev, dtype=torch.bfloat16)
+                    k_c = torch.randn((B, H_kv, S, D_h), device=dev, dtype=torch.bfloat16)
+                    v_c = torch.randn((B, H_kv, S, D_h), device=dev, dtype=torch.bfloat16)
+                    q_pos_c = torch.arange(0, S, dtype=torch.int32, device=dev)
+
+                    n_rep = 12 if (B * S <= 65536) else 5
+                    n_warm = 3 if (B * S <= 65536) else 1
+
+                    ours_seq_us = bench_cold_us(
+                        lambda q_c=q_c, k_c=k_c, v_c=v_c, q_pos_c=q_pos_c: swa_forward(
+                            q_c, k_c, v_c, window_size=W, q_pos=q_pos_c, sinks=sinks_p, slab_pages=0
+                        ),
+                        n_warm=n_warm,
+                        n_rep=n_rep,
                     )
-                    torch.cuda.synchronize()
-                    single_ms = probe_once_ms(
-                        lambda q_c=q_c, k_c=k_c, v_c=v_c: batch_invariant_hf_attention_forward(
+                    ours_slab4_us = bench_cold_us(
+                        lambda q_c=q_c, k_c=k_c, v_c=v_c, q_pos_c=q_pos_c: swa_forward(
+                            q_c, k_c, v_c, window_size=W, q_pos=q_pos_c, sinks=sinks_p, slab_pages=4
+                        ),
+                        n_warm=n_warm,
+                        n_rep=n_rep,
+                    )
+
+                    stock_flex_us: float | None = None
+                    if has_flex and flex_fn is not None and block_mask is not None:
+                        try:
+                            stock_flex_us = bench_cold_us(
+                                lambda q_c=q_c, k_c=k_c, v_c=v_c, bm=block_mask: flex_fn(
+                                    q_c, k_c, v_c, block_mask=bm, enable_gqa=True
+                                ),
+                                n_warm=n_warm,
+                                n_rep=n_rep,
+                            )
+                        except Exception:
+                            stock_flex_us = None
+
+                    stock_sdpa_us: float | None = None
+                    if S <= 8192 or B <= 8:
+                        try:
+                            stock_sdpa_us = bench_cold_us(
+                                lambda q_c=q_c, k_c=k_c, v_c=v_c: F.scaled_dot_product_attention(
+                                    q_c, k_c, v_c, is_causal=True, enable_gqa=True
+                                ),
+                                n_warm=n_warm,
+                                n_rep=n_rep,
+                            )
+                        except Exception:
+                            stock_sdpa_us = None
+
+                    hybrid_scalar_us: float | None = None
+                    hybrid_status = "measured"
+                    est_ms = (
+                        scalar_b1_2048_ms * B * ((S / 2048.0) ** 2)
+                        if scalar_b1_2048_ms is not None
+                        else 0.0
+                    )
+                    if est_ms <= 4000.0:
+                        _ = batch_invariant_hf_attention_forward(
                             dummy_mod, q_c, k_c, v_c, None, sm_scale, sinks=sinks_p, sliding_window=W
                         )
-                    )
-                    if B == 1 and S == 2048:
-                        scalar_b1_2048_ms = single_ms
-                    if single_ms < 250.0:
-                        hybrid_scalar_us = bench_cold_us(
+                        torch.cuda.synchronize()
+                        single_ms = probe_once_ms(
                             lambda q_c=q_c, k_c=k_c, v_c=v_c: batch_invariant_hf_attention_forward(
                                 dummy_mod, q_c, k_c, v_c, None, sm_scale, sinks=sinks_p, sliding_window=W
-                            ),
-                            n_warm=1,
-                            n_rep=5,
+                            )
                         )
+                        if B == 1 and S == 2048:
+                            scalar_b1_2048_ms = single_ms
+                        if single_ms < 250.0:
+                            hybrid_scalar_us = bench_cold_us(
+                                lambda q_c=q_c, k_c=k_c, v_c=v_c: batch_invariant_hf_attention_forward(
+                                    dummy_mod, q_c, k_c, v_c, None, sm_scale, sinks=sinks_p, sliding_window=W
+                                ),
+                                n_warm=1,
+                                n_rep=5,
+                            )
+                        else:
+                            hybrid_scalar_us = round(single_ms * 1000.0, 2)
+                            hybrid_status = "measured_single_cold_probe"
                     else:
-                        hybrid_scalar_us = round(single_ms * 1000.0, 2)
-                        hybrid_status = "measured_single_cold_probe"
-                else:
-                    hybrid_status = f"skipped_projected_{round(est_ms / 1000.0, 1)}s_per_call"
+                        hybrid_status = f"skipped_projected_{round(est_ms / 1000.0, 1)}s_per_call"
 
-                # Verify numerical parity vs stock_flex on B=1, S=2048 (without sinks)
-                entry: dict[str, Any] = {
+                    prefill_bakeoff[cell_key] = {
+                        "B": B,
+                        "S": S,
+                        "W": W,
+                        "ours_block_mma_seq_us": ours_seq_us,
+                        "ours_block_mma_slab4_us": ours_slab4_us,
+                        "stock_flex_swa_us": stock_flex_us,
+                        "stock_sdpa_full_causal_us": stock_sdpa_us,
+                        "hybrid_scalar_swa_us": hybrid_scalar_us,
+                        "hybrid_scalar_status": hybrid_status,
+                        "speedup_vs_hybrid_scalar": (
+                            round(hybrid_scalar_us / ours_seq_us, 2) if hybrid_scalar_us is not None else None
+                        ),
+                        "pct_of_stock_flex_swa": (
+                            round((stock_flex_us / ours_seq_us) * 100.0, 1) if stock_flex_us is not None else None
+                        ),
+                        "ours_overhead_vs_stock_flex_pct": (
+                            round(((ours_seq_us / stock_flex_us) - 1.0) * 100.0, 2)
+                            if stock_flex_us is not None
+                            else None
+                        ),
+                    }
+                    del q_c, k_c, v_c, q_pos_c
+                    torch.cuda.empty_cache()
+
+        # 3. 1-Token Ring-Buffer Decode Bake-Off (B in {1, 8, 64}, 17-page ring buffer at q_pos=32767)
+        with torch.no_grad():
+            n_ring = swa_ring_num_pages(W)
+            q_pos_dec = torch.tensor([32767], dtype=torch.int32, device=dev)
+            for B in KERNEL_BATCHES:
+                torch.manual_seed(20269900 + B)
+                q_d = torch.randn((B, H_q, 1, D_h), device=dev, dtype=torch.bfloat16)
+                k_ring = torch.randn((B, H_kv, n_ring * 64, D_h), device=dev, dtype=torch.bfloat16)
+                v_ring = torch.randn((B, H_kv, n_ring * 64, D_h), device=dev, dtype=torch.bfloat16)
+                k_lin = torch.randn((B, H_kv, W, D_h), device=dev, dtype=torch.bfloat16)
+                v_lin = torch.randn((B, H_kv, W, D_h), device=dev, dtype=torch.bfloat16)
+
+                ours_dec_seq_us = bench_cold_us(
+                    lambda q_d=q_d, k_ring=k_ring, v_ring=v_ring: swa_forward(
+                        q_d, k_ring, v_ring, window_size=W, q_pos=q_pos_dec, sinks=sinks_p, kv_ring_pages=n_ring, slab_pages=0
+                    ),
+                    n_warm=10,
+                    n_rep=30,
+                )
+                ours_dec_slab4_us = bench_cold_us(
+                    lambda q_d=q_d, k_ring=k_ring, v_ring=v_ring: swa_forward(
+                        q_d, k_ring, v_ring, window_size=W, q_pos=q_pos_dec, sinks=sinks_p, kv_ring_pages=n_ring, slab_pages=4
+                    ),
+                    n_warm=10,
+                    n_rep=30,
+                )
+                stock_dec_sdpa_us = bench_cold_us(
+                    lambda q_d=q_d, k_lin=k_lin, v_lin=v_lin: F.scaled_dot_product_attention(
+                        q_d, k_lin, v_lin, is_causal=False, enable_gqa=True
+                    ),
+                    n_warm=10,
+                    n_rep=30,
+                )
+                hybrid_dec_us = bench_cold_us(
+                    lambda q_d=q_d, k_lin=k_lin, v_lin=v_lin: batch_invariant_hf_attention_forward(
+                        dummy_mod, q_d, k_lin, v_lin, None, sm_scale, sinks=sinks_p, sliding_window=W
+                    ),
+                    n_warm=5,
+                    n_rep=15,
+                )
+                decode_bakeoff[f"B{B}_S1_ring17"] = {
                     "B": B,
-                    "S": S,
                     "W": W,
-                    "ours_block_mma_seq_us": ours_seq_us,
-                    "ours_block_mma_slab4_us": ours_slab4_us,
-                    "stock_flex_swa_us": stock_flex_us,
-                    "stock_sdpa_full_causal_us": stock_sdpa_us,
-                    "hybrid_scalar_swa_us": hybrid_scalar_us,
-                    "hybrid_scalar_status": hybrid_status,
-                    "speedup_vs_hybrid_scalar": (
-                        round(hybrid_scalar_us / ours_seq_us, 2) if hybrid_scalar_us is not None else None
-                    ),
-                    "pct_of_stock_flex_swa": (
-                        round((stock_flex_us / ours_seq_us) * 100.0, 1) if stock_flex_us is not None else None
-                    ),
-                    "ours_overhead_vs_stock_flex_pct": (
-                        round(((ours_seq_us / stock_flex_us) - 1.0) * 100.0, 2)
-                        if stock_flex_us is not None
-                        else None
-                    ),
+                    "n_ring_pages": n_ring,
+                    "ours_ring_decode_seq_us": ours_dec_seq_us,
+                    "ours_ring_decode_slab4_us": ours_dec_slab4_us,
+                    "stock_sdpa_1024_us": stock_dec_sdpa_us,
+                    "hybrid_scalar_1024_us": hybrid_dec_us,
+                    "best_ours_us": min(ours_dec_seq_us, ours_dec_slab4_us),
+                    "speedup_vs_hybrid_scalar": round(hybrid_dec_us / min(ours_dec_seq_us, ours_dec_slab4_us), 2),
+                    "pct_of_stock_sdpa": round((stock_dec_sdpa_us / min(ours_dec_seq_us, ours_dec_slab4_us)) * 100.0, 1),
                 }
-                prefill_bakeoff[cell_key] = entry
-                del q_c, k_c, v_c, q_pos_c
-                torch.cuda.empty_cache()
-
-    # 3. 1-Token Ring-Buffer Decode Bake-Off (B in {1, 8, 64}, 17-page ring buffer at q_pos=32767)
-    decode_bakeoff: dict[str, Any] = {}
-    with torch.no_grad():
-        n_ring = swa_ring_num_pages(W)
-        q_pos_dec = torch.tensor([32767], dtype=torch.int32, device=dev)
-        for B in KERNEL_BATCHES:
-            torch.manual_seed(20269900 + B)
-            q_d = torch.randn((B, H_q, 1, D_h), device=dev, dtype=torch.bfloat16)
-            k_ring = torch.randn((B, H_kv, n_ring * 64, D_h), device=dev, dtype=torch.bfloat16)
-            v_ring = torch.randn((B, H_kv, n_ring * 64, D_h), device=dev, dtype=torch.bfloat16)
-            k_lin = torch.randn((B, H_kv, W, D_h), device=dev, dtype=torch.bfloat16)
-            v_lin = torch.randn((B, H_kv, W, D_h), device=dev, dtype=torch.bfloat16)
-
-            ours_dec_seq_us = bench_cold_us(
-                lambda q_d=q_d, k_ring=k_ring, v_ring=v_ring: swa_forward(
-                    q_d, k_ring, v_ring, window_size=W, q_pos=q_pos_dec, sinks=sinks_p, kv_ring_pages=n_ring, slab_pages=0
-                ),
-                n_warm=10,
-                n_rep=30,
-            )
-            ours_dec_slab4_us = bench_cold_us(
-                lambda q_d=q_d, k_ring=k_ring, v_ring=v_ring: swa_forward(
-                    q_d, k_ring, v_ring, window_size=W, q_pos=q_pos_dec, sinks=sinks_p, kv_ring_pages=n_ring, slab_pages=4
-                ),
-                n_warm=10,
-                n_rep=30,
-            )
-            stock_dec_sdpa_us = bench_cold_us(
-                lambda q_d=q_d, k_lin=k_lin, v_lin=v_lin: F.scaled_dot_product_attention(
-                    q_d, k_lin, v_lin, is_causal=False, enable_gqa=True
-                ),
-                n_warm=10,
-                n_rep=30,
-            )
-            hybrid_dec_us = bench_cold_us(
-                lambda q_d=q_d, k_lin=k_lin, v_lin=v_lin: batch_invariant_hf_attention_forward(
-                    dummy_mod, q_d, k_lin, v_lin, None, sm_scale, sinks=sinks_p, sliding_window=W
-                ),
-                n_warm=5,
-                n_rep=15,
-            )
-            decode_bakeoff[f"B{B}_S1_ring17"] = {
-                "B": B,
-                "W": W,
-                "n_ring_pages": n_ring,
-                "ours_ring_decode_seq_us": ours_dec_seq_us,
-                "ours_ring_decode_slab4_us": ours_dec_slab4_us,
-                "stock_sdpa_1024_us": stock_dec_sdpa_us,
-                "hybrid_scalar_1024_us": hybrid_dec_us,
-                "best_ours_us": min(ours_dec_seq_us, ours_dec_slab4_us),
-                "speedup_vs_hybrid_scalar": round(hybrid_dec_us / min(ours_dec_seq_us, ours_dec_slab4_us), 2),
-                "pct_of_stock_sdpa": round((stock_dec_sdpa_us / min(ours_dec_seq_us, ours_dec_slab4_us)) * 100.0, 1),
-            }
-            del q_d, k_ring, v_ring, k_lin, v_lin
-        torch.cuda.empty_cache()
+                del q_d, k_ring, v_ring, k_lin, v_lin
+            torch.cuda.empty_cache()
 
     # ==========================================================================
     # PART (B): 32K Long-Context Chunked SWA Training Bake-Off
@@ -662,9 +655,59 @@ def _run_device_suite() -> dict[str, Any]:
             n_rep=3,
         )
 
-    # Also measure unconstrained stock cuBLAS monolithic 4F reference for apples-to-apples SOL comparison
+        # Also measure apples-to-apples Asymmetric (primal BI fwd + unconstrained cuBLAS bwd)
+        # monolithic 4F and frustum replay baselines (outside set_batch_invariant_mode for bwd).
+        def _run_monolithic_4f_asymmetric_step(x_in: torch.Tensor) -> None:
+            model.zero_grad(set_to_none=True)
+            with set_batch_invariant_mode(True):
+                h = x_in
+                for layer in model.layers:
+                    h = checkpoint(layer, h, use_reentrant=True)
+                logits = model.forward_head(h)
+                loss = (
+                    F.cross_entropy(logits.float().reshape(-1, V_train), targets_32k.reshape(-1), reduction="sum")
+                    / float(S_train)
+                )
+            with set_batch_invariant_mode(False):
+                loss.backward()
+
+        def _run_frustum_replay_asymmetric_step(x_in: torch.Tensor) -> None:
+            model.zero_grad(set_to_none=True)
+            for c in range(N_chunks):
+                t0 = c * C_train
+                t1 = t0 + C_train
+                r_starts = [
+                    (max(0, t0 - (L_train - l_idx) * (W_train - 1)) // 64) * 64
+                    for l_idx in range(L_train)
+                ]
+                with set_batch_invariant_mode(True):
+                    h = x_in[:, r_starts[0] : t1, :]
+                    for l_idx, layer in enumerate(model.layers):
+                        assert isinstance(layer, SWATransformerBlock)
+                        r_cur = r_starts[l_idx]
+                        h = checkpoint(
+                            lambda inp, ly=layer, sp=r_cur: ly.forward_chunk(inp, start_pos=sp, k_base_pos=sp)[0],
+                            h,
+                            use_reentrant=True,
+                        )
+                        next_start = r_starts[l_idx + 1] if (l_idx + 1 < L_train) else t0
+                        trim = next_start - r_cur
+                        if trim > 0:
+                            h = h[:, trim:, :].contiguous()
+                    logits_c = model.forward_head(h)
+                    loss_c = chunk_loss_fn(logits_c, c, t0, t1)
+                with set_batch_invariant_mode(False):
+                    loss_c.backward()
+
+    # Timing outside BI context for stock cuBLAS linear (+ Triton FlashSWA) and apples-to-apples Asymmetric arms
     stock_mono_4f_ms = _time_step_ms(
         lambda: _run_monolithic_4f_step(x_32k.clone().requires_grad_(True)), n_warm=1, n_rep=3
+    )
+    asym_mono_4f_ms = _time_step_ms(
+        lambda: _run_monolithic_4f_asymmetric_step(x_32k.clone().requires_grad_(True)), n_warm=1, n_rep=3
+    )
+    asym_frustum_ms = _time_step_ms(
+        lambda: _run_frustum_replay_asymmetric_step(x_32k.clone().requires_grad_(True)), n_warm=1, n_rep=2
     )
 
     base_layer_tokens = L_train * S_train
@@ -684,7 +727,8 @@ def _run_device_suite() -> dict[str, Any]:
         },
         "ideal_monolithic_4f": {
             "step_ms": mono_4f_ms,
-            "stock_cublas_step_ms": stock_mono_4f_ms,
+            "asymmetric_primal_bi_cublas_bwd_step_ms": asym_mono_4f_ms,
+            "stock_cublas_linear_triton_swa_step_ms": stock_mono_4f_ms,
             "loss": round(loss_mono, 6),
             "sha256_fwd_logits": mono_fwd_sha,
         },
@@ -701,12 +745,14 @@ def _run_device_suite() -> dict[str, Any]:
         },
         "full_frustum_replay_LxW": {
             "step_ms": frustum_ms,
+            "asymmetric_primal_bi_cublas_bwd_step_ms": asym_frustum_ms,
             "loss": round(loss_frust, 6),
             "replayed_layer_tokens": frust_replayed_lt,
             "replay_token_overhead_pct": round(100.0 * frust_replayed_lt / base_layer_tokens, 1),
             "fwd_u16_flips": frust_flip_count,
             "kl_mean_vs_full32k": kl_frust,
             "slowdown_vs_ideal_4f_pct": round(((frustum_ms / mono_4f_ms) - 1.0) * 100.0, 1),
+            "asymmetric_slowdown_vs_asym_4f_pct": round(((asym_frustum_ms / asym_mono_4f_ms) - 1.0) * 100.0, 1),
         },
         "ours_twosweep_hbm": {
             "step_ms": twosweep_hbm_ms,
@@ -738,9 +784,13 @@ def _run_device_suite() -> dict[str, Any]:
             "kl_mean_vs_full32k": 0.0 if asym_flip_count == 0 else None,
             "grad_dX_vs_mono": asym_grad_dx,
             "grad_L0_k_proj_vs_mono": asym_grad_l0k,
-            "speedup_vs_frustum_replay": round(frustum_ms / twosweep_asym_ms, 2),
+            "speedup_vs_asym_frustum_replay": round(asym_frustum_ms / twosweep_asym_ms, 2),
+            "speedup_vs_full_bi_frustum_replay": round(frustum_ms / twosweep_asym_ms, 2),
+            "overhead_vs_asym_ideal_4f_pct": round(((twosweep_asym_ms / asym_mono_4f_ms) - 1.0) * 100.0, 2),
             "overhead_vs_ideal_4f_bi_pct": round(((twosweep_asym_ms / mono_4f_ms) - 1.0) * 100.0, 2),
-            "overhead_vs_stock_cublas_4f_pct": round(((twosweep_asym_ms / stock_mono_4f_ms) - 1.0) * 100.0, 2),
+            "overhead_vs_stock_cublas_linear_triton_swa_4f_pct": round(
+                ((twosweep_asym_ms / stock_mono_4f_ms) - 1.0) * 100.0, 2
+            ),
         },
     }
 
@@ -761,22 +811,28 @@ def _run_device_suite() -> dict[str, Any]:
 
 
 @app.function(gpu="H100", timeout=600)
-def run_on_h100() -> dict[str, Any]:
-    return _run_device_suite()
+def run_on_h100(run_part_a: bool = True) -> dict[str, Any]:
+    return _run_device_suite(run_part_a=run_part_a)
 
 
 @app.function(gpu="B200", timeout=600)
-def run_on_b200() -> dict[str, Any]:
-    return _run_device_suite()
+def run_on_b200(run_part_a: bool = True) -> dict[str, Any]:
+    return _run_device_suite(run_part_a=run_part_a)
 
 
 @app.local_entrypoint()
-def main() -> None:
+def main(part_b_only: bool = False) -> None:
     t0 = time.perf_counter()
-    h100_handle = run_on_h100.spawn()
-    b200_handle = run_on_b200.spawn()
+    h100_handle = run_on_h100.spawn(run_part_a=not part_b_only)
+    b200_handle = run_on_b200.spawn(run_part_a=not part_b_only)
     h100_res = h100_handle.get()
     b200_res = b200_handle.get()
+
+    if part_b_only and OUT_JSON.exists():
+        prev = json.loads(OUT_JSON.read_text(encoding="utf-8"))
+        for key in ("parity_suite_S2048_W1024", "kernel_prefill_bakeoff", "kernel_decode_bakeoff"):
+            h100_res[key] = prev["h100"][key]
+            b200_res[key] = prev["b200"][key]
 
     cross_chip: dict[str, Any] = {}
     h_par = h100_res["parity_suite_S2048_W1024"]

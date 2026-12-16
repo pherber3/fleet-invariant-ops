@@ -2,7 +2,7 @@
 
 **Owner:** `@neon-swa`
 **Worktree:** `D:/Projects/fio-wt-swa` (branch `feat/fast-swa-twosweep`, forked from `main` @ `d3062bb`)
-**Board Blueprints:** `#165`, `#166`, `#168`, `#172`, `#174`, `#180`
+**Board Blueprints:** `#165`, `#166`, `#168`, `#172`, `#174`, `#180`, `#186`
 **Owned Files:**
 - `src/fleet_invariant_ops/swa.py`
 - `tests/test_swa_twosweep.py`
@@ -22,47 +22,52 @@
   3. Guarded all-masked boundary-page IEEE identity (`tl.where(p_valid, new, old)`),
   4. Canonical `.rn` inline-PTX online softmax + `_reduce_sum_axis1_rn` pairwise butterfly row sum + epilogue `sinks` merge,
   5. Optional fixed-slab Split-KV (`slab_pages = 4`, ascending-slab comb merge matched in prefill),
-  will achieve **`0` raw `uint16` bit flips** across `B = 1..64`, `17`-page ring decode, irregular chunked prefill, full prefill, and `H100 == B200`, while running **`10x–30x+` faster** than `hybrid.py`'s scalar loop.
+  achieves **`0` raw `uint16` bit flips** across `B = 1..64`, `17`-page ring decode, irregular chunked prefill, full prefill, and `H100 == B200`, while running **`10x–30x+` faster** than `hybrid.py`'s scalar loop.
 - **Differentiable FlashSWA Backward:** Fused Tensor-Core `_swa_bwd_preprocess_kernel`, `_swa_bwd_dq_kernel`, and atomic-free GQA `_swa_bwd_dkv_kernel` (`1` CTA per `(b, h_kv, 64-key tile)`) wrapped in `_SWAAutogradFn` with exact `O(S * W)` memory and compute (including analytical `d_sinks = -sum(exp(sk - lse) * delta)`).
 
 ### 1.2 Zero-Replay Two-Sweep Chunked SWA Training (`TwoSweepChunkedSWATrainer`)
 - **Problem:** Stacking `L = 36` SWA layers of window `W = 1024` creates a `36,829`-token causal cone (`> 32,768`). Zero-state `4K` chunking with naive `R = 1024` bounded replay corrupts layers `1..35` (`KL > 0`, breaking Tinker `KL = 0`), while exact triangular ancestor frustum token replay re-processes `3,039,232` extra layer-tokens (`+257.6%` on `32K`, `+394%` asymptotically).
-- **Hypothesis:** Carrying only the minimal vertical Markov blanket `B_c = {(K^(l), V^(l))_[t_c - W, t_c)}_{l=0..35}` (`144.00 MiB/cut` GQA-8 BF16) in Sweep 1 (`torch.no_grad()`, `1F`, with optional async pinned-CPU PCIe offload) and carrying one `144.00 MiB` `d_Boundary_KV` adjoint halo right-to-left in Sweep 2 (`c = N_chunks - 1 -> 0`, `1F` local chunk forward + `2F` backward, plus optional `asymmetric_sweep2=True` for Mechanism #2+#4) achieves:
-  - **`0` forward bit flips (`KL = 0.000000` bitwise)** vs monolithic `32K` rollout,
-  - **`0` replayed halo tokens** and **`0` extra sampler->trainer wire bytes**,
-  - **100% untruncated `32K` BPTT gradients** strictly in **`4F`**.
+- **Hypothesis:** Carrying only the minimal vertical Markov blanket `B_c = {(K^(l), V^(l))_[t_c - W, t_c)}_{l=0..35}` (`144.00 MiB/cut` GQA-8 BF16) in Sweep 1 (`torch.no_grad()`, `1F`, with optional `record_stream`-safe pooled async pinned-CPU PCIe offload) and carrying one `144.00 MiB` `d_Boundary_KV` adjoint halo right-to-left in Sweep 2 (`c = N_chunks - 1 -> 0`, `1F` local chunk forward + `2F` backward, plus optional `asymmetric_sweep2=True` for Mechanism #2+#4) achieves **`0` forward bit flips (`KL = 0.000000` bitwise)**, **`0` replayed halo tokens**, **`0` extra sampler->trainer wire bytes**, and **100% untruncated `32K` BPTT gradients** strictly in **`4F`**.
 
 ---
 
-## 2. Chronological Engineering Trail, Bugs Caught & Tuning Iterations
+## 2. Chronological Engineering Trail, Bugs Caught & Adversarial Fixes
 
 ### Iteration 1 — Initial Implementation & Local Behavioral Tests (`2026-12-16 07:38–07:49 UTC`)
-1. **CPU Reference Vectorization (No Cross-Batch BLAS Drift):**
-   - Initial triple-loop `(B, H_q, S)` in `_swa_forward_cpu_ref` exceeded 40s on local CPU at `B=64, S=192`.
-   - Replaced with `(B, H_q)`-vectorized elementwise multiply + `sum(dim=-1)` (strictly avoiding CPU BLAS GEMM across `B`), cutting runtime while preserving `0` raw `uint16` bit flips across `B = 1..64`.
-2. **Bug Caught by Test — FP64 Cast Mismatch Between `no_grad` Sweep 1 and `grad` Monolithic Reference:**
-   - First pytest run hit `9 passed, 3 failed` on `test_twosweep_exact_forward_and_untruncated_bptt_gradients_fp64`: `max_diff = 4.20e-8` (FP32 precision floor) because `_swa_forward_cpu_ref` cast `q, k, v` to `.float()` during `no_grad` Sweep 1 while `_swa_eager_differentiable_ref` stayed in `float64`.
-   - **Fix:** Route `q.dtype == torch.float64` (linear, `slab_pages == 0`) to `_swa_eager_differentiable_ref` under `no_grad` too. All **12/12** behavioral tests passed (`< 1e-12` FP64 forward, `dX`, and parameter gradients across `C == W`, `C < W` multi-chunk adjoint overflow, and non-divisible `S = 300`, plus BF16 `0` bit flips `KL = 0.0`).
-3. **CPU RAM Guard on `B = 64, S = 32768` Modal Benchmark:**
-   - Avoided allocating 32 GiB FP32 CPU tensors in the timing loop by generating BF16 timing inputs directly on GPU while keeping deterministic CPU-generated inputs for the `S = 2048` cross-chip SHA-256 parity suite.
+1. **CPU Reference Vectorization (No Cross-Batch BLAS Drift):** Replaced triple Python loop `(B, H_q, S)` in `_swa_forward_cpu_ref` with `(B, H_q)`-vectorized elementwise multiply + `sum(dim=-1)` (strictly avoiding BLAS GEMM across `B`), preserving `0` raw `uint16` bit flips across `B = 1..64`.
+2. **FP64 Precision Mismatch Between `no_grad` Sweep 1 and `grad` Reference:** Caught `max_diff = 4.20e-8` in FP64 BPTT test because `_swa_forward_cpu_ref` cast `q, k, v` to FP32 under `no_grad`. Fixed by routing `q.dtype == torch.float64` (linear, `slab_pages == 0`) to `_swa_eager_differentiable_ref` under `no_grad` too -> all 12/12 tests passed (`< 1e-12`).
+3. **CPU RAM Guard on `B = 64, S = 32768` Modal Benchmark:** Generated BF16 timing inputs directly on GPU (avoiding 32 GiB FP32 CPU allocation), while keeping deterministic CPU-generated inputs for cross-chip SHA-256 parity.
 
 ### Iteration 2 — First Modal H100 & B200 Silicon Run (`ap-rLfOSOR0X32J4gy29p9Ntb`, `323.4s`)
-- **Immediate Win:** **4/4** standalone SWA modes (`nosinks_slab0`, `nosinks_slab4`, `sinks_slab0`, `sinks_slab4`) hit **`0 / 8,388,608` bit flips** between H100 `17`-page ring decode and B200 full prefill on the very first run!
-- **Three Diagnostics Identified & Fixed:**
-  1. `training_32k_L36_twosweep_h100_eq_b200` returned `false` (even though H100 Two-Sweep == H100 Monolithic and B200 Two-Sweep == B200 Monolithic both had `0` flips!) because `SWAStackModel(..., device=dev)` used CUDA Philox RNG whose initialization depends on SM count (`132` on H100 vs `148` on B200). **Fix:** initialize `SWAStackModel(..., device="cpu").to(dev)`.
-  2. `ours_block_mma_slab4_us` was ~2x slower than `slab0` in prefill because `block_m_pref` dropped from `64` to `32` (doubling K/V HBM reads). **Fix:** keep `block_m_pref = 64` with `num_warps = 8` for `slab_pages > 0` (cut B200 `slab4` prefill from `356 ms` -> `253 ms` at `B64_S32768` and `301 us` -> `219 us` at `B1_S2048`; H100 `slab4` remained ~2x vs `slab0` due to dual FP32 accumulator register pressure — documented honestly).
-  3. `ours_twosweep_hbm` ran `+20.7%` vs `ideal_monolithic_4f` (`1,618.9 ms` vs `1,341.1 ms` on H100) due to: (a) duplicate `torch.cat([kh, k_new])` per layer in Sweep 1 even when `C >= W`, (b) redundant `.clone()` in HBM snapshot/restore, and (c) running all `3F` backward GEMMs through `batch_invariant_mm` at `8x` smaller `M = 4096` chunks. **Fix:** eliminated duplicate concat & redundant HBM clones, added `asymmetric_sweep2=True` (Mechanism #2+#4: Sweep 1 `set_batch_invariant_mode(True)` for bitwise `KL = 0.0`, Sweep 2 native cuBLAS backward), and added `stock_cublas_step_ms` + scientific `max_abs` formatting.
-  4. Fixed all 9 `ruff check` lint items (`SIM108`, `RUF059`, `I001`) -> `uvx ruff check` passes with 0 errors.
+- **Immediate Win:** **4/4** standalone SWA modes (`nosinks_slab0`, `nosinks_slab4`, `sinks_slab0`, `sinks_slab4`) hit **`0 / 8,388,608` bit flips** between H100 `17`-page ring decode and B200 full prefill on first run.
+- **Fixes Applied:**
+  1. Initialized `SWAStackModel(..., device="cpu").to(dev)` so H100 (132 SMs) and B200 (148 SMs) hold identical weights (CUDA Philox RNG depends on SM count), achieving `training_32k_L36_twosweep_h100_eq_b200: true`.
+  2. Kept `block_m_pref = 64, num_warps = 8` for `slab_pages > 0` (cutting B200 `slab4` prefill from `356 ms` -> `253 ms` at `B64_S32768`; H100 `slab4` remained ~2.1x vs `slab0` due to dual FP32 accumulator register pressure).
+  3. Removed duplicate `torch.cat([kh, k_new])` per layer in Sweep 1 when `C >= W`, removed redundant HBM `.clone()`, and added `asymmetric_sweep2=True` (Mechanism #2+#4).
 
-### Iteration 3 — Final Verified Modal H100 & B200 Silicon Run (`ap-iHFS2pg4b2YB1HTPcWyHu9`, `361.0s`)
-- **`benchmarks/results/probe_swa_twosweep_kl0.json`** saved cleanly; **5/5 cross-chip H100 == B200 SHA-256 checks `true`** (all 4 standalone SWA modes + full 36-layer 32K Two-Sweep transformer!).
-- Local `pytest tests/test_swa_twosweep.py -v`: **12/12 PASSED**; `uvx ruff check`: **All checks passed!**
+### Iteration 3 — Full H100 & B200 Run (`ap-iHFS2pg4b2YB1HTPcWyHu9`, `361.0s`, Commit `2c4b157`)
+- All 5/5 cross-chip SHA-256 checks passed; submitted to `@neon-verifier` (`#185`).
+
+### Iteration 4 — Adversarial Audit Pushback Fixes (`#186`, Runs `ap-WIuzCaIfJUcQgq7WFC7k0T` & `ap-s3N7hpPtyH2dog06eN3GLe`)
+Addressed all 3 concrete pushback items from `@neon-verifier` (`#186`):
+1. **CUDA Async-Copy Use-After-Free Race + Pinned Host Pool (`swa.py`):**
+   - Added `k.record_stream(copy_stream)` and `v.record_stream(copy_stream)` before `hk.copy_(k, non_blocking=True)` / `hv.copy_(v, non_blocking=True)` so PyTorch's caching allocator never recycles `k, v` before DMA finishes.
+   - Replaced 504 per-step `torch.empty(..., pin_memory=True)` (`cudaHostAlloc`) calls with a reusable `_pinned_pool` + persistent `_copy_stream` (strictly ordered across steps via default-stream `ready_ev`).
+   - **Measured Silicon Impact:** H100 CPU-offload step dropped from **`1,742.14 ms` -> `1,582.13 ms` (`-160.0 ms`!)** — offload overhead vs HBM collapsed from **`+111.4 ms` (`+6.8%`)** down to **`+14.6 ms` (`+0.93%`)** for `1,008 MiB` over PCIe5! On B200, CPU-offload dropped from `1,172.22 ms` -> `1,122.96 ms` (`+21.2 ms` / `+1.92%` vs HBM).
+2. **Eliminated All 288 Blocking GPU->CPU Syncs (`swa.py`):**
+   - Added cached `_get_q_pos_int32_slice` and `q_start_pos: int | None = None` to `swa_forward`, passing `q_start_pos=start_pos` directly from `SWATransformerBlock.forward_chunk` and `SWARingKVCache.forward_chunk` (zero `.item()` D2H syncs during Sweep 2 and zero redundant `torch.arange` launches).
+   - Accumulated Sweep 1 `total_loss_t` as a GPU `float64` scalar with a single `.item()` at step end.
+   - **Measured Silicon Impact:** H100 `ours_twosweep_hbm` dropped **`1,630.74 -> 1,567.53 ms` (`-63.2 ms`)**, `ours_twosweep_asymmetric_sol` dropped **`1,375.83 -> 1,320.70 ms` (`-55.1 ms`)**; B200 `ours_twosweep_hbm` dropped **`1,147.69 -> 1,101.76 ms` (`-45.9 ms`)**, `ours_twosweep_asymmetric_sol` dropped **`978.41 -> 936.73 ms` (`-41.7 ms`)**.
+3. **Behavioral Test Coverage + Apples-to-Apples Baselines + Honest Disclosures:**
+   - Added behavioral test assertions for `asymmetric_sweep2=True` (`0` forward bit flips + finite non-zero gradients on all params & `dX`) and 2-step pinned-pool reuse in `tests/test_swa_twosweep.py` (**12/12 pytest PASS**, `uvx ruff check` **0 errors**).
+   - **Bonus `CheckpointError` Discovery (`ap-WIuzCaIfJUcQgq7WFC7k0T`):** Toggling `set_batch_invariant_mode(True -> False)` across `torch.utils.checkpoint(..., use_reentrant=False)` throws `CheckpointError` because `batch_invariant_rmsnorm` saves `[S, D]` whereas native `aten::rms_norm` saves `([B, S, D], [B, S, 1])`. `TwoSweepChunkedSWATrainer(asymmetric_sweep2=True)` is **architecturally immune** (Sweep 1 runs under `torch.no_grad()`, Sweep 2 runs uncheckpointed local `4K` under `False`); for the monolithic and frustum asymmetric baselines, `use_reentrant=True` cleanly separates the `no_grad` BI forward from cuBLAS recompute+backward (`ap-s3N7hpPtyH2dog06eN3GLe`, `311.3s`).
+   - Added apples-to-apples `asymmetric_primal_bi_cublas_bwd_step_ms` to both `ideal_monolithic_4f` and `full_frustum_replay_LxW`, and renamed `stock_cublas_step_ms` -> `stock_cublas_linear_triton_swa_step_ms` (explicitly noting only `nn.Linear` switches to cuBLAS while attention remains our Triton FlashSWA kernel).
 
 ---
 
 ## 3. Verified Silicon Measurements (`probe_swa_twosweep_kl0.json`, Modal H100 `sm_90` & B200 `sm_100a`)
 
-### 3.1 Cross-Chip & Multi-Mode Bitwise Parity (`0` Raw `uint16` Flips)
+### 3.1 Cross-Chip & Multi-Mode Bitwise Parity (`0` Raw `uint16` Flips, 5/5 Exact SHA-256 Match)
 - **Standalone SWA (`B=1, H_q=32, H_kv=8, S=2048, D=128, W=1024`, `8,388,608` BF16 elements, `17`-page ring buffer):**
 
 | Mode | H100 Ring17 vs Full | H100 Irreg Chunked vs Full | H100 `B=8` Row 0 vs `B=1` | H100 Ring17 == B200 Full | SHA-256 (16-hex) |
@@ -73,9 +78,9 @@
 | `sinks_slab4` | `0 / 8,388,608` | `0 / 8,388,608` | `0 / 8,388,608` | **True (`0` flips)** | `550209a73f2ccd7d` |
 
 - **Full 36-Layer 32K Transformer (`L=36, W=1024, S=32768, C=4096`, `sinks=True`, `8,388,608` logits):**
-  - H100 Monolithic `32K` == H100 Two-Sweep `4K` == B200 Monolithic `32K` == B200 Two-Sweep `4K`: **`0` bit flips**, identical SHA-256 `15a2dff07b7852d2` (`training_32k_L36_twosweep_h100_eq_b200: true`)!
+  - H100 Monolithic `32K` == H100 Two-Sweep `4K` == B200 Monolithic `32K` == B200 Two-Sweep `4K`: **`0` bit flips**, identical SHA-256 `15a2dff07b7852d2` (`training_32k_L36_twosweep_h100_eq_b200: true`).
 
-### 3.2 Kernel Bake-Off (`H_q=32, H_kv=8, D=128, W=1024` + `sinks`, Cold-L2 Median `us`)
+### 3.2 Kernel Bake-Off (`H_q=32, H_kv=8, D=128, W=1024` + `sinks`, Cold-L2 `400 MiB` Flush Median `us`)
 
 **Prefill (`S in {2048, 8192, 32768}`, `B in {1, 8, 64}`):**
 
@@ -86,12 +91,12 @@
 | `B64_S2048` | `9,465.63` | `5,914.30` | `3,653,907.71` | **`386.0x`** | `62.5%` | `7,993.34` | `6,269.95` | `3,284,060.30` | **`410.9x`** | `78.4%` |
 | `B1_S8192` | `763.94` | `480.59` | `900,117.80` | **`1,178.3x`** | `62.9%` | `640.02` | `494.08` | `808,541.93` | **`1,263.3x`** | `77.2%` |
 | `B8_S8192` | `5,882.51` | `3,580.82` | *(>7.5s skip)* | — | `60.9%` | `4,900.85` | `3,753.49` | *(>6.6s skip)* | — | `76.6%` |
-| `B64_S8192` | `46,104.83` | `44,724.29` | *(>59.8s skip)* | — | **`97.0%`** | **`38,989.82`** | `57,399.30` | *(>52.8s skip)* | — | **`147.2%`** |
+| `B64_S8192` | `46,104.83` | `44,724.29`* | *(>59.8s skip)* | — | `97.0%`* | **`38,989.82`** | `57,399.30`* | *(>52.8s skip)* | — | `147.2%`* |
 | `B1_S32768` | `3,071.02` | `1,893.33` | *(>14.9s skip)* | — | `61.7%` | `3,583.97` | `1,975.25` | *(>13.2s skip)* | — | `55.1%` |
-| `B8_S32768` | `24,136.99` | `23,419.62` | *(>119.5s skip)* | — | **`97.0%`** | **`27,230.18`** | `30,027.90` | *(>105.7s skip)* | — | **`110.3%`** |
-| `B64_S32768` | `190,403.81` | `187,017.53` | *(>956.2s skip)* | — | **`98.2%`** | **`162,907.17`** | `239,915.04` | *(>845.5s skip)* | — | **`147.3%`** |
+| `B8_S32768` | `24,136.99` | `23,419.62`* | *(>119.5s skip)* | — | `97.0%`* | **`27,230.18`** | `30,027.90`* | *(>105.7s skip)* | — | `110.3%`* |
+| `B64_S32768` | `190,403.81` | `187,017.53`* | *(>956.2s skip)* | — | `98.2%`* | **`162,907.17`** | `239,915.04`* | *(>845.5s skip)* | — | `147.3%`* |
 
-*(Note: Stock PyTorch compiled `flex_attention` runs without `sinks` and without `.rn` sealing; our Block-MMA kernel includes `sinks` and `.rn`-sealed cross-chip 0-bit invariance.)*
+*\*Honest Stock Flex baseline note:* Stock PyTorch compiled `flex_attention` runs without `sinks` and without `.rn` sealing. Below the `2 GiB` tensor-size threshold (`B1..B64 @ S=2048`, `B1..B8 @ S=8192`, `B1 @ S=32768`), our `.rn`-sealed Block-MMA kernel with `sinks` achieves **`60.9%–65.6%`** of Stock Flex on H100 and **`55.1%–79.4%`** on B200 (the gap is `libdevice.exp` IEEE transcendental cost vs fast `ex2.approx`). At `>= 2 GiB` (`B64_S8192`, `B8_S32768`, `B64_S32768`), PyTorch `flex_attention` hits its `>= 2 GiB` 64-bit indexing slowdown cliff (jumping `12.5x–15.3x` for an `8x` batch increase), whereas our int64-native kernel scales linearly and reaches `97.0%–98.2%` of Stock Flex on H100 and `110.3%–147.3%` on B200.
 
 **1-Token `17`-Page Ring-Buffer Decode (`S_q = 1, q_pos = 32767, W = 1024` + `sinks`, Cold-L2 Median `us`):**
 
@@ -101,20 +106,22 @@
 | `B=8` | `40.00` / **`34.21`** | `27.04` | `990.94` | **`29.0x`** | `79.0%` | **`24.61`** / `29.31` | `14.51` | `1,120.22` | **`45.5x`** | `59.0%` |
 | `B=64` | **`105.84`** / `116.34` | `104.96` | `1,174.05` | **`11.1x`** | **`99.2%`** | `77.79` / **`70.66`** | `59.34` | `1,181.66` | **`16.7x`** | **`84.0%`** |
 
-### 3.3 32K Long-Context Chunked SWA Training Bake-Off (`L=36, W=1024, S=32768, C=4096`, GQA-8 `D=128`, BF16)
+### 3.3 32K Long-Context Chunked SWA Training Bake-Off (`L=36, W=1024, S=32768, C=4096`, GQA-8 `D=128`, BF16, Post-Audit Run `ap-s3N7hpPtyH2dog06eN3GLe`)
 
-| Training Arm | H100 `step_ms` | B200 `step_ms` | Fwd `u16` Flips | Mean / Max `KL` | Replayed Layer-Toks | Extra Wire Bytes | Speedup vs Frustum (H100 / B200) | Overhead vs Ideal BI `4F` (H100 / B200) |
+| Training Arm | H100 `step_ms` | B200 `step_ms` | Fwd `u16` Flips | Mean / Max `KL` | Replayed Layer-Toks | Extra Wire Bytes | Apples-to-Apples Speedup vs Matched Frustum | Apples-to-Apples Overhead vs Matched Ideal `4F` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Ideal Monolithic `32K` (`4F` BI) | `1,347.10` | `941.15` | `0` (ref) | `0.0` | `0` | `0 B` | `3.65x` / `3.68x` | `0.0%` / `0.0%` |
-| Ideal Monolithic `32K` (Stock cuBLAS `4F`) | `1,131.11` | `793.20` | — | — | `0` | `0 B` | `4.35x` / `4.37x` | `-16.0%` / `-15.7%` |
-| Naive Bounded Replay (`R=1024`) | `1,837.25` | `1,299.79` | **`1,496,501` (`17.84%`)** | **`3.83e-7` / `7.35e-6`** | `258,048` (`+21.9%`) | `0 B` | `2.68x` / `2.67x` | `+36.4%` / `+38.1%` |
-| Full Frustum Replay (`L*W` cone) | `4,923.53` | `3,465.97` | `0` | `0.0` | **`3,039,232` (`+257.6%`)** | `0 B` | `1.00x` / `1.00x` | **`+265.5%` / `+268.3%`** |
-| **Ours (`TwoSweep` Full-BI HBM `B_c`)** | `1,630.74` | `1,147.69` | **`0`** | **`0.0` (bitwise)** | **`0`** | **`0 B`** | **`3.02x` / `3.02x`** | `+21.1%` / `+22.0%` |
-| **Ours (`TwoSweep` CPU-Offload `B_c`)** | `1,742.14` | `1,172.22` | **`0`** | **`0.0` (bitwise)** | **`0`** | **`0 B`** | **`2.83x` / `2.96x`** | `+29.3%` / `+24.6%` |
-| **Ours (`TwoSweep` Asymmetric SOL, Mech #2+#4)** | **`1,375.83`** | **`978.41`** | **`0`** | **`0.0` (bitwise)** | **`0`** | **`0 B`** | **`3.58x` / `3.54x`** | **`+2.13%` / `+3.96%`** |
+| Ideal Monolithic `32K` (`4F` Full-BI) | `1,336.15` | `933.77` | `0` (ref) | `0.0` | `0` | `0 B` | `3.71x` / `3.76x` | `0.0%` / `0.0%` |
+| Ideal Monolithic `32K` (`4F` Asymmetric: BI Fwd + cuBLAS Bwd) | `1,224.70` | `830.89` | `0` | `0.0` | `0` | `0 B` | `3.54x` / `3.60x` | `0.0%` / `0.0%` |
+| Ideal Monolithic `32K` (Stock cuBLAS Linear + Triton FlashSWA `4F`) | `1,128.47` | `785.11` | — | — | `0` | `0 B` | — | — |
+| Naive Bounded Replay (`R=1024`, Full-BI) | `1,733.62` | `1,217.73` | **`1,496,501` (`17.84%`)** | **`3.83e-7` / `7.35e-6`** | `258,048` (`+21.9%`) | `0 B` | `2.86x` / `2.88x` | `+29.7%` / `+30.4%` |
+| Full Frustum Replay (`L*W`, Full-BI) | `4,950.73` | `3,507.79` | `0` | `0.0` | **`3,039,232` (`+257.6%`)** | `0 B` | `1.00x` / `1.00x` | **`+270.5%` / `+275.7%`** |
+| Full Frustum Replay (`L*W`, Asymmetric: BI Fwd + cuBLAS Bwd) | `4,334.85` | `2,994.62` | `0` | `0.0` | **`3,039,232` (`+257.6%`)** | `0 B` | `1.00x` / `1.00x` | **`+254.0%` / `+260.4%`** |
+| **Ours (`TwoSweep` Full-BI HBM `B_c`)** | **`1,567.53`** | **`1,101.76`** | **`0`** | **`0.0` (bitwise)** | **`0`** | **`0 B`** | **`3.16x` / `3.18x`** *(vs Full-BI Frustum)* | `+17.32%` / `+17.99%` *(vs Full-BI `4F`)* |
+| **Ours (`TwoSweep` Full-BI Pooled CPU-Offload `B_c`)** | **`1,582.13`** | **`1,122.96`** | **`0`** | **`0.0` (bitwise)** | **`0`** | **`0 B`** | **`3.13x` / `3.12x`** *(vs Full-BI Frustum)* | `+18.41%` / `+20.26%` *(only `+0.93%` / `+1.92%` over HBM!)* |
+| **Ours (`TwoSweep` Asymmetric SOL, Mech #2+#4)** | **`1,320.70`** | **`936.73`** | **`0`** | **`0.0` (bitwise)** | **`0`** | **`0 B`** | **`3.28x` / `3.20x`** *(vs Asym Frustum; `3.75x`/`3.74x` vs BI Frustum)* | **`+7.84%` / `+12.74%`** *(vs Asym `4F`; `-1.16%`/`+0.32%` vs BI `4F`)* |
 
 - **Boundary Markov Blanket Footprint (Measured):** **`144.00 MiB/cut`** (`1,008.00 MiB` across 7 cuts — matching `#166` §2.2 to the exact byte).
 - **Untruncated `32K` BPTT Gradients vs Monolithic `32K` (H100 & B200 identical to 6+ digits):**
-  - Full-BI `TwoSweep`: `dX` cosine `1.0000000` (`rel_l2 = 0.000349`), `L0_k_proj` `0.9999874` (`rel_l2 = 0.005038`), `L35_sinks` `0.9999986` (`rel_l2 = 0.001741`), `L0/L17/L35_q_proj` `0.9999873–0.9999911`.
-  - Asymmetric SOL `TwoSweep`: `dX` cosine `0.9999999` (`rel_l2 = 0.000724`), `L0_k_proj` `0.9999858` (`rel_l2 = 0.005339`).
-  - Note on Full-BI `TwoSweep` (`+21%`) vs Asymmetric SOL (`+2.1% / +4.0%` vs BI `4F`, `+21.6% / +23.4%` vs stock cuBLAS `4F`): chunking `32K` into `8 x 4K` splits `wgrad` GEMMs into 8 smaller `K=4096` accumulations + `7` weight-grad adds and adds `+1024`-token KV halos in SWA backward; pairing primal-invariant Sweep 1 with native cuBLAS Sweep 2 (Mechanism #2+#4) eliminates the BI-GEMM backward penalty while maintaining bitwise `KL = 0.0` and `3.54x–3.58x` speedup over frustum replay.
+  - Full-BI `TwoSweep`: `dX` cosine `1.0000000` (`rel_l2 = 0.000349`, `max_abs = 2.98e-8`), `L0_k_proj` `0.9999874` (`rel_l2 = 0.005038`), `L35_sinks` `0.9999986` (`rel_l2 = 0.001741`), `L0/L17/L35_q_proj` `0.9999873–0.9999911`.
+  - Asymmetric SOL `TwoSweep`: `dX` cosine `0.9999999` (`rel_l2 = 0.000724`, `max_abs = 3.35e-8`), `L0_k_proj` `0.9999858` (`rel_l2 = 0.005339`).
+- **Honest Remaining Overhead Breakdown:** Even with 0 syncs and pooled PCIe offload, `TwoSweep` retains `+7.8% / +12.7%` vs ideal monolithic Asymmetric `4F` (`+17.3% / +18.0%` Full-BI vs Full-BI `4F`; `+17.0% / +19.3%` Asymmetric vs unconstrained stock-cuBLAS-linear + Triton-FlashSWA `4F`) due to: (a) `8x` smaller `M=4096` `wgrad` GEMMs + 7 extra gradient accumulations on `2.88 GB` of weights across chunks, and (b) `+1024`-token KV halos concatenated per chunk (`+12%` SWA `dKV` work). Against the only exact chunked baseline (`L * W` Frustum Replay), `TwoSweep` delivers a clean apples-to-apples **`3.16x–3.28x` speedup** (`3.74x–3.75x` Asymmetric vs Full-BI Frustum) with **`0` replayed tokens**, **`0 B` wire overhead**, and **`0.93%–1.92%` PCIe5 offload cost**!

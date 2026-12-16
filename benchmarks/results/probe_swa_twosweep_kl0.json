@@ -1,5 +1,5 @@
 {
-  "wall_seconds": 361.0,
+  "wall_seconds": 311.3,
   "cross_chip_h100_vs_b200_parity": {
     "nosinks_slab0": {
       "h100_ring17_decode_eq_b200_full_prefill": true,
@@ -32,7 +32,7 @@
     "compute_capability": "sm_90",
     "sm_count": 132,
     "torch_version": "2.11.0+cu128",
-    "device_wall_seconds": 354.4,
+    "device_wall_seconds": 305.7,
     "parity_suite_S2048_W1024": {
       "nosinks_slab0": {
         "n_ring_pages": 17,
@@ -260,13 +260,14 @@
         "base_layer_tokens": 1179648
       },
       "ideal_monolithic_4f": {
-        "step_ms": 1347.1,
-        "stock_cublas_step_ms": 1131.11,
+        "step_ms": 1336.15,
+        "asymmetric_primal_bi_cublas_bwd_step_ms": 1224.7,
+        "stock_cublas_linear_triton_swa_step_ms": 1128.47,
         "loss": 5.707778,
         "sha256_fwd_logits": "15a2dff07b7852d20d41e6131e6b7461d33c58aee7ace0574218ba6fce7a1fe1"
       },
       "naive_bounded_replay_R1024": {
-        "step_ms": 1837.25,
+        "step_ms": 1733.62,
         "loss": 5.707785,
         "replayed_layer_tokens": 258048,
         "fwd_u16_flips": 1496501,
@@ -285,16 +286,18 @@
         }
       },
       "full_frustum_replay_LxW": {
-        "step_ms": 4923.53,
+        "step_ms": 4950.73,
+        "asymmetric_primal_bi_cublas_bwd_step_ms": 4334.85,
         "loss": 5.707778,
         "replayed_layer_tokens": 3039232,
         "replay_token_overhead_pct": 257.6,
         "fwd_u16_flips": 0,
         "kl_mean_vs_full32k": 0.0,
-        "slowdown_vs_ideal_4f_pct": 265.5
+        "slowdown_vs_ideal_4f_pct": 270.5,
+        "asymmetric_slowdown_vs_asym_4f_pct": 254.0
       },
       "ours_twosweep_hbm": {
-        "step_ms": 1630.74,
+        "step_ms": 1567.53,
         "loss": 5.707778,
         "replayed_halo_tokens": 0,
         "sampler_to_trainer_extra_wire_bytes": 0,
@@ -335,19 +338,19 @@
             "max_abs": 9.313e-10
           }
         },
-        "speedup_vs_frustum_replay": 3.02,
-        "overhead_vs_ideal_4f_pct": 21.06
+        "speedup_vs_frustum_replay": 3.16,
+        "overhead_vs_ideal_4f_pct": 17.32
       },
       "ours_twosweep_cpu_offload": {
-        "step_ms": 1742.14,
+        "step_ms": 1582.13,
         "replayed_halo_tokens": 0,
         "sampler_to_trainer_extra_wire_bytes": 0,
         "fwd_u16_flips": 0,
-        "speedup_vs_frustum_replay": 2.83,
-        "overhead_vs_ideal_4f_pct": 29.33
+        "speedup_vs_frustum_replay": 3.13,
+        "overhead_vs_ideal_4f_pct": 18.41
       },
       "ours_twosweep_asymmetric_sol": {
-        "step_ms": 1375.83,
+        "step_ms": 1320.7,
         "replayed_halo_tokens": 0,
         "sampler_to_trainer_extra_wire_bytes": 0,
         "fwd_u16_flips": 0,
@@ -362,9 +365,11 @@
           "rel_l2": 0.005339,
           "max_abs": 1.863e-09
         },
-        "speedup_vs_frustum_replay": 3.58,
-        "overhead_vs_ideal_4f_bi_pct": 2.13,
-        "overhead_vs_stock_cublas_4f_pct": 21.64
+        "speedup_vs_asym_frustum_replay": 3.28,
+        "speedup_vs_full_bi_frustum_replay": 3.75,
+        "overhead_vs_asym_ideal_4f_pct": 7.84,
+        "overhead_vs_ideal_4f_bi_pct": -1.16,
+        "overhead_vs_stock_cublas_linear_triton_swa_4f_pct": 17.03
       }
     }
   },
@@ -373,7 +378,7 @@
     "compute_capability": "sm_100",
     "sm_count": 148,
     "torch_version": "2.11.0+cu128",
-    "device_wall_seconds": 346.7,
+    "device_wall_seconds": 247.1,
     "parity_suite_S2048_W1024": {
       "nosinks_slab0": {
         "n_ring_pages": 17,
@@ -601,13 +606,14 @@
         "base_layer_tokens": 1179648
       },
       "ideal_monolithic_4f": {
-        "step_ms": 941.15,
-        "stock_cublas_step_ms": 793.2,
+        "step_ms": 933.77,
+        "asymmetric_primal_bi_cublas_bwd_step_ms": 830.89,
+        "stock_cublas_linear_triton_swa_step_ms": 785.11,
         "loss": 5.707778,
         "sha256_fwd_logits": "15a2dff07b7852d20d41e6131e6b7461d33c58aee7ace0574218ba6fce7a1fe1"
       },
       "naive_bounded_replay_R1024": {
-        "step_ms": 1299.79,
+        "step_ms": 1217.73,
         "loss": 5.707785,
         "replayed_layer_tokens": 258048,
         "fwd_u16_flips": 1496501,
@@ -626,16 +632,18 @@
         }
       },
       "full_frustum_replay_LxW": {
-        "step_ms": 3465.97,
+        "step_ms": 3507.79,
+        "asymmetric_primal_bi_cublas_bwd_step_ms": 2994.62,
         "loss": 5.707778,
         "replayed_layer_tokens": 3039232,
         "replay_token_overhead_pct": 257.6,
         "fwd_u16_flips": 0,
         "kl_mean_vs_full32k": 0.0,
-        "slowdown_vs_ideal_4f_pct": 268.3
+        "slowdown_vs_ideal_4f_pct": 275.7,
+        "asymmetric_slowdown_vs_asym_4f_pct": 260.4
       },
       "ours_twosweep_hbm": {
-        "step_ms": 1147.69,
+        "step_ms": 1101.76,
         "loss": 5.707778,
         "replayed_halo_tokens": 0,
         "sampler_to_trainer_extra_wire_bytes": 0,
@@ -676,19 +684,19 @@
             "max_abs": 9.313e-10
           }
         },
-        "speedup_vs_frustum_replay": 3.02,
-        "overhead_vs_ideal_4f_pct": 21.95
+        "speedup_vs_frustum_replay": 3.18,
+        "overhead_vs_ideal_4f_pct": 17.99
       },
       "ours_twosweep_cpu_offload": {
-        "step_ms": 1172.22,
+        "step_ms": 1122.96,
         "replayed_halo_tokens": 0,
         "sampler_to_trainer_extra_wire_bytes": 0,
         "fwd_u16_flips": 0,
-        "speedup_vs_frustum_replay": 2.96,
-        "overhead_vs_ideal_4f_pct": 24.55
+        "speedup_vs_frustum_replay": 3.12,
+        "overhead_vs_ideal_4f_pct": 20.26
       },
       "ours_twosweep_asymmetric_sol": {
-        "step_ms": 978.41,
+        "step_ms": 936.73,
         "replayed_halo_tokens": 0,
         "sampler_to_trainer_extra_wire_bytes": 0,
         "fwd_u16_flips": 0,
@@ -703,9 +711,11 @@
           "rel_l2": 0.005339,
           "max_abs": 1.863e-09
         },
-        "speedup_vs_frustum_replay": 3.54,
-        "overhead_vs_ideal_4f_bi_pct": 3.96,
-        "overhead_vs_stock_cublas_4f_pct": 23.35
+        "speedup_vs_asym_frustum_replay": 3.2,
+        "speedup_vs_full_bi_frustum_replay": 3.74,
+        "overhead_vs_asym_ideal_4f_pct": 12.74,
+        "overhead_vs_ideal_4f_bi_pct": 0.32,
+        "overhead_vs_stock_cublas_linear_triton_swa_4f_pct": 19.31
       }
     }
   }
