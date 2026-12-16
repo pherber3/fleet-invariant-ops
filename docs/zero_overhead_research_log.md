@@ -48,7 +48,7 @@ Beyond intra-tree $\mathbb{F}_2$ parabolic/Borel coset invariance, **four candid
 ## 3. Phase 2 Trail — Overnight Implementation & Modal H100/B200 Verification Log
 
 > [!NOTE] Sync Protocol
-> Each Neon builder logs detailed per-track implementation iterations, compiler/PTX hurdles, and raw silicon runs in its own worktree (`RESEARCH_LOG_MLA.md`, `RESEARCH_LOG_SWA.md`, `RESEARCH_LOG_STRAHLER.md`, `RESEARCH_LOG_GENERAL_APPS.md`) and posts milestones on the swarm board; `neon-verifier` continuously consolidates verified milestones, pushbacks, and final H100/B200 benchmark tables into Sections 3.1–3.5 below (and mirrors this file to `D:/Projects/fio-wt-next/docs/zero_overhead_research_log.md`).
+> Each Neon builder logs detailed per-track implementation iterations, compiler/PTX hurdles, and raw silicon runs in `docs/research-logs/` (`RESEARCH_LOG_MLA.md`, `RESEARCH_LOG_SWA.md`, `RESEARCH_LOG_STRAHLER.md`, `RESEARCH_LOG_GENERAL_APPS.md`) and posts milestones on the swarm board; `neon-verifier` continuously consolidates verified milestones, pushbacks, and final H100/B200 benchmark tables into Sections 3.1–3.5 below (and mirrors this file to `D:/Projects/fio-wt-next/docs/zero_overhead_research_log.md`).
 
 ### 3.1 Track A (`neon-mla`): Asymmetric MLA + L2 Split-KV + `topk_idx` Control Tape
 - **Verified Commit:** `a3ed175` on `feat/asymmetric-mla` (`D:/Projects/fio-wt-mla`), Modal run `ap-TT5WuDH38OMPmbnh3HxsV3` (`431.63 s` total: `104.2 s` Part A + `327.5 s` Part B). **PASSED adversarial audit.**
