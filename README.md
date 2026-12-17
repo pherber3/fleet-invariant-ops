@@ -14,7 +14,7 @@ For the $\mathbb{F}_2$ layout theory, hardware-atom probes, and full experimenta
 pip install -e ".[dev]"
 ```
 
-**Coding-agent skill (Claude Code, Codex, Cursor, Antigravity):**
+**Coding-agent skill (`bitwise-determinism` for Claude Code, Codex, Cursor, Antigravity):**
 
 ```bash
 npx skills add pherber3/fleet-invariant-ops
