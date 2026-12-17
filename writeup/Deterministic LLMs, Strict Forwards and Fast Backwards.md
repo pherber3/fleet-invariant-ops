@@ -58,9 +58,11 @@ Dropping to the solid cross-TP curve raises the split from four slabs to 16, add
 
 Going from one matrix multiply to an RL update changes what actually needs to be deterministic.
 
-During rollout collection, the sampler generates each token and records the log-probability it assigned to that choice. Later, the learner runs a forward pass over the completed rollout to score those same tokens under its own kernels. When both forward passes share every reduction tree, the two log-probabilities match to the bit. Their probability ratio is 1.0, and KL = 0.
+During rollout collection, the sampler generates each token and records the log-probability it assigned to that choice. Later, the learner runs a forward pass over the completed rollout to score those same tokens under its own kernels. When both forward passes share every reduction tree, the two log-probabilities match to the bit. Their probability ratio is 1.0, and KL = 0.[^async_rl]
 
 The next line of the loop calls `loss.backward()`. Nothing in KL = 0 compares gradients against the sampler, because the sampler never ran a backward pass. Once the forward pass locks in the exact forward output, the backward pass can differentiate an algebraically equivalent formula whose narrower head dimensions fit inside FlashAttention and cuDNN's register file.
+
+[^async_rl]: The same forward-only rule holds in asynchronous RL, where the sampler generates rollouts on older weights $\theta_{\text{old}}$ while the learner updates $\theta_{\text{new}}$. Because the sampler's recorded log-probability already equals what the learner's forward pass would score under $\theta_{\text{old}}$, the learner does not need to keep $\theta_{\text{old}}$ or run an extra `old_log_probs` pass. The importance ratio $\pi_{\theta_{\text{new}}} / \pi_{\theta_{\text{old}}}$ then reflects only real weight lag rather than kernel float noise, and `loss.backward()` on $\theta_{\text{new}}$ stays unconstrained.
 
 ## Latent disagreements
 
