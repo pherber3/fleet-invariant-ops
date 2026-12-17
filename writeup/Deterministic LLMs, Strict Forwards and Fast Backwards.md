@@ -256,10 +256,10 @@ Or use the BibTeX citation:
 
 ```bibtex
 @misc{herbert2026strict,
-  author = {Patrick Herbert},
-  title = {Deterministic LLMs, Strict Forwards and Fast Backwards},
-  year = {2026},
-  month = {dec},
-  url = {https://pherber3.github.io/fleet-invariant-ops/writeup/part2.html}
+  author       = {Herbert, Patrick},
+  title        = {Deterministic {LLMs}, Strict Forwards and Fast Backwards},
+  year         = {2026},
+  month        = {dec},
+  howpublished = {\url{https://pherber3.github.io/fleet-invariant-ops/writeup/part2.html}}
 }
 ```
