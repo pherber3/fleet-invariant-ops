@@ -147,14 +147,19 @@ def build(source: Path = SOURCE, out: Path = OUT) -> None:
 
     # Footnotes become margin notes, numbered in order of first reference.
     order: list[str] = []
+    dups: list[str] = []
 
     def ref(m: re.Match) -> str:
         label = m.group(1)
-        if label not in order:
+        if label in order:
+            dups.append(label)
+        else:
             order.append(label)
         return f"@@NOTE{order.index(label) + 1}@@"
 
     text = re.sub(r"\[\^([^\]]+)\]", ref, "\n".join(body))
+    if dups:
+        raise SystemExit(f"footnotes referenced more than once (duplicates margin box): {dups}")
     missing = [label for label in order if label not in notes]
     if missing:
         raise SystemExit(f"footnotes referenced but not defined: {missing}")
