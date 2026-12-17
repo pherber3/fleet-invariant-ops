@@ -14,6 +14,7 @@ KaTeX in the browser), and the author/repo lines at the top.
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import html
 import re
@@ -36,17 +37,25 @@ ALT = {
     "nondeterminism-visual-6.svg": "One fixed binary reduction tree over four chunks; with more GPUs, more of its additions cross NVLink.",
     "nondeterminism-visual-7.svg": "The same reduction tree on one GPU, one node of four GPUs, and two nodes of two GPUs; only the top addition crosses the network.",
     "nondeterminism-visual-8.svg": "An NVFP4 atom of 64 elements in four scale blocks, with which moves keep the bits and the ladder of allowed matrices from chain to unscaled atom.",
+    "nondeterminism-visual-9.svg": "The first 8 slabs of the 16-slab butterfly tree folding left to right, beside a stack of live tiles whose occupied slots read as the binary count of slabs folded so far.",
+    "nondeterminism-visual-10.svg": "Decode at q = 1,041 with W = 512 across 16-token vLLM blocks B32 through B40: prefill groups four blocks from token 0 (B32..B35, B36..B39), naive paged decode starts at B33 and shifts every online-softmax rescaling step by one block, and our token-0 paged decode masks tl.load on freed B32 (physical block 0) to 0.0 so tl.dot(p, v) avoids 0 * NaN.",
+    "nondeterminism-visual-11.svg": "Toy 6-layer, W = 4 causal cone across a sequence chunk boundary: replaying only a W-token input halo leaves upper layers missing older history and bleeds errors into chunk c; replaying the full 18-token cone from input is exact at +258% extra tokens; saving each layer's final W - 1 boundary KV pairs across the cut keeps chunk c exact with 0 replayed tokens.",
     "nondeterminism-fig-gemm.svg": "BF16 GEMM throughput and bit flips across batch sizes on H100 and B200 for cuBLAS, fixed tiles, and fleet-invariant kernels.",
     "nondeterminism-fig-tp.svg": "AllReduce latency on 2 and 4 H100s for NCCL and the fixed butterfly, with a parity strip across TP sizes and batch sizes.",
     "nondeterminism-fig-5d.svg": "Bitwise parity against one GPU for DP, PP, CP, TP, and EP on 1x2, 1x4, and 2x2 H100 layouts.",
     "nondeterminism-fig-models.svg": "Parity grid for Qwen3-8B, Inkling-2-Mini, and Qwen3.5-9B: batch invariance on H100 and B200, H100 equals B200, and decode equals prefill.",
     "nondeterminism-fig-rlvr.svg": "Cross-fleet RLVR over 300 steps: share of flipped tokens per arm and reward curves.",
+    "nondeterminism-fig-strahler-tp.svg": "16-slab TP GEMM throughput across batch sizes on H100 and B200 comparing stock cuBLAS, naive KL = 0 Triton TP, TBIK, and Horton-Strahler CUDA kernels.",
+    "nondeterminism-fig-mla.svg": "DeepSeek-V3 MLA 32K absorbed decode latency and checkpointed single-layer training step latency on H100 and B200 comparing stock uncompressed MLA, naive KL = 0 symmetric absorbed MLA, and zero-cache asymmetric CUDA MLA.",
+    "nondeterminism-fig-csa2.svg": "DeepSeek-V4.1-Flash CSA2 checkpointed training step latency on H100 and B200 for the full-dimension 4K block and the 40-layer CED RL step across single-pass stock checkpointing, veRL-style stock training, naive KL = 0 symmetric deterministic training, and asymmetric taped CSA2.",
+    "nondeterminism-fig-swa.svg": "32K 36-layer sliding-window training step latency on H100 and B200 comparing stock unchunked training, broken R = W chunked replay, naive KL = 0 causal-cone replay, and Two-Sweep boundary-slice training.",
+    "nondeterminism-fig-hybrid-parity.svg": "Gated DeltaNet forward-plus-backward step latency on H100 and B200 alongside a five-group Part 2 bitwise parity and checkpoint-safety matrix including CSA2.",
 }
 
 EMBED = re.compile(r"^!\[\[([^|\]]+)(?:\|(\d+))?\]\]\s*$")
 CAPTION = re.compile(r"^\*\*Figure\b")
 FOOTDEF = re.compile(r"^\[\^([^\]]+)\]:\s*(.*)$")
-EPIGRAPH = re.compile(r'^\*(".+")\*\s*$')
+EPIGRAPH = re.compile(r'^\*(".+")\*(?:\s*(?:—|--|-)\s*(.+))?\s*$')
 
 
 def slugify(text: str) -> str:
@@ -68,9 +77,9 @@ def make_md() -> MarkdownIt:
     return md
 
 
-def build() -> None:
+def build(source: Path = SOURCE, out: Path = OUT) -> None:
     md = make_md()
-    lines = SOURCE.read_text(encoding="utf-8").splitlines()
+    lines = source.read_text(encoding="utf-8").splitlines()
 
     # Byline: "*Name*" then "[label](url)" before the first heading.
     author, repo, repo_label = "", "", ""
@@ -99,7 +108,8 @@ def build() -> None:
             continue
         if m := EPIGRAPH.match(line):
             key = f"@@BLOCK{len(blocks)}@@"
-            blocks[key] = f'<blockquote class="epigraph"><p>{md.renderInline(m.group(1))}</p></blockquote>'
+            cite = f"<cite>— {md.renderInline(m.group(2).strip())}</cite>" if m.group(2) else ""
+            blocks[key] = f'<blockquote class="epigraph"><p>{md.renderInline(m.group(1))}</p>{cite}</blockquote>'
             body.append(key)
             i += 1
             continue
@@ -185,7 +195,7 @@ def build() -> None:
     if leftover:
         raise SystemExit(f"unplaced blocks: {leftover}")
 
-    title = SOURCE.stem
+    title = source.stem
     toc_html = ['<ol class="toc-list">']
     open_sub = False
     for level, slug, label in toc:
@@ -219,19 +229,27 @@ def build() -> None:
             f'<a href="{html.escape(repo)}">{html.escape(repo_label)}</a>'
         )
 
+    page_url = PAGE_URL if out.name == "index.html" else f"{PAGE_URL.rstrip('/')}/{out.name}"
+    image_alt = (
+        "The Feynman prompt in vLLM: fixed tiles finish the sentence differently on H100 and B200; "
+        "fleet-invariant kernels finish it the same way, with the same log-probability hash, on both."
+        if out.name == "index.html"
+        else f"{title}: bitwise H100 = B200 forward exactness paired with unconstrained Tensor-Core backward passes."
+    )
     page = (
         TEMPLATE.read_text(encoding="utf-8")
         .replace("{{title}}", html.escape(title))
         .replace("{{description}}", html.escape(description, quote=True))
         .replace("{{author}}", html.escape(author))
-        .replace("{{url}}", html.escape(PAGE_URL))
+        .replace("{{url}}", html.escape(page_url))
         .replace("{{image}}", html.escape(og_image_url()))
+        .replace("{{image_alt}}", html.escape(image_alt, quote=True))
         .replace("{{byline}}", byline)
         .replace("{{toc}}", "".join(toc_html))
         .replace("{{article}}", article)
     )
-    OUT.write_text(page, encoding="utf-8")
-    print(f"wrote {OUT.name}: {len(toc)} sections, {len(blocks)} blocks, {len(order)} notes")
+    out.write_text(page, encoding="utf-8")
+    print(f"wrote {out.name}: {len(toc)} sections, {len(blocks)} blocks, {len(order)} notes")
 
 
 def og_image_url() -> str:
@@ -241,4 +259,10 @@ def og_image_url() -> str:
 
 
 if __name__ == "__main__":
-    build()
+    ap = argparse.ArgumentParser(description="Build write-up HTML from Obsidian Markdown.")
+    ap.add_argument("source", nargs="?", type=Path, default=SOURCE)
+    ap.add_argument("--out", type=Path, default=OUT)
+    ns = ap.parse_args()
+    src = ns.source if (ns.source.is_absolute() or ns.source.is_file()) else (HERE / ns.source)
+    out = ns.out if (ns.out.is_absolute() or ns.out.parent != Path(".")) else (HERE / ns.out)
+    build(src, out)

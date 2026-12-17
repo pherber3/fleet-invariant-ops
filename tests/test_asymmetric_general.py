@@ -24,6 +24,7 @@ import math
 
 import pytest
 import torch
+import torch.nn as nn
 from torch.utils.checkpoint import CheckpointError, checkpoint
 
 from fleet_invariant_ops.asymmetric_general import (
@@ -33,6 +34,7 @@ from fleet_invariant_ops.asymmetric_general import (
     DeterministicControlTape,
     MerkleCommitmentTree,
     OptimisticInferenceAuditor,
+    _canonical_topk_by_index,
     asymmetric_checkpoint,
     asymmetric_gated_deltanet,
     asymmetric_lora_linear,
@@ -605,3 +607,319 @@ def test_optimistic_inference_auditor_honest_sdc_and_fraud_localization() -> Non
     # Also verify tampered Merkle proof fails verification
     bad_leaf = hashlib.sha256(b"forged").digest()
     assert not MerkleCommitmentTree.verify_proof(bad_leaf, fr_tree.proof(fraud_layer + 1), fr_tree.root)
+
+
+# ==============================================================================
+# 4. Control-Tape Nesting, Microbatch Accumulation, RNG Preservation, & Tie-Breaking
+# ==============================================================================
+
+
+def test_canonical_topk_by_index_ieee754_monotonicity_and_tie_breaking() -> None:
+    """Verify strict IEEE-754 monotonicity and deterministic smaller-index tie-breaking across all regimes."""
+    dev = _device()
+    ordered_vals = [
+        float("-inf"),
+        -3.0e38,
+        -10.0,
+        -1.0,
+        -1.0e-38,
+        -1.4e-45,
+        -0.0,
+        +0.0,
+        +1.4e-45,
+        +1.0e-38,
+        +1.0,
+        +10.0,
+        +3.0e38,
+        float("inf"),
+    ]
+    n = len(ordered_vals)
+    rev = torch.tensor(list(reversed(ordered_vals)), dtype=torch.float32, device=dev)
+    vals, idx = _canonical_topk_by_index(rev, k=n, sorted_by_index=False)
+
+    assert idx[:6].tolist() == [0, 1, 2, 3, 4, 5]
+    assert idx[6:8].tolist() == [6, 7]
+    assert idx[8:].tolist() == [8, 9, 10, 11, 12, 13]
+    assert torch.equal(vals, rev[idx])
+
+    z_tie = torch.tensor([-0.0, +0.0, -0.0, +0.0], dtype=torch.float32, device=dev)
+    _, z_idx = _canonical_topk_by_index(z_tie, k=4, sorted_by_index=False)
+    assert z_idx.tolist() == [0, 1, 2, 3]
+
+    scores = torch.tensor(
+        [
+            [-2.5, -2.5, -2.5, -2.5, -3.0, -2.5],
+            [1.25, 1.25, 1.25, 0.5, 1.25, 1.25],
+            [float("-inf"), float("-inf"), -1e30, float("-inf"), -1e30, float("-inf")],
+        ],
+        dtype=torch.float32,
+        device=dev,
+        requires_grad=True,
+    )
+    _tv, ti = _canonical_topk_by_index(scores, k=3, sorted_by_index=False)
+    assert ti[0].tolist() == [0, 1, 2]
+    assert ti[1].tolist() == [0, 1, 2]
+    assert ti[2].tolist() == [2, 4, 0]
+
+    tv_s, ti_s = _canonical_topk_by_index(scores, k=3, sorted_by_index=True)
+    assert ti_s[2].tolist() == [0, 2, 4]
+    tv_s.sum().backward()
+    assert scores.grad is not None and float(scores.grad[0, :3].sum().item()) == 3.0
+
+
+def test_tied_logit_topk_batch_invariance_moe_and_sparse_attention() -> None:
+    """Exact BF16 router/indexer score ties resolve identically across B=1 vs B=8 through public Module calls."""
+    dev = _device()
+    torch.manual_seed(42)
+
+    moe = AsymmetricMoEBlock(32, 16, num_experts=16, top_k=4, layer_id=0, dtype=torch.bfloat16, device=dev)
+    with torch.no_grad():
+        moe.router_w[:8].copy_(moe.router_w[0:1].expand(8, -1))
+        moe.router_w[8:].fill_(-2.0)
+
+    x_b8 = (torch.randn(8, 32, device=dev) * 0.4).to(torch.bfloat16)
+    tape_b8 = DeterministicControlTape()
+    tape_b1 = DeterministicControlTape()
+    y_b8 = moe(x_b8.clone().requires_grad_(True), tape=tape_b8, use_asymmetric_ckpt=True)
+    y_b1 = moe(x_b8[3:4].clone().requires_grad_(True), tape=tape_b1, use_asymmetric_ckpt=True)
+
+    assert _bit_equal(y_b8.detach()[3:4], y_b1.detach())
+    idx_b8 = tape_b8.replay_int_tensor("L0_moe_topk_idx", device=dev)
+    idx_b1 = tape_b1.replay_int_tensor("L0_moe_topk_idx", device=dev)
+    assert torch.equal(idx_b8[3:4], idx_b1)
+    assert idx_b1[0].tolist() == [0, 1, 2, 3]
+
+    sp = AsymmetricSparseAttentionBlock(
+        32, num_heads=4, idx_dim=8, block_size=4, top_k_blocks=3, layer_id=0, dtype=torch.bfloat16, device=dev
+    )
+    with torch.no_grad():
+        sp.idx_q.weight.zero_()
+        sp.idx_k.weight.zero_()
+
+    x_sp = (torch.randn(4, 24, 32, device=dev) * 0.3).to(torch.bfloat16)
+    tape_sp_b4 = DeterministicControlTape()
+    tape_sp_b1 = DeterministicControlTape()
+    ys_b4 = sp(x_sp.clone().requires_grad_(True), tape=tape_sp_b4, use_asymmetric_ckpt=True)
+    ys_b1 = sp(x_sp[2:3].clone().requires_grad_(True), tape=tape_sp_b1, use_asymmetric_ckpt=True)
+
+    assert _bit_equal(ys_b4.detach()[2:3], ys_b1.detach())
+    sel_b4 = tape_sp_b4.replay_int_tensor("L0_sparse_idx_blks", device=dev)
+    sel_b1 = tape_sp_b1.replay_int_tensor("L0_sparse_idx_blks", device=dev)
+    assert torch.equal(sel_b4[2:3], sel_b1)
+    assert sel_b1[0, -1].tolist() == [0, 1, 2]
+
+
+def test_shared_tape_multi_layer_and_nested_asymmetric_checkpoint() -> None:
+    """Shared tape across stacked layers and nested asymmetric_checkpoint preserves exact replay under drift."""
+    dev = _device()
+    torch.manual_seed(101)
+    T, D, inter = 32, 32, 16
+    layer0 = AsymmetricMoEBlock(D, inter, num_experts=16, top_k=4, layer_id=0, dtype=torch.bfloat16, device=dev)
+    layer1 = AsymmetricMoEBlock(D, inter, num_experts=16, top_k=4, layer_id=1, dtype=torch.bfloat16, device=dev)
+    x0 = (torch.randn(T, D, device=dev) * 0.4).to(torch.bfloat16)
+
+    shared_tape = DeterministicControlTape()
+    x_shared = x0.clone().requires_grad_(True)
+    h1 = layer0(x_shared, tape=shared_tape, use_asymmetric_ckpt=True)
+    y_shared = layer1(h1, tape=shared_tape, use_asymmetric_ckpt=True)
+
+    assert shared_tape.total_bytes() == 2 * T * 4 * 1
+    assert shared_tape.summary()["num_entries"] == 2
+
+    d_out = torch.randn_like(y_shared, dtype=torch.float32)
+    (y_shared.float() * d_out).sum().backward()
+    assert x_shared.grad is not None and torch.isfinite(x_shared.grad).all()
+    assert layer0.router_w.grad is not None and layer1.router_w.grad is not None
+
+    grad_x_shared = x_shared.grad.detach().clone()
+    grad_r0_shared = layer0.router_w.grad.detach().clone()
+    layer0.zero_grad(set_to_none=True)
+    layer1.zero_grad(set_to_none=True)
+
+    x_sep = x0.clone().requires_grad_(True)
+    y_sep = layer1(layer0(x_sep, tape=DeterministicControlTape()), tape=DeterministicControlTape())
+    (y_sep.float() * d_out).sum().backward()
+    assert _cosine(grad_x_shared, x_sep.grad) > 0.99999
+    assert _cosine(grad_r0_shared, layer0.router_w.grad) > 0.99999
+
+    # Nested asymmetric_checkpoint where recompute injects upstream drift that would flip untaped top-k!
+    nested_tape = DeterministicControlTape()
+    w_outer = nn.Parameter(torch.randn(D, D, device=dev, dtype=torch.float32) * 0.2)
+    w_inner = nn.Parameter(torch.randn(D, D, device=dev, dtype=torch.float32) * 0.2)
+    x_n = torch.randn(8, D, device=dev, dtype=torch.float32, requires_grad=True)
+
+    def _run_inner(h: torch.Tensor, *, recomp: bool) -> torch.Tensor:
+        # Perturb scores during recompute so untaped topk would select completely different columns!
+        scores = -h.mean(dim=0) if recomp else h.mean(dim=0)
+        _, idx = torch.topk(scores, k=4)
+        idx = nested_tape.record_or_replay_indices(idx, max_value=D - 1, key="inner_idx")
+        return (h @ w_inner.t()).index_select(-1, idx)
+
+    def _run_outer(inp: torch.Tensor, *, recomp: bool) -> torch.Tensor:
+        s_before = -inp.mean(dim=0) if recomp else inp.mean(dim=0)
+        o_before = nested_tape.record_or_replay_indices(
+            torch.topk(s_before, k=2).indices, max_value=D - 1, key="outer_before"
+        )
+        mid = asymmetric_checkpoint(
+            lambda z: _run_inner(z, recomp=False),
+            lambda z: _run_inner(z, recomp=True),
+            inp,
+            tape=nested_tape,
+            params=(w_inner,),
+        )
+        s_after = -mid.mean(dim=0) if recomp else mid.mean(dim=0)
+        o_after = nested_tape.record_or_replay_indices(
+            torch.topk(s_after, k=2).indices, max_value=3, key="outer_after"
+        )
+        return (inp @ w_outer.t()).index_select(-1, o_before) + mid.index_select(-1, o_after)
+
+    y_nested = asymmetric_checkpoint(
+        lambda z: _run_outer(z, recomp=False),
+        lambda z: _run_outer(z, recomp=True),
+        x_n,
+        tape=nested_tape,
+        params=(w_outer, w_inner),
+    )
+    assert nested_tape.summary()["num_entries"] == 3
+    y_nested.sum().backward()
+
+    # Exact uncheckpointed reference using primal selections (no recompute negation)
+    x_ref = x_n.detach().clone().requires_grad_(True)
+    wo_ref = w_outer.detach().clone().requires_grad_(True)
+    wi_ref = w_inner.detach().clone().requires_grad_(True)
+    ob_ref = torch.topk(x_ref.mean(dim=0), k=2).indices
+    in_ref = torch.topk(x_ref.mean(dim=0), k=4).indices
+    mid_ref = (x_ref @ wi_ref.t()).index_select(-1, in_ref)
+    oa_ref = torch.topk(mid_ref.mean(dim=0), k=2).indices
+    y_ref = (x_ref @ wo_ref.t()).index_select(-1, ob_ref) + mid_ref.index_select(-1, oa_ref)
+    y_ref.sum().backward()
+
+    assert torch.allclose(y_nested.detach(), y_ref.detach(), atol=1e-6)
+    assert x_n.grad is not None and w_outer.grad is not None and w_inner.grad is not None
+    assert torch.allclose(x_n.grad, x_ref.grad, atol=1e-6)
+    assert torch.allclose(w_outer.grad, wo_ref.grad, atol=1e-6)
+    assert torch.allclose(w_inner.grad, wi_ref.grad, atol=1e-6)
+
+
+def test_two_microbatch_grad_accum_zero_crosstalk() -> None:
+    """Running y1 = blk(x1, tape=tape); y2 = blk(x2, tape=tape) before backwards has 0 routing cross-talk."""
+    dev = _device()
+    torch.manual_seed(2026)
+    T, D, inter = 24, 32, 16
+    blk = AsymmetricMoEBlock(D, inter, num_experts=16, top_k=4, layer_id=0, dtype=torch.bfloat16, device=dev)
+
+    x1_base = (torch.randn(T, D, device=dev) * 0.6).to(torch.bfloat16)
+    x2_base = (-x1_base + (torch.randn(T, D, device=dev) * 0.5).to(torch.bfloat16)).to(torch.bfloat16)
+
+    x1_ref = x1_base.clone().requires_grad_(True)
+    y1_ref = blk(x1_ref, tape=DeterministicControlTape(), use_asymmetric_ckpt=True)
+    y1_ref.float().sum().backward()
+    g_x1_ref = x1_ref.grad.detach().clone()
+    g_r1_ref = blk.router_w.grad.detach().clone()
+    blk.zero_grad(set_to_none=True)
+
+    x2_ref = x2_base.clone().requires_grad_(True)
+    y2_ref = blk(x2_ref, tape=DeterministicControlTape(), use_asymmetric_ckpt=True)
+    y2_ref.float().sum().backward()
+    g_x2_ref = x2_ref.grad.detach().clone()
+    g_r2_ref = blk.router_w.grad.detach().clone()
+    blk.zero_grad(set_to_none=True)
+
+    shared_tape = DeterministicControlTape()
+    x1 = x1_base.clone().requires_grad_(True)
+    x2 = x2_base.clone().requires_grad_(True)
+    y1 = blk(x1, tape=shared_tape, use_asymmetric_ckpt=True)
+    y2 = blk(x2, tape=shared_tape, use_asymmetric_ckpt=True)
+
+    assert shared_tape.total_bytes() == 2 * T * 4 * 1
+
+    y1.float().sum().backward()
+    y2.float().sum().backward()
+
+    assert x1.grad is not None and x2.grad is not None and blk.router_w.grad is not None
+    assert _cosine(x1.grad, g_x1_ref) > 0.99999
+    assert _cosine(x2.grad, g_x2_ref) > 0.99999
+    assert _cosine(blk.router_w.grad, g_r1_ref + g_r2_ref) > 0.99999
+
+    blk.zero_grad(set_to_none=True)
+    shared_tape.clear()
+    x1_r = x1_base.clone().requires_grad_(True)
+    x2_r = x2_base.clone().requires_grad_(True)
+    y1_r = blk(x1_r, tape=shared_tape, use_asymmetric_ckpt=True)
+    y2_r = blk(x2_r, tape=shared_tape, use_asymmetric_ckpt=True)
+    (y1_r.float().sum() + y2_r.float().sum()).backward()
+    assert _cosine(x1_r.grad, g_x1_ref) > 0.99999
+    assert _cosine(x2_r.grad, g_x2_ref) > 0.99999
+
+
+def test_asymmetric_checkpoint_preserves_rng_state_for_dropout() -> None:
+    """asymmetric_checkpoint restores exact CPU/CUDA RNG state so nn.Dropout(0.5) has 0 mask mismatches."""
+    dev = _device()
+    torch.manual_seed(777)
+    drop = nn.Dropout(p=0.5).train()
+    x_base = torch.ones((64,), device=dev, dtype=torch.float32)
+
+    recorded_masks: list[torch.Tensor] = []
+
+    def _primal(inp: torch.Tensor) -> torch.Tensor:
+        out = drop(inp)
+        recorded_masks.append((out != 0).detach().clone())
+        return out
+
+    def _recomp(inp: torch.Tensor) -> torch.Tensor:
+        out = drop(inp)
+        recorded_masks.append((out != 0).detach().clone())
+        return out
+
+    rng_snapshot = torch.get_rng_state()
+    x_ref = x_base.clone().requires_grad_(True)
+    y_ref = drop(x_ref)
+    g_out = torch.arange(1, 65, device=dev, dtype=torch.float32)
+    (y_ref * g_out).sum().backward()
+
+    torch.set_rng_state(rng_snapshot)
+    x_ckpt = x_base.clone().requires_grad_(True)
+    y_ckpt = asymmetric_checkpoint(_primal, _recomp, x_ckpt, preserve_rng_state=True)
+    _ = torch.randn(256, device=dev)
+    (y_ckpt * g_out).sum().backward()
+
+    assert len(recorded_masks) == 2
+    mismatches = int((recorded_masks[0] != recorded_masks[1]).sum().item())
+    assert mismatches == 0, f"Dropout RNG mismatch between primal and recompute: {mismatches}/64"
+    assert torch.equal(y_ckpt.detach(), y_ref.detach())
+    assert x_ckpt.grad is not None and x_ref.grad is not None
+    assert torch.equal(x_ckpt.grad, x_ref.grad)
+
+
+def test_asymmetric_moe_block_2d_and_3d_shape_parity() -> None:
+    """AsymmetricMoEBlock cleanly accepts both 2D [N, D] and 3D [B, S, D] inputs with 0-ULP parity."""
+    dev = _device()
+    torch.manual_seed(31415)
+    B, S, D, inter = 2, 12, 32, 16
+    moe = AsymmetricMoEBlock(D, inter, num_experts=16, top_k=4, layer_id=0, dtype=torch.bfloat16, device=dev)
+    x_3d_base = (torch.randn(B, S, D, device=dev) * 0.4).to(torch.bfloat16)
+    x_2d_base = x_3d_base.reshape(B * S, D).contiguous()
+
+    x_3d = x_3d_base.clone().requires_grad_(True)
+    y_3d = moe(x_3d, tape=DeterministicControlTape(), use_asymmetric_ckpt=True)
+    assert y_3d.shape == (B, S, D)
+
+    d_out = torch.randn(B, S, D, device=dev, dtype=torch.float32)
+    (y_3d.float() * d_out).sum().backward()
+    gx_3d = x_3d.grad.detach().clone()
+    gr_3d = moe.router_w.grad.detach().clone()
+    moe.zero_grad(set_to_none=True)
+
+    x_2d = x_2d_base.clone().requires_grad_(True)
+    y_2d = moe(x_2d, tape=DeterministicControlTape(), use_asymmetric_ckpt=True)
+    assert y_2d.shape == (B * S, D)
+    assert _bit_equal(y_3d.detach().reshape(B * S, D), y_2d.detach())
+
+    (y_2d.float() * d_out.reshape(B * S, D)).sum().backward()
+    assert _cosine(gx_3d.reshape(B * S, D), x_2d.grad) > 0.99999
+    assert _cosine(gr_3d, moe.router_w.grad) > 0.99999
+
+    with torch.no_grad():
+        y_3d_ng = moe(x_3d_base, use_asymmetric_ckpt=False)
+    assert y_3d_ng.shape == (B, S, D)
+    assert _bit_equal(y_3d_ng, y_3d.detach())

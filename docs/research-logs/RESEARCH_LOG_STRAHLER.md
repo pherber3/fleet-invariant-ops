@@ -1,7 +1,6 @@
 # Research Log — Streaming Horton-Strahler `S=16` FP32 Butterfly GEMM & `SwapAB` $\mathbb{F}_2$ Repair
 
-- **Branch:** `feat/strahler-tp-gemm` (isolated worktree `D:/Projects/fio-wt-cute-tp`, branched from `d3062bb`)
-- **Owner:** `neon-cute-tp`
+- **Branch:** `feat/strahler-tp-gemm` (branched from `main` @ `d3062bb`)
 - **Target:** Eliminate the Table 7 16-slab TP GEMM register-spill cliff (`131.1/159.1` TF/s H100, `161.3/156.1` TF/s B200 at `B=2048`) while preserving exact `0`-ULP bitwise parity against `tp_layers.py` (`TP in {1, 2, 4, 8, 16}`, `H100 sm_90a wgmma == B200 sm_100a tcgen05`, FP64 RMSE `0.00166`, arbitrary `K` including `1152` and `4128`) and silicon-verifying the H100 `SwapAB` 1-shuffle $\mathbb{F}_2$ row-reduction repair (`39.8%` -> `0%` flips).
 
 ---

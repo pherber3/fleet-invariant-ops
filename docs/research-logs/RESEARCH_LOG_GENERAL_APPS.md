@@ -1,6 +1,6 @@
 # Research Log — Track D: Broader Cross-Domain Applications of Unified 4-Class Dual-Factorization & $\mathbb{F}_2$ Invariance Theory
 
-**Track / Branch:** Track D (`neon-general-apps`), branch `feat/general-dual-factorization`, isolated worktree `D:/Projects/fio-wt-apps` (base `main` `d3062bb` untouched; never pushed).  
+**Track / Branch:** Track D, branch `feat/general-dual-factorization` (branched from `main` @ `d3062bb`).  
 **Date:** 2026-12-16  
 **Strictly Owned Files:**
 - `src/fleet_invariant_ops/asymmetric_general.py`
@@ -169,4 +169,4 @@ where $Q_{\text{dec}} = \operatorname{diag}(e^\Gamma)Q$, $K_{\text{dec}} = \oper
 - [x] `uvx ruff check --config pyproject.toml src/fleet_invariant_ops/asymmetric_general.py tests/test_asymmetric_general.py benchmarks/probe_general_applications.py` -> **0 errors**
 - [x] `pytest tests/test_asymmetric_general.py` -> **15/15 PASS** (and full repo pytest suite passes)
 - [x] Modal H100 (`sm_90`) + B200 (`sm_100a`) verification (`ap-6LifoaIJaZA0asQlfGEj0G`) -> **9/9 cross-chip `SHA-256` parity `true`**, `400 MiB` cold-L2 flush, true FP64 gradient references, raw JSON saved to `benchmarks/results/probe_general_applications.json`
-- [x] Strictly isolated worktree `D:/Projects/fio-wt-apps` (`feat/general-dual-factorization`); `D:/Projects/fleet-invariant-ops` (`main`) and `D:/Projects/personal-brain` untouched; never pushed.
+- [x] Isolated feature branch `feat/general-dual-factorization`; `main` (`d3062bb`) untouched.

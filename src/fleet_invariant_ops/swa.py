@@ -14,8 +14,8 @@ Implements:
        `_swa_bwd_dkv_kernel`) wrapped in `_SWAAutogradFn` for `O(S * W)` memory/compute
        exact differentiable SWA (including `sinks` gradients).
   2. **`TwoSweepChunkedSWATrainer`:**
-     - Eliminates the `L * W` (`36 * 1024 = 36,864`-token, `+394%`) triangular ancestor
-       frustum replay tax on long-context RL with `0` extra sampler->trainer wire bytes
+     - Eliminates the `L * (W - 1)` (`36 * 1023 = 36,828`-token, `+258%` 32K clipped) triangular
+       ancestor frustum replay tax on long-context RL with `0` extra sampler->trainer wire bytes
        and `0` replayed halo tokens:
          * Sweep 1 (`torch.no_grad()`, `1F`): Streams `C`-token chunks left-to-right
            carrying one live `L x W` SWA KV boundary state, snapshotting boundary Markov
@@ -2028,7 +2028,7 @@ class TwoSweepChunkedSWATrainer:
     """
     Zero-Replay, Zero-Wire-Overhead Two-Sweep Chunked SWA Trainer (`4F` strictly).
 
-    Eliminates the `L * W` (`36 * 1024 = 36,864`-token, `+394%`) causal-cone replay tax
+    Eliminates the `L * (W - 1)` (`36 * 1023 = 36,828`-token, `+258%` 32K clipped) causal-cone replay tax
     on long-context SWA RL while delivering:
       - `0` forward bit flips vs monolithic full-sequence rollout (`KL = 0.000000` bitwise)
       - `0` replayed halo tokens and `0` extra sampler->trainer wire bytes

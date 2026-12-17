@@ -958,7 +958,7 @@ def test_vllm_paged_swa_evicted_nan_blocks_and_sinks_match_swa_forward_bit_exact
     Evicted-block NaN-poison parity test (Horace's 512-vs-513 W-1 convention + Ivan's paged SWA boundary):
       - Sequence length L = 1,152 with W = 512 (`window_left = 511`) and `KV_BLOCK_SIZE in (16, 64)`.
       - Physical block 0 is filled with IEEE NaNs; every expired physical block (`last_tok < ctx_len - 511`)
-        has its `block_table` slot reset to `0` (exact vLLM V1 `SlidingWindowManager` eviction).
+        has its `block_table` slot reset to `0` (exact vLLM `SlidingWindowManager` eviction).
       - Verifies 0 NaNs and 0 raw `uint16` bit flips across 1-token decode, irregular chunked prefill,
         and multi-token speculative verification chunks against `swa_forward(..., window_size=512)`
         and `SWARingKVCache(..., window_size_left=511)`.

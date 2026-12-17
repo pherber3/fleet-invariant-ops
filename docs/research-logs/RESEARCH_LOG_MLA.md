@@ -1,7 +1,6 @@
 # Research Log — Mechanism #3: Zero-Overhead `KL = 0` Multi-Head Latent Attention (MLA)
 
-**Branch:** `feat/asymmetric-mla` (`D:/Projects/fio-wt-mla`)  
-**Owner:** `neon-mla`  
+**Branch:** `feat/asymmetric-mla`  
 **Base Commit:** `d3062bb` (`fleet-invariant-ops` `main`)  
 
 ---

@@ -29,13 +29,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
-      - name: Build the page
-        run: uv run writeup/build.py
+      - name: Build the pages
+        run: |
+          uv run writeup/build.py
+          uv run writeup/build.py "writeup/Deterministic LLMs, Strict Forwards and Fast Backwards.md" --out writeup/part2.html
       - name: Assemble the site
         run: |
           mkdir -p _site/writeup
           cp index.html _site/
           cp writeup/index.html _site/writeup/
+          cp writeup/part2.html _site/writeup/
           cp -r assets _site/
           rm -f _site/assets/fonts/svg_font.py
       - uses: actions/upload-pages-artifact@v3

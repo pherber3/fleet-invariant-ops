@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import weakref
 from collections.abc import Sequence
 
 import torch
@@ -90,26 +91,127 @@ def get_offload_streams(dev_idx: int) -> tuple[torch.cuda.Stream, torch.cuda.Str
     return pair
 
 
+def select_dc_chunking(d_c: int, *, max_dc: int = 512) -> tuple[int, int]:
+    """Select `(n_chunks, block_dc_chunk)` for latent dim `d_c` so every MMA tile satisfies `N <= 128`."""
+    if d_c <= 64:
+        return 1, _next_pow2(d_c, min_val=16)
+    if d_c <= 128:
+        return 1, 128
+    if d_c <= max_dc and d_c % 128 == 0:
+        return d_c // 128, 128
+    if d_c <= 256:
+        return 2, 128
+    if d_c <= 512:
+        return 4, 128
+    raise ValueError(f"Unsupported latent dimension d_c={d_c} (max supported: {max_dc})")
+
+
+def cublas_linear_backward(
+    grad_out: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    needs_x: bool,
+    needs_w: bool,
+    needs_bias: bool,
+    bias_dtype: torch.dtype | None,
+    b_transposed: bool = True,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Shared unconstrained cuBLAS backward for linear (`Y = X @ W^T + b`) and matmul (`Y = X @ B + b`)."""
+    n_out = weight.shape[0] if b_transposed else weight.shape[1]
+    k_in = weight.shape[1] if b_transposed else weight.shape[0]
+    dy_2d = grad_out.reshape(-1, n_out)
+    go_x: torch.Tensor | None = None
+
+    if needs_x:
+        go_x = dy_2d if dy_2d.dtype == x.dtype else dy_2d.to(x.dtype)
+        w_for_dx = weight if b_transposed else weight.t()
+        if w_for_dx.dtype != go_x.dtype:
+            w_for_dx = w_for_dx.to(go_x.dtype)
+        grad_x = torch.matmul(go_x, w_for_dx).view(x.shape)
+    else:
+        grad_x = None
+
+    if needs_w:
+        if go_x is not None and weight.dtype == x.dtype:
+            go_w = go_x
+        else:
+            go_w = dy_2d if dy_2d.dtype == weight.dtype else dy_2d.to(weight.dtype)
+        x_2d = x.reshape(-1, k_in)
+        x_for_dw = x_2d if x_2d.dtype == go_w.dtype else x_2d.to(go_w.dtype)
+        grad_w = torch.matmul(go_w.t(), x_for_dw) if b_transposed else torch.matmul(x_for_dw.t(), go_w)
+    else:
+        grad_w = None
+
+    grad_bias = dy_2d.float().sum(dim=0).to(bias_dtype) if needs_bias and bias_dtype is not None else None
+
+    return grad_x, grad_w, grad_bias
+
+
+class _OffloadSlot:
+    """One pinned-DRAM host buffer tuple tracked for H2D-before-D2H reuse safety."""
+
+    __slots__ = ("buffers", "finalizer", "h2d_done_ev", "in_use", "lease_id")
+
+    def __init__(self, buffers: list[torch.Tensor]) -> None:
+        self.buffers = buffers
+        self.in_use: bool = False
+        self.h2d_done_ev: torch.cuda.Event | None = None
+        self.finalizer: weakref.finalize | None = None
+        self.lease_id: int = 0
+
+
+def _release_slot_on_gc(slot: _OffloadSlot, lease_id: int) -> None:
+    if slot.in_use and slot.lease_id == lease_id:
+        slot.in_use = False
+        slot.finalizer = None
+
+
+_INFLIGHT_OFFLOAD_SLOTS: weakref.WeakKeyDictionary[torch.cuda.Event, _OffloadSlot] = weakref.WeakKeyDictionary()
+
+
 class PinnedHostOffloadPool:
     """
     Key-indexed reusable pinned-DRAM host buffer pool with dual-stream (`d2h_stream`, `h2d_stream`)
-    async DMA and bidirectional `record_stream` caching-allocator lifetime safety.
+    async DMA, bidirectional `record_stream` caching-allocator lifetime safety, and H2D-completion
+    event barriers before host buffer reuse.
     """
 
     def __init__(self) -> None:
-        self._pool: dict[int | str, list[torch.Tensor]] = {}
+        self._pool: dict[int | str, list[_OffloadSlot]] = {}
 
-    def _get_host_buffers(self, key: int | str, tensors: Sequence[torch.Tensor]) -> list[torch.Tensor]:
-        cached = self._pool.get(key)
-        if (
-            cached is not None
-            and len(cached) == len(tensors)
-            and all(h.shape == t.shape and h.dtype == t.dtype for h, t in zip(cached, tensors, strict=True))
-        ):
-            return cached
+    def _acquire_slot(
+        self,
+        key: int | str,
+        tensors: Sequence[torch.Tensor],
+        d2h_stream: torch.cuda.Stream,
+    ) -> _OffloadSlot:
+        slots = self._pool.setdefault(key, [])
+        for slot in slots:
+            if (
+                not slot.in_use
+                and len(slot.buffers) == len(tensors)
+                and all(
+                    h.shape == t.shape and h.dtype == t.dtype
+                    for h, t in zip(slot.buffers, tensors, strict=True)
+                )
+            ):
+                if slot.h2d_done_ev is not None:
+                    d2h_stream.wait_event(slot.h2d_done_ev)
+                    slot.h2d_done_ev = None
+                slot.in_use = True
+                return slot
+        # Prune idle mismatched slots whose H2D readback has already completed
+        slots[:] = [
+            s
+            for s in slots
+            if s.in_use or (s.h2d_done_ev is not None and not s.h2d_done_ev.query())
+        ]
         fresh = [torch.empty(t.shape, dtype=t.dtype, device="cpu", pin_memory=True) for t in tensors]
-        self._pool[key] = fresh
-        return fresh
+        slot = _OffloadSlot(fresh)
+        slot.in_use = True
+        slots.append(slot)
+        return slot
 
     def async_offload(
         self,
@@ -122,13 +224,17 @@ class PinnedHostOffloadPool:
         d2h_stream, _ = get_offload_streams(dev_idx)
         cur_stream = torch.cuda.current_stream(dev)
         d2h_stream.wait_stream(cur_stream)
-        host_bufs = self._get_host_buffers(key, tensors)
+        slot = self._acquire_slot(key, tensors, d2h_stream)
+        host_bufs = slot.buffers
         with torch.cuda.stream(d2h_stream):
             for h_buf, g_ten in zip(host_bufs, tensors, strict=True):
                 g_ten.record_stream(d2h_stream)
                 h_buf.copy_(g_ten, non_blocking=True)
             ev = torch.cuda.Event()
             ev.record(d2h_stream)
+        slot.lease_id += 1
+        _INFLIGHT_OFFLOAD_SLOTS[ev] = slot
+        slot.finalizer = weakref.finalize(ev, _release_slot_on_gc, slot, slot.lease_id)
         return host_bufs, ev, dev
 
     @staticmethod
@@ -136,6 +242,8 @@ class PinnedHostOffloadPool:
         host_bufs: Sequence[torch.Tensor],
         done_ev: torch.cuda.Event,
         device: torch.device,
+        *,
+        release: bool = True,
     ) -> list[torch.Tensor]:
         """Asynchronously H2D-restore `host_bufs` onto `device` via dedicated `h2d_stream`."""
         dev_idx = resolve_cuda_dev_idx(device)
@@ -144,10 +252,26 @@ class PinnedHostOffloadPool:
         h2d_stream.wait_event(done_ev)
         with torch.cuda.stream(h2d_stream):
             gpu_tensors = [h.to(device=device, non_blocking=True) for h in host_bufs]
+            h2d_done_ev = torch.cuda.Event()
+            h2d_done_ev.record(h2d_stream)
+        slot = _INFLIGHT_OFFLOAD_SLOTS.pop(done_ev, None) if release else _INFLIGHT_OFFLOAD_SLOTS.get(done_ev)
+        if slot is not None:
+            slot.h2d_done_ev = h2d_done_ev
+            if release:
+                if slot.finalizer is not None:
+                    slot.finalizer.detach()
+                    slot.finalizer = None
+                slot.in_use = False
         cur_stream.wait_stream(h2d_stream)
         for g_ten in gpu_tensors:
             g_ten.record_stream(cur_stream)
         return gpu_tensors
 
     def clear_pool(self) -> None:
+        for slots in self._pool.values():
+            for slot in slots:
+                if slot.finalizer is not None:
+                    slot.finalizer.detach()
+                    slot.finalizer = None
+                slot.in_use = False
         self._pool.clear()

@@ -21,21 +21,29 @@ Implements Mechanism #3 ("Zero-Overhead KL = 0 MLA"):
        across batch sizes `B = 1..64`, `1`-token paged decode vs. full prefill, arbitrary KV cache
        capacity `T_cap`, and chip generations (`H100 sm_90a == B200 sm_100a`).
   2. `AsymmetricMLAFn` / `asymmetric_mla_attention(...)`:
-     - Primal forward runs absorbed fleet-invariant MLA once, stashing `(O_abs, LSE_abs)`
-       (with optional async host-pinned PCIe offload hook).
-     - Backward uncompresses `K, V` from `c_kv` via unconstrained cuBLAS GEMMs and invokes
-       speed-of-light cuDNN / FlashAttention / Memory-Efficient SDPA backward **directly seeded
-       by `(O_abs, LSE_abs)` with ZERO second attention forward pass**.
+     - Primal forward runs absorbed fleet-invariant MLA once (`KL = 0.0`, 0 bit flips vs.
+       paged decode) storing **0 bytes of `(O, LSE)` cache** by default.
+     - Backward uncompresses `(Q_unc, K_unc, V_unc)` via unconstrained cuBLAS GEMMs and
+       differentiates native `F.scaled_dot_product_attention` so `(O_unc, LSE_unc, V_unc)`
+       are mutually consistent inside cuDNN/FlashAttention backward (preserving exact
+       `V_{j*} - O_unc -> 0` cancellation on saturated BOS-sink / induction heads at all
+       temperatures while eliminating the 520 MiB `(O, LSE)` cache). Inside
+       `torch.utils.checkpoint`, checkpoint recompute executes the uncompressed 1F forward
+       once and hands its autograd graph directly to backward (2F only -> 4F total, 0 MiB cache).
   3. `MLAPrimalCacheTape`, `MoETopKReplayTape`, and `asymmetric_linear`:
-     - `MoETopKReplayTape` stores primal discrete routing assignments in compact `uint8`
-       (`8 B/tok/layer` for `E <= 256, top_k = 8`) or `int16` (`E > 256`) inside `torch.no_grad()`,
-       preventing `torch.utils.checkpoint(..., use_reentrant=False)` `CheckpointError` crashes and
+     - `MoETopKReplayTape` uses canonical `(score, -index)` tie-breaking and stores primal
+       discrete routing assignments in compact `uint8` (`8 B/tok/layer` for `E <= 256, top_k = 8`)
+       or `uint16` (`E > 256`) inside `torch.no_grad()`, preventing
+       `torch.utils.checkpoint(..., use_reentrant=False)` `CheckpointError` crashes and
        piecewise-discrete adjoint discontinuities when upstream ops recompute unconstrained.
 """
 
 from __future__ import annotations
 
+import contextlib
 import math
+import threading
+from collections import deque
 
 import torch
 import torch.nn.functional as F
@@ -55,8 +63,10 @@ from ._runtime_cache import (
     resolve_cuda_dev_idx,
 )
 from ._runtime_cache import bfly_row_sum_64 as _bfly_row_sum_64
+from ._runtime_cache import select_dc_chunking as _select_dc_chunking
 from .asymmetric_general import (
     DeterministicControlTape,
+    _canonical_topk_by_index,
     asymmetric_linear,
     asymmetric_log_softmax,
 )
@@ -81,12 +91,9 @@ CANONICAL_MLA_PAGE_SIZE: int = 64
 CANONICAL_MLA_SPLIT_SIZE: int = 2048
 _MAX_TREE_SPLITS: int = 64  # Up to 64 * 2048 = 131,072 KV tokens
 
-# Stream-keyed grow-only scratchpads (no shape-keyed HBM leaks) + per-device SDPA backward caches
+# Stream-keyed grow-only scratchpads (no shape-keyed HBM leaks)
 _PERSISTENT_STACK_STREAM_WS: dict[tuple[int, int], torch.Tensor] = {}
 _SPLITKV_STREAM_WS: dict[tuple[int, int], torch.Tensor] = {}
-_SDPA_PHILOX_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
-_SDPA_BWD_BACKEND_CACHE: dict[tuple[int, torch.dtype, int, int, bool], str] = {}
-_DEFAULT_MLA_OFFLOAD_POOL = PinnedHostOffloadPool()
 
 
 def _select_block_h(num_heads: int, d_c: int) -> int:
@@ -102,19 +109,6 @@ def _select_block_h(num_heads: int, d_c: int) -> int:
     if num_heads >= 32:
         return 32
     return 16
-
-
-def _select_dc_chunking(d_c: int) -> tuple[int, int]:
-    """Select `(n_chunks, block_dc_chunk)` for `d_c` so every MMA tile satisfies `N <= 128`."""
-    if d_c <= 64:
-        return 1, _next_pow2(d_c, min_val=16)
-    if d_c <= 128:
-        return 1, 128
-    if d_c <= 256:
-        return 2, 128
-    if d_c <= 512:
-        return 4, 128
-    raise ValueError(f"Unsupported MLA latent dimension d_c={d_c} (max supported: 512)")
 
 
 def _get_persistent_stack(
@@ -149,19 +143,6 @@ def _get_splitkv_workspace(
     part_o = flat[:n_o].view(bs_q, n_splits, num_heads, d_c)
     part_lse = flat[n_o : n_o + n_l].view(bs_q, n_splits, num_heads)
     return part_o, part_lse
-
-
-def _get_sdpa_philox(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
-    dev_idx = resolve_cuda_dev_idx(device)
-    cached = _SDPA_PHILOX_CACHE.get(dev_idx)
-    if cached is not None:
-        return cached
-    pair = (
-        torch.zeros((), dtype=torch.int64, device=device),
-        torch.zeros((), dtype=torch.int64, device=device),
-    )
-    _SDPA_PHILOX_CACHE[dev_idx] = pair
-    return pair
 
 
 # ==============================================================================
@@ -1297,207 +1278,219 @@ def mla_absorbed_forward(
 
 
 # ==============================================================================
-# 4. Unconstrained Speed-of-Light SDPA Backward Directly Seeded by (O_abs, LSE_abs)
+# 4. Control Tapes (MLAPrimalCacheTape, MoETopKReplayTape) & Asymmetric Autograd
 # ==============================================================================
 
 
-def _sdpa_backward_from_cached_o_lse(
-    grad_out: torch.Tensor,   # [B, H, S_q, d_v]
-    q: torch.Tensor,          # [B, H, S_q, d_qk]
-    k: torch.Tensor,          # [B, H, S_kv, d_qk]
-    v: torch.Tensor,          # [B, H, S_kv, d_v]
-    out: torch.Tensor,        # [B, H, S_q, d_v]  (O_abs)
-    lse: torch.Tensor,        # [B, H, S_q] FP32  (LSE_abs)
+def _current_graph_task_id() -> int:
+    fn = getattr(torch._C, "_current_graph_task_id", None)
+    return int(fn()) if fn is not None else -1
+
+
+_RECOMP_SDPA_TLS = threading.local()
+_RecompGraph = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+_RecompKey = tuple[int, int, int, int, int, int, int, int, bool]
+
+
+def _get_recomp_sdpa_state() -> tuple[dict[_RecompKey, deque[_RecompGraph]], set[int]]:
+    cache = getattr(_RECOMP_SDPA_TLS, "cache", None)
+    registered = getattr(_RECOMP_SDPA_TLS, "registered_gtids", None)
+    if cache is None or registered is None:
+        cache = {}
+        registered = set()
+        _RECOMP_SDPA_TLS.cache = cache
+        _RECOMP_SDPA_TLS.registered_gtids = registered
+    return cache, registered
+
+
+def _clear_recomp_sdpa_for_gtid(gtid: int) -> None:
+    cache, registered = _get_recomp_sdpa_state()
+    for key in [k for k in cache if k[0] == gtid]:
+        cache.pop(key, None)
+    registered.discard(gtid)
+
+
+def _make_recomp_key(
+    gtid: int,
+    q_nope: torch.Tensor,
+    q_rope: torch.Tensor,
+    c_kv: torch.Tensor,
+    k_rope: torch.Tensor,
+    w_uk: torch.Tensor,
+    w_uv: torch.Tensor,
+    scale: float,
+    is_causal: bool,
+) -> _RecompKey:
+    return (
+        gtid,
+        q_nope.data_ptr(),
+        q_rope.data_ptr(),
+        c_kv.data_ptr(),
+        k_rope.data_ptr(),
+        w_uk.data_ptr(),
+        w_uv.data_ptr(),
+        round(scale * 1e12),
+        is_causal,
+    )
+
+
+def _sdpa_native_uncompressed_forward(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
     sm_scale: float,
     is_causal: bool,
     q_pos: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """
-    Execute unconstrained speed-of-light SDPA backward directly seeded by `(O_abs, LSE_abs)`
-    with **ZERO second attention forward pass**.
-
-    On CUDA BF16/FP16 (`S_q == S_kv` causal or non-causal), dispatches to:
-      1. Native cuDNN SDPA backward (`_scaled_dot_product_cudnn_attention_backward`, Hopper/Blackwell SOL,
-         supporting asymmetric `d_qk != d_v` natively when supported by the cuDNN version),
-      2. Native FlashAttention backward (`_scaled_dot_product_flash_attention_backward`, with exact
-         zero-padding `d_v -> d_qk` when `d_qk != d_v`),
-      3. Native Memory-Efficient SDPA backward (`_scaled_dot_product_efficient_attention_backward`),
-      4. Exact FP32 math backward seeded by `(O_abs, LSE_abs)` on CPU or arbitrary `q_pos`.
-    """
-    _B, _H, S_q, d_qk = q.shape
+) -> torch.Tensor:
+    """Run native PyTorch SDPA (`cuDNN` / `FlashAttention` / math) with consistent `(O_unc, LSE_unc, V_unc)`."""
+    S_q = q.shape[2]
     S_kv = k.shape[2]
-    d_v = v.shape[3]
-
-    can_use_fused_cuda = (
-        q.is_cuda
-        and q.dtype in (torch.bfloat16, torch.float16)
-        and (not is_causal or (S_q == S_kv and q_pos is None))
-    )
-
-    if can_use_fused_cuda:
-        q_c = q if q.is_contiguous() else q.contiguous()
-        k_c = k if k.is_contiguous() else k.contiguous()
-        v_c = v if v.is_contiguous() else v.contiguous()
-        o_c = out if out.is_contiguous() else out.contiguous()
-        do_c = grad_out if grad_out.is_contiguous() else grad_out.contiguous()
-        lse_c = (lse if lse.is_contiguous() else lse.contiguous()).to(torch.float32)
-
-        philox_seed, philox_offset = _get_sdpa_philox(q.device)
-        bwd_key = (resolve_cuda_dev_idx(q.device), q.dtype, d_qk, d_v, is_causal)
-        preferred = _SDPA_BWD_BACKEND_CACHE.get(bwd_key)
-
-        # 1. Try cuDNN fused SDPA backward (Hopper/Blackwell FlashAttention-3 / cuDNN SOL)
-        if preferred in (None, "cudnn") and d_qk <= 256 and d_v <= 256:
-            try:
-                dq, dk, dv = torch.ops.aten._scaled_dot_product_cudnn_attention_backward(
-                    do_c, q_c, k_c, v_c, o_c,
-                    lse_c.unsqueeze(-1),  # cuDNN expects [B, H, S_q, 1]
-                    philox_seed, philox_offset,
-                    None, None, None,
-                    S_q, S_kv,
-                    0.0, is_causal,
-                    scale=sm_scale,
-                )
-                if preferred is None:
-                    _SDPA_BWD_BACKEND_CACHE[bwd_key] = "cudnn"
-                return dq, dk, dv
-            except Exception:
-                preferred = None
-
-        # 2. Try FlashAttention backward (pad d_v -> d_qk with zeros; mathematically exact for dQ, dK, dV[:, :d_v])
-        if preferred in (None, "flash") and d_qk <= 256 and d_v <= d_qk:
-            try:
-                if d_v < d_qk:
-                    pad = d_qk - d_v
-                    v_pad = F.pad(v_c, (0, pad))
-                    o_pad = F.pad(o_c, (0, pad))
-                    do_pad = F.pad(do_c, (0, pad))
-                else:
-                    v_pad, o_pad, do_pad = v_c, o_c, do_c
-                dq, dk, dv_pad = torch.ops.aten._scaled_dot_product_flash_attention_backward(
-                    do_pad, q_c, k_c, v_pad, o_pad, lse_c,
-                    None, None,
-                    S_q, S_kv,
-                    0.0, is_causal,
-                    philox_seed, philox_offset,
-                    scale=sm_scale,
-                )
-                if preferred is None:
-                    _SDPA_BWD_BACKEND_CACHE[bwd_key] = "flash"
-                return dq, dk, dv_pad[..., :d_v].contiguous()
-            except Exception:
-                preferred = None
-
-        # 3. Try Memory-Efficient SDPA backward (supports d_qk != d_v natively)
-        if preferred in (None, "efficient"):
-            try:
-                # Efficient attention expects LSE padded along S_q to a multiple of 32
-                s_pad = ((S_q + 31) // 32) * 32
-                lse_eff = F.pad(lse_c, (0, s_pad - S_q)) if s_pad > S_q else lse_c
-                dq, dk, dv, _ = torch.ops.aten._scaled_dot_product_efficient_attention_backward(
-                    do_c, q_c, k_c, v_c, None, o_c, lse_eff,
-                    philox_seed, philox_offset,
-                    0.0, [True, True, True, False],
-                    is_causal=is_causal,
-                    scale=sm_scale,
-                )
-                if preferred is None:
-                    _SDPA_BWD_BACKEND_CACHE[bwd_key] = "efficient"
-                return dq, dk, dv
-            except Exception:
-                _SDPA_BWD_BACKEND_CACHE[bwd_key] = "math"
-
-    # 4. Exact FP32 reference backward directly seeded by (O_abs, LSE_abs) — ZERO second softmax forward!
-    qf = q.float()
-    kf = k.float()
-    vf = v.float()
-    of = out.float()
-    dof = grad_out.float()
-    lsef = lse.float()
-
-    scores = torch.matmul(qf, kf.transpose(-1, -2)) * sm_scale
-    if is_causal:
+    if is_causal and (S_q != S_kv or q_pos is not None):
         if q_pos is None:
             start_pos = S_kv - S_q
             qp_vec = torch.arange(start_pos, start_pos + S_q, device=q.device)
         else:
             qp_vec = q_pos.to(device=q.device)
         kp_vec = torch.arange(S_kv, device=q.device)
-        causal_mask = kp_vec[None, :] <= qp_vec[:, None]
-        scores = scores.masked_fill(~causal_mask[None, None, :, :], -1.0e30)
-        p = torch.where(causal_mask[None, None, :, :], torch.exp(scores - lsef.unsqueeze(-1)), torch.zeros_like(scores))
-    else:
-        p = torch.exp(scores - lsef.unsqueeze(-1))
-
-    d_vec = (dof * of).sum(dim=-1, keepdim=True)
-    dv = torch.matmul(p.transpose(-1, -2), dof)
-    dp = torch.matmul(dof, vf.transpose(-1, -2))
-    ds = p * (dp - d_vec) * sm_scale
-    dq = torch.matmul(ds, kf)
-    dk = torch.matmul(ds.transpose(-1, -2), qf)
-    return dq.to(q.dtype), dk.to(k.dtype), dv.to(v.dtype)
+        causal_mask = (kp_vec[None, :] <= qp_vec[:, None])[None, None, :, :]
+        return F.scaled_dot_product_attention(
+            q, k, v, attn_mask=causal_mask, is_causal=False, scale=sm_scale
+        )
+    return F.scaled_dot_product_attention(q, k, v, is_causal=is_causal, scale=sm_scale)
 
 
-# ==============================================================================
-# 5. Control Tapes (MLAPrimalCacheTape, MoETopKReplayTape) & Asymmetric Autograd
-# ==============================================================================
+def _materialize_uncompressed_qkv(
+    q_nope: torch.Tensor,
+    q_rope: torch.Tensor,
+    c_kv: torch.Tensor,
+    k_rope: torch.Tensor,
+    w_uk: torch.Tensor,
+    w_uv: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Uncompress `K_nope, V` via cuBLAS and assemble contiguous `[B, H, S, d]` `(Q_full, K_full, V)`."""
+    B, _S_q, H, d_nope = q_nope.shape
+    S_kv = c_kv.shape[1]
+    d_c = c_kv.shape[2]
+    d_rope = q_rope.shape[3]
+    d_v = w_uv.shape[1]
+
+    c_kv_2d = c_kv.reshape(B * S_kv, d_c)
+    w_uk_2d = w_uk.reshape(H * d_nope, d_c)
+    w_uv_2d = w_uv.reshape(H * d_v, d_c)
+
+    k_nope = torch.matmul(c_kv_2d, w_uk_2d.t()).view(B, S_kv, H, d_nope)
+    v = torch.matmul(c_kv_2d, w_uv_2d.t()).view(B, S_kv, H, d_v)
+
+    q_full = torch.cat([q_nope.transpose(1, 2), q_rope.transpose(1, 2)], dim=-1)
+    k_full = torch.cat(
+        [k_nope.transpose(1, 2), k_rope.unsqueeze(1).expand(B, H, S_kv, d_rope)],
+        dim=-1,
+    )
+    v_bhsd = v.transpose(1, 2).contiguous()
+    return q_full, k_full, v_bhsd
 
 
-def _async_offload_o_lse(
-    o_abs: torch.Tensor,
-    lse_abs: torch.Tensor,
+def _build_uncompressed_sdpa_graph(
+    q_nope: torch.Tensor,
+    q_rope: torch.Tensor,
+    c_kv: torch.Tensor,
+    k_rope: torch.Tensor,
+    w_uk: torch.Tensor,
+    w_uv: torch.Tensor,
     *,
-    key: int | str = 0,
-    pool: PinnedHostOffloadPool = _DEFAULT_MLA_OFFLOAD_POOL,
-) -> tuple[torch.Tensor, torch.Tensor, torch.cuda.Event, torch.device]:
-    """Asynchronously offload `(o_abs, lse_abs)` to reusable pinned host buffers with `record_stream` safety."""
-    host_bufs, ev, dev = pool.async_offload(key, (o_abs, lse_abs))
-    return host_bufs[0], host_bufs[1], ev, dev
-
-
-def _async_restore_o_lse(
-    o_cpu: torch.Tensor, lse_cpu: torch.Tensor, ev: torch.cuda.Event, dev: torch.device
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Asynchronously restore pinned `(o_cpu, lse_cpu)` to `dev` with `record_stream` safety."""
-    o_gpu, lse_gpu = PinnedHostOffloadPool.async_restore((o_cpu, lse_cpu), ev, dev)
-    return o_gpu, lse_gpu
+    sm_scale: float,
+    is_causal: bool,
+    q_pos: torch.Tensor | None,
+    bypass_saved_hooks: bool = False,
+) -> _RecompGraph:
+    """Materialize uncompressed `(Q, K, V)` and build consistent native SDPA autograd graph."""
+    with torch.no_grad():
+        q_raw, k_raw, v_raw = _materialize_uncompressed_qkv(q_nope, q_rope, c_kv, k_rope, w_uk, w_uv)
+    hook_ctx = (
+        torch.autograd.graph.saved_tensors_hooks(lambda x: x, lambda x: x)
+        if bypass_saved_hooks
+        else contextlib.nullcontext()
+    )
+    with torch.enable_grad(), hook_ctx:
+        q_full = q_raw.detach().requires_grad_(True)
+        k_full = k_raw.detach().requires_grad_(True)
+        v_bhsd = v_raw.detach().requires_grad_(True)
+        o_unc = _sdpa_native_uncompressed_forward(
+            q_full, k_full, v_bhsd, sm_scale=sm_scale, is_causal=is_causal, q_pos=q_pos
+        )
+    return o_unc, q_full, k_full, v_bhsd
 
 
 class MLAPrimalCacheTape:
     """
-    Per-layer primal `(O_abs, LSE_abs)` cache tape for full-block `torch.utils.checkpoint`.
+    Optional per-layer FIFO primal `(O_abs, LSE_abs)` cache tape for full-block checkpointing.
 
-    When an entire MLA + MoE transformer block is wrapped in `checkpoint(..., use_reentrant=False)`,
-    primal forward computes absorbed MLA once and stashes `(O_abs, LSE_abs)` here (optionally
-    async-offloaded to pooled pinned host DRAM over PCIe). During checkpoint recomputation inside
-    `backward`, `AsymmetricMLAFn` consumes `(O_abs, LSE_abs)` with **0 attention FLOPs** and
-    preserves the exact 8-tensor `saved_tensors` signature.
+    Maintains a per-`layer_id` FIFO queue and unique per-call tokens so multi-microbatch
+    gradient accumulation never overwrites an earlier microbatch's entry. Note that
+    :class:`AsymmetricMLAFn` defaults to zero `(O, LSE)` caching (differentiating native
+    uncompressed SDPA in backward for exact BOS-sink cancellation at 0 MiB extra cache);
+    this tape remains available for optional callers that want zero-FLOP `o_abs` replay
+    into downstream ops during `torch.utils.checkpoint` recomputation.
     """
 
     def __init__(self, offload_to_host: bool = False) -> None:
         self.offload_to_host = offload_to_host
-        self._entries: dict[int, tuple[torch.Tensor, torch.Tensor, torch.cuda.Event | None, torch.device]] = {}
+        self._layer_queues: dict[int, deque[int]] = {}
+        self._by_token: dict[int, tuple[torch.Tensor, torch.Tensor, torch.cuda.Event | None, torch.device]] = {}
+        self._next_token: int = 0
         self._offload_pool = PinnedHostOffloadPool()
 
-    def put(self, layer_id: int, o_abs: torch.Tensor, lse_abs: torch.Tensor) -> None:
+    def put(self, layer_id: int, o_abs: torch.Tensor, lse_abs: torch.Tensor) -> int:
+        token = self._next_token
+        self._next_token += 1
         if self.offload_to_host and o_abs.is_cuda:
-            self._entries[layer_id] = _async_offload_o_lse(
-                o_abs, lse_abs, key=layer_id, pool=self._offload_pool
-            )
+            host_bufs, ev, dev = self._offload_pool.async_offload(layer_id, (o_abs, lse_abs))
+            self._by_token[token] = (host_bufs[0], host_bufs[1], ev, dev)
         else:
-            self._entries[layer_id] = (o_abs.detach(), lse_abs.detach(), None, o_abs.device)
+            self._by_token[token] = (o_abs.detach(), lse_abs.detach(), None, o_abs.device)
+        self._layer_queues.setdefault(layer_id, deque()).append(token)
+        return token
 
-    def has(self, layer_id: int) -> bool:
-        return layer_id in self._entries
+    def has(self, layer_id: int, *, token: int | None = None) -> bool:
+        if token is not None:
+            return token in self._by_token
+        q = self._layer_queues.get(layer_id)
+        return bool(q)
 
-    def get(self, layer_id: int, *, consume: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
-        o_buf, lse_buf, ev, dev = self._entries.pop(layer_id) if consume else self._entries[layer_id]
+    def get(
+        self,
+        layer_id: int,
+        *,
+        consume: bool = True,
+        token: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if token is not None:
+            entry = self._by_token.pop(token) if consume else self._by_token[token]
+            if consume:
+                q = self._layer_queues.get(layer_id)
+                if q is not None:
+                    with contextlib.suppress(ValueError):
+                        q.remove(token)
+                    if not q:
+                        self._layer_queues.pop(layer_id, None)
+        else:
+            q = self._layer_queues[layer_id]
+            tok = q.popleft() if consume else q[0]
+            if consume and not q:
+                self._layer_queues.pop(layer_id, None)
+            entry = self._by_token.pop(tok) if consume else self._by_token[tok]
+
+        o_buf, lse_buf, ev, dev = entry
         if ev is not None:
-            return _async_restore_o_lse(o_buf, lse_buf, ev, dev)
+            o_gpu, lse_gpu = PinnedHostOffloadPool.async_restore((o_buf, lse_buf), ev, dev, release=consume)
+            return o_gpu, lse_gpu
         return o_buf, lse_buf
 
     def clear(self) -> None:
-        self._entries.clear()
+        self._layer_queues.clear()
+        self._by_token.clear()
+        self._offload_pool.clear_pool()
 
     def __enter__(self):
         self.clear()
@@ -1510,9 +1503,10 @@ class MLAPrimalCacheTape:
 class MoETopKReplayTape:
     """
     Compact discrete routing control tape (`8 * uint8 = 8 B/tok/layer` for `E <= 256, k = 8`),
-    backed by :class:`DeterministicControlTape`.
+    backed by :class:`DeterministicControlTape` with canonical `(score, -index)` tie-breaking
+    and per-layer FIFO microbatch queueing.
 
-    Records primal `topk_idx` inside `torch.no_grad()` on the first pass for `layer_id` and
+    Records primal `topk_idx` inside `torch.no_grad()` on forward passes for `layer_id` and
     replays the exact same discrete expert routing on checkpoint recomputation (`use_reentrant=False`),
     eliminating `CheckpointError` shape mismatches and step discontinuities across 256-expert MoE layers.
     """
@@ -1522,30 +1516,38 @@ class MoETopKReplayTape:
             raise ValueError(f"num_experts={num_experts} must be in [1, 32767]")
         self.num_experts = num_experts
         self._tape = DeterministicControlTape()
-
-    @staticmethod
-    def _layer_key(layer_id: int) -> str:
-        return f"moe_L{layer_id}"
+        self._layer_queues: dict[int, deque[str]] = {}
+        self._seq_id: int = 0
 
     def record_or_replay(self, layer_id: int, router_logits: torch.Tensor, top_k: int) -> torch.Tensor:
         """Return exact primal `int64` `topk_idx` `[..., top_k]` with zero autograd side-effects."""
-        key = self._layer_key(layer_id)
         with torch.no_grad():
-            if self._tape.has_key(key):
-                return self._tape.replay_int_tensor(key, device=router_logits.device, dtype=torch.int64)
-            _, idx = torch.topk(router_logits.detach(), k=top_k, dim=-1, sorted=True)
+            q = self._layer_queues.get(layer_id)
+            if _current_graph_task_id() >= 0 and q:
+                key = q.popleft()
+                if not q:
+                    self._layer_queues.pop(layer_id, None)
+                out = self._tape.replay_int_tensor(key, device=router_logits.device, dtype=torch.int64)
+                self._tape.pop_key(key)
+                return out
+            _, idx = _canonical_topk_by_index(router_logits.detach(), top_k, sorted_by_index=False)
+            key = f"moe_L{layer_id}_#{self._seq_id}"
+            self._seq_id += 1
             self._tape.store_int_tensor(key, idx, max_value=self.num_experts - 1, kind="indices")
+            self._layer_queues.setdefault(layer_id, deque()).append(key)
             return idx
 
     def is_replaying(self, layer_id: int) -> bool:
-        """Return True iff `layer_id` has already recorded its primal pass (i.e. now in recompute)."""
-        return self._tape.has_key(self._layer_key(layer_id))
+        """Return True iff we are inside backward recompute with a recorded primal pass for `layer_id`."""
+        return _current_graph_task_id() >= 0 and bool(self._layer_queues.get(layer_id))
 
     def nbytes(self) -> int:
         return self._tape.total_bytes()
 
     def clear(self) -> None:
         self._tape.clear()
+        self._layer_queues.clear()
+        self._seq_id = 0
 
     def __enter__(self):
         self.clear()
@@ -1557,16 +1559,20 @@ class MoETopKReplayTape:
 
 class AsymmetricMLAFn(torch.autograd.Function):
     """
-    Zero-Overhead `KL = 0` Asymmetric Multi-Head Latent Attention `torch.autograd.Function`.
+    Zero-Cache, BOS-Sink-Safe `KL = 0` Asymmetric Multi-Head Latent Attention `torch.autograd.Function`.
 
     - **Primal Forward:** Executes fleet-invariant absorbed MLA (`mla_absorbed_forward`) once,
-      producing `(O_abs, LSE_abs)` bit-identical to H100/B200 paged decode (`KL = 0.0`).
-      When `cache_tape` already holds `(O_abs, LSE_abs)` for `layer_id` (checkpoint recompute),
-      reuses them with **0 attention FLOPs** while keeping the identical 8-tensor `saved_tensors`
-      signature required by `torch.utils.checkpoint(..., use_reentrant=False)`.
-    - **Backward:** Uncompresses `K_nope, V` via 2 unconstrained cuBLAS GEMMs and executes
-      unconstrained cuDNN / FlashAttention / Memory-Efficient SDPA backward directly seeded by
-      `(O_abs, LSE_abs)` with **ZERO second attention forward pass**.
+      producing `O_abs` bit-identical to H100/B200 paged decode (`KL = 0.0`) while storing
+      **0 bytes of `(O, LSE)` cache** (only the 6 inputs are saved via `save_for_backward`).
+    - **Checkpointed Recompute (`torch.utils.checkpoint`):** When re-entered inside `.backward()`
+      with `cache_tape=None`, executes uncompressed cuBLAS decompression + native
+      `F.scaled_dot_product_attention` once and hands its autograd graph directly to `backward`
+      so `backward` executes only the 2F SDPA adjoint (`1F absorbed + 1F uncomp + 2F uncomp = 4F`,
+      `0 MiB` `(O, LSE)` cache).
+    - **Backward:** Differentiates native uncompressed `F.scaled_dot_product_attention` so
+      `(O_unc, LSE_unc, V_unc)` are strictly consistent inside cuDNN/FlashAttention backward,
+      preserving exact `V_{j*} - O_unc -> 0` cancellation on saturated BOS-sink and induction
+      heads at all logit gaps and temperatures.
     """
 
     @staticmethod
@@ -1586,80 +1592,101 @@ class AsymmetricMLAFn(torch.autograd.Function):
         cache_tape: MLAPrimalCacheTape | None = None,
         layer_id: int = 0,
     ) -> torch.Tensor:
+        del offload_o_lse  # Zero-cache default stores 0 bytes of (O, LSE); kept for API compatibility.
         d_nope = q_nope.shape[-1]
         d_rope = q_rope.shape[-1]
         scale = (1.0 / math.sqrt(d_nope + d_rope)) if sm_scale is None else float(sm_scale)
 
-        if cache_tape is not None and cache_tape.has(layer_id):
-            o_abs, lse_abs = cache_tape.get(layer_id)
+        gtid = _current_graph_task_id()
+        any_req_grad = any(t.requires_grad for t in (q_nope, q_rope, c_kv, k_rope, w_uk, w_uv))
+        in_recompute = gtid >= 0 and any_req_grad
+
+        if in_recompute and cache_tape is not None and cache_tape.has(layer_id):
+            out, _ = cache_tape.get(layer_id)
+        elif in_recompute and cache_tape is None:
+            # Inside `torch.utils.checkpoint` recompute: run 1F uncompressed SDPA once and hand its
+            # consistent `(O_unc, Q_full, K_full, V_bhsd)` graph directly to `backward` (2F only).
+            graph = _build_uncompressed_sdpa_graph(
+                q_nope,
+                q_rope,
+                c_kv,
+                k_rope,
+                w_uk,
+                w_uv,
+                sm_scale=scale,
+                is_causal=is_causal,
+                q_pos=q_pos,
+                bypass_saved_hooks=True,
+            )
+            recomp_cache, registered_gtids = _get_recomp_sdpa_state()
+            for stale_k in [k for k in recomp_cache if k[0] != gtid]:
+                recomp_cache.pop(stale_k, None)
+            recomp_key = _make_recomp_key(gtid, q_nope, q_rope, c_kv, k_rope, w_uk, w_uv, scale, is_causal)
+            recomp_cache.setdefault(recomp_key, deque()).append(graph)
+            if gtid not in registered_gtids:
+                registered_gtids.add(gtid)
+                with contextlib.suppress(Exception):
+                    torch.autograd.Variable._execution_engine.queue_callback(
+                        lambda g=gtid: _clear_recomp_sdpa_for_gtid(g)
+                    )
+            out = graph[0].detach().transpose(1, 2).contiguous()
         else:
-            o_abs, lse_abs = mla_absorbed_forward(
+            out, lse_abs = mla_absorbed_forward(
                 q_nope, q_rope, c_kv, k_rope, w_uk, w_uv,
                 q_pos=q_pos, sm_scale=scale, s_split=s_split, is_causal=is_causal,
             )
             if cache_tape is not None:
-                cache_tape.put(layer_id, o_abs, lse_abs)
+                cache_tape.put(layer_id, out, lse_abs)
 
         ctx.sm_scale = scale
         ctx.is_causal = is_causal
         ctx.q_pos = q_pos
-        ctx.offload_o_lse = offload_o_lse and o_abs.is_cuda
-
-        if ctx.offload_o_lse:
-            ctx._offload_payload = _async_offload_o_lse(o_abs, lse_abs, key=f"fn_L{layer_id}")
-            # Uniform 6-tensor signature when offload_o_lse=True (GPU O/LSE HBM freed immediately)
-            ctx.save_for_backward(q_nope, q_rope, c_kv, k_rope, w_uk, w_uv)
-        else:
-            ctx._offload_payload = None
-            # Uniform 8-tensor signature matching #173 contract
-            ctx.save_for_backward(q_nope, q_rope, c_kv, k_rope, w_uk, w_uv, o_abs, lse_abs)
-
-        return o_abs
+        # Uniform 6-tensor signature with 0 bytes of (O, LSE) cache!
+        ctx.save_for_backward(q_nope, q_rope, c_kv, k_rope, w_uk, w_uv)
+        return out
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
-        if ctx.offload_o_lse:
-            q_nope, q_rope, c_kv, k_rope, w_uk, w_uv = ctx.saved_tensors
-            o_cpu, lse_cpu, ev, dev = ctx._offload_payload
-            ctx._offload_payload = None
-            o_abs, lse_abs = _async_restore_o_lse(o_cpu, lse_cpu, ev, dev)
-        else:
-            q_nope, q_rope, c_kv, k_rope, w_uk, w_uv, o_abs, lse_abs = ctx.saved_tensors
+        q_nope, q_rope, c_kv, k_rope, w_uk, w_uv = ctx.saved_tensors
 
         B, _S_q, H, d_nope = q_nope.shape
         S_kv = c_kv.shape[1]
         d_c = c_kv.shape[2]
-        d_rope = q_rope.shape[3]
         d_v = w_uv.shape[1]
-
-        # 1. Uncompress K_nope and V via two unconstrained cuBLAS GEMMs (speed-of-light!),
-        # transposing views before `torch.cat` so `q_full` and `k_full` materialize once in `[B, H, S, d_qk]`.
-        c_kv_2d = c_kv.reshape(B * S_kv, d_c)
-        w_uk_2d = w_uk.reshape(H * d_nope, d_c)
-        w_uv_2d = w_uv.reshape(H * d_v, d_c)
-
-        k_nope = torch.matmul(c_kv_2d, w_uk_2d.t()).view(B, S_kv, H, d_nope)
-        v = torch.matmul(c_kv_2d, w_uv_2d.t()).view(B, S_kv, H, d_v)
-
-        q_full = torch.cat([q_nope.transpose(1, 2), q_rope.transpose(1, 2)], dim=-1)
-        k_full = torch.cat(
-            [k_nope.transpose(1, 2), k_rope.unsqueeze(1).expand(B, H, S_kv, d_rope)],
-            dim=-1,
-        )
-        v_bhsd = v.transpose(1, 2).contiguous()
-        del k_nope, v
-        o_bhsd = o_abs.transpose(1, 2).contiguous()
         do_bhsd = grad_out.transpose(1, 2).contiguous()
 
-        # 2. Unconstrained SDPA backward directly seeded by (O_abs, LSE_abs) — ZERO second forward pass!
-        dq_bhsd, dk_bhsd, dv_bhsd = _sdpa_backward_from_cached_o_lse(
-            do_bhsd, q_full, k_full, v_bhsd, o_bhsd, lse_abs,
-            sm_scale=ctx.sm_scale,
-            is_causal=ctx.is_causal,
-            q_pos=ctx.q_pos,
+        gtid = _current_graph_task_id()
+        recomp_cache, _ = _get_recomp_sdpa_state()
+        recomp_key = _make_recomp_key(
+            gtid, q_nope, q_rope, c_kv, k_rope, w_uk, w_uv, ctx.sm_scale, ctx.is_causal
         )
+        q_recomp = recomp_cache.get(recomp_key)
+        if q_recomp:
+            recomp: _RecompGraph | None = q_recomp.popleft()
+            if not q_recomp:
+                recomp_cache.pop(recomp_key, None)
+        else:
+            recomp = None
 
-        # 3. Chain-rule projections back to (q_nope, q_rope, c_kv, k_rope, w_uk, w_uv)
+        if recomp is None:
+            recomp = _build_uncompressed_sdpa_graph(
+                q_nope,
+                q_rope,
+                c_kv,
+                k_rope,
+                w_uk,
+                w_uv,
+                sm_scale=ctx.sm_scale,
+                is_causal=ctx.is_causal,
+                q_pos=ctx.q_pos,
+            )
+        o_unc, q_full, k_full, v_bhsd = recomp
+        with torch.enable_grad():
+            dq_bhsd, dk_bhsd, dv_bhsd = torch.autograd.grad(o_unc, (q_full, k_full, v_bhsd), do_bhsd)
+        # Drop uncompressed Q/K/V/O/dO buffers (~3.07 GiB at 16K DeepSeek-V3) before chain-rule GEMMs
+        del recomp, o_unc, q_full, k_full, v_bhsd, do_bhsd
+
+        # Chain-rule projections back to (q_nope, q_rope, c_kv, k_rope, w_uk, w_uv) via unconstrained cuBLAS
         dq = dq_bhsd.transpose(1, 2)
         dk = dk_bhsd.transpose(1, 2)
         dv = dv_bhsd.transpose(1, 2)
@@ -1667,6 +1694,9 @@ class AsymmetricMLAFn(torch.autograd.Function):
         grad_q_nope = dq[..., :d_nope].contiguous() if ctx.needs_input_grad[0] else None
         grad_q_rope = dq[..., d_nope:].contiguous() if ctx.needs_input_grad[1] else None
 
+        c_kv_2d = c_kv.reshape(B * S_kv, d_c)
+        w_uk_2d = w_uk.reshape(H * d_nope, d_c)
+        w_uv_2d = w_uv.reshape(H * d_v, d_c)
         dk_nope_2d = dk[..., :d_nope].reshape(B * S_kv, H * d_nope)
         dv_2d = dv.reshape(B * S_kv, H * d_v)
 
@@ -1714,10 +1744,12 @@ def asymmetric_mla_attention(
     layer_id: int = 0,
 ) -> torch.Tensor:
     """
-    Functional entry point for Zero-Overhead `KL = 0` Asymmetric MLA.
+    Functional entry point for Zero-Cache, BOS-Sink-Safe `KL = 0` Asymmetric MLA.
 
-    Uses fleet-invariant absorbed forward (`AsymmetricMLAFn`) with cached `(O_abs, LSE_abs)`
-    uncompressed speed-of-light SDPA backward (0 second attention forward pass).
+    Uses fleet-invariant absorbed forward (`mla_absorbed_forward`, `KL = 0.0`, 0 bytes of
+    `(O, LSE)` cache) paired with native uncompressed `F.scaled_dot_product_attention`
+    differentiation in backward for exact `V_{j*} - O_unc -> 0` cancellation at all
+    attention temperatures and BOS-sink logit gaps.
     """
     if not torch.is_grad_enabled() or not any(
         t.requires_grad for t in (q_nope, q_rope, c_kv, k_rope, w_uk, w_uv)

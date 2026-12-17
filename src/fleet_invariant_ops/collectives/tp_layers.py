@@ -30,6 +30,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .._prim_rn import HAS_TRITON, _next_pow2
+from .._runtime_cache import cublas_linear_backward
 from ..gemm import HAS_HOST_TMA, _get_dev_meta, _is_stream_capturing
 from .canonical_allreduce import (
     CANONICAL_BK,
@@ -430,7 +431,7 @@ def _dtype_out_mode(dtype: torch.dtype) -> int:
     return 0
 
 
-def tp_slab_butterfly_linear(
+def _tp_slab_butterfly_linear_nograd(
     a: torch.Tensor,
     w_nk: torch.Tensor,
     n_local_slabs: int,
@@ -438,14 +439,6 @@ def tp_slab_butterfly_linear(
     bias: torch.Tensor | None = None,
     block_k: int = CANONICAL_BK,
 ) -> torch.Tensor:
-    """
-    Compute `n_local_slabs` canonical K-slabs of `a @ w_nk.t()` and fold via the
-    depth-`log2(n_local_slabs)` IEEE `.rn` binary butterfly tree into `out_dtype`.
-
-    On CUDA, executes in 1 launch (Host-TMA persistent butterfly for `M >= 64`, or
-    `n_local_slabs == 1` LDG) or 1 2D slab launch + 1 L2 butterfly fold (`M < 64`,
-    `n_local_slabs > 1`), with zero input slicing copies.
-    """
     M, K_shard = a.shape
     N, K2 = w_nk.shape
     assert K_shard == K2, f"Shape mismatch: a={a.shape}, w_nk={w_nk.shape}"
@@ -455,15 +448,7 @@ def tp_slab_butterfly_linear(
     if M == 0 or N == 0:
         return torch.empty((M, N), device=a.device, dtype=out_dtype)
 
-    can_gpu_fast = (
-        HAS_TRITON
-        and a.is_cuda
-        and a.dtype in (torch.bfloat16, torch.float16, torch.float32)
-        and not (
-            torch.is_grad_enabled()
-            and (a.requires_grad or w_nk.requires_grad or (bias is not None and bias.requires_grad))
-        )
-    )
+    can_gpu_fast = HAS_TRITON and a.is_cuda and a.dtype in (torch.bfloat16, torch.float16, torch.float32)
     if can_gpu_fast:
         fio_ops = _try_get_cuda_ops()
         if fio_ops is not None and not _is_stream_capturing():
@@ -593,9 +578,82 @@ def tp_slab_butterfly_linear(
         )
         return canonical_butterfly_fold_slabs(ws, out_dtype=out_dtype, bias=bias)
 
-    # Deterministic CPU / autograd fallback
+    # Deterministic CPU reference fallback
     slabs = _exact_slab_matmul_fp32(a, w_nk, n_local_slabs=n_local_slabs, block_k=block_k)
     return canonical_butterfly_fold_slabs(slabs, out_dtype=out_dtype, bias=bias)
+
+
+class _TPSlabButterflyLinearFn(torch.autograd.Function):
+    """Asymmetric autograd wrapper: fast Triton/reference butterfly primal + unconstrained cuBLAS backward."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        a: torch.Tensor,
+        w_nk: torch.Tensor,
+        bias: torch.Tensor | None,
+        n_local_slabs: int,
+        out_dtype: torch.dtype,
+        block_k: int,
+    ) -> torch.Tensor:
+        with torch.no_grad():
+            out = _tp_slab_butterfly_linear_nograd(
+                a,
+                w_nk,
+                n_local_slabs=n_local_slabs,
+                out_dtype=out_dtype,
+                bias=bias,
+                block_k=block_k,
+            )
+        ctx.bias_dtype = bias.dtype if bias is not None else None
+        ctx.save_for_backward(a, w_nk)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        a, w_nk = ctx.saved_tensors
+        grad_a, grad_w, grad_bias = cublas_linear_backward(
+            grad_out,
+            a,
+            w_nk,
+            needs_x=ctx.needs_input_grad[0],
+            needs_w=ctx.needs_input_grad[1],
+            needs_bias=ctx.needs_input_grad[2],
+            bias_dtype=ctx.bias_dtype,
+        )
+        return grad_a, grad_w, grad_bias, None, None, None
+
+
+def tp_slab_butterfly_linear(
+    a: torch.Tensor,
+    w_nk: torch.Tensor,
+    n_local_slabs: int,
+    out_dtype: torch.dtype | None = None,
+    bias: torch.Tensor | None = None,
+    block_k: int = CANONICAL_BK,
+) -> torch.Tensor:
+    """
+    Compute `n_local_slabs` canonical K-slabs of `a @ w_nk.t()` and fold via the
+    depth-`log2(n_local_slabs)` IEEE `.rn` binary butterfly tree into `out_dtype`.
+
+    On CUDA, executes in 1 launch (Host-TMA persistent butterfly for `M >= 64`, or
+    `n_local_slabs == 1` LDG) or 1 2D slab launch + 1 L2 butterfly fold (`M < 64`,
+    `n_local_slabs > 1`), with zero input slicing copies. When gradients are enabled,
+    differentiates via unconstrained cuBLAS `torch.matmul` without Python-loop fallback.
+    """
+    eff_out = a.dtype if out_dtype is None else out_dtype
+    if torch.is_grad_enabled() and (
+        a.requires_grad or w_nk.requires_grad or (bias is not None and bias.requires_grad)
+    ):
+        return _TPSlabButterflyLinearFn.apply(a, w_nk, bias, n_local_slabs, eff_out, block_k)
+    return _tp_slab_butterfly_linear_nograd(
+        a,
+        w_nk,
+        n_local_slabs=n_local_slabs,
+        out_dtype=eff_out,
+        bias=bias,
+        block_k=block_k,
+    )
 
 
 def _tp_slab_bfly_gemm(
@@ -608,8 +666,9 @@ def _tp_slab_bfly_gemm(
 ) -> torch.Tensor:
     """
     Dispatch TP-invariant butterfly GEMMs to the Hopper/Blackwell Strahler CUDA
-    extension when available (0-ULP bitwise parity with ``tp_slab_butterfly_linear``),
-    keeping ``tp_slab_butterfly_linear`` itself on the explicit Triton/reference path.
+    extension when available (0-ULP bitwise parity with ``tp_slab_butterfly_linear``,
+    with fast custom cuBLAS autograd backward), keeping ``tp_slab_butterfly_linear``
+    itself on the explicit Triton/reference path.
     """
     eff_out = a.dtype if out_dtype is None else out_dtype
     if (
@@ -620,10 +679,6 @@ def _tp_slab_bfly_gemm(
         and (bias is None or (bias.is_cuda and bias.dtype == torch.bfloat16))
         and block_k == CANONICAL_BK
         and n_local_slabs in (1, 2, 4, 8, 16)
-        and not (
-            torch.is_grad_enabled()
-            and (a.requires_grad or w_nk.requires_grad or (bias is not None and bias.requires_grad))
-        )
     ):
         from ..strahler_gemm import load_strahler_extension, strahler_butterfly_linear
 
@@ -640,7 +695,7 @@ def _tp_slab_bfly_gemm(
         a,
         w_nk,
         n_local_slabs=n_local_slabs,
-        out_dtype=out_dtype,
+        out_dtype=eff_out,
         bias=bias,
         block_k=block_k,
     )
@@ -739,6 +794,85 @@ class CanonicalRMSNorm(nn.Module):
         return (x_f32 * inv_rms * w_f32).to(x.dtype)
 
 
+class _CopyToModelParallelRegionFn(torch.autograd.Function):
+    """Megatron-style `f`: identity forward, unconstrained `dist.all_reduce` backward across TP ranks."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, group: dist.ProcessGroup | None) -> torch.Tensor:
+        ctx.group = group
+        return x
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        grad_in = grad_out.clone()
+        dist.all_reduce(grad_in, op=dist.ReduceOp.SUM, group=ctx.group)
+        return grad_in, None
+
+
+class _ReduceFromModelParallelRegionFn(torch.autograd.Function):
+    """Megatron-style `g`: canonical butterfly AllReduce forward, identity backward across TP ranks."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        partial_f32: torch.Tensor,
+        oneshot: NVLinkOneShotButterfly | None,
+        group: dist.ProcessGroup | None,
+        algo: Literal["auto", "recursive_doubling", "rabenseifner", "allgather_bfly"],
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        del ctx
+        with torch.no_grad():
+            if oneshot is not None:
+                return oneshot.allreduce(partial_f32, out_dtype=out_dtype)
+            return canonical_nvlink_butterfly_allreduce_fp32(partial_f32, group=group, algo=algo).to(out_dtype)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        del ctx
+        return grad_out.to(torch.float32), None, None, None, None
+
+
+class _RowParallelLinearFn(torch.autograd.Function):
+    """
+    Asymmetric autograd for `RowParallelLinear`:
+      - Forward runs bit-exact Strahler/Triton butterfly local partial + canonical butterfly
+        AllReduce (`KL = 0` primal across `TP in {1, 2, 4, 8, 16}`).
+      - Backward computes `dX_shard = dY @ W_r`, `dW_r = dY^T @ X_shard`, and `dBias = sum(dY)`
+        via unconstrained cuBLAS `torch.matmul` (the exact adjoint of `AllReduce(sum)` is identity).
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        x_shard: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None,
+        module: RowParallelLinear,
+        skip_allreduce: bool,
+    ) -> torch.Tensor:
+        with torch.no_grad():
+            partial_f32 = module.forward_local_partial_fp32(x_shard)
+            out = module.reduce_partial(partial_f32, out_dtype=x_shard.dtype, skip_allreduce=skip_allreduce)
+        ctx.bias_dtype = bias.dtype if bias is not None else None
+        ctx.save_for_backward(x_shard, weight)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x_shard, weight = ctx.saved_tensors
+        grad_x, grad_w, grad_bias = cublas_linear_backward(
+            grad_out,
+            x_shard,
+            weight,
+            needs_x=ctx.needs_input_grad[0],
+            needs_w=ctx.needs_input_grad[1],
+            needs_bias=ctx.needs_input_grad[2],
+            bias_dtype=ctx.bias_dtype,
+        )
+        return grad_x, grad_w, grad_bias, None, None
+
+
 class ColumnParallelLinear(nn.Module):
     """
     Column-Parallel Linear layer (``Y_r = X @ W_r^T``).
@@ -755,6 +889,7 @@ class ColumnParallelLinear(nn.Module):
         rank: int = 0,
         bias: bool = False,
         block_k: int = CANONICAL_BK,
+        group: dist.ProcessGroup | None = None,
         dtype: torch.dtype = torch.float32,
     ) -> None:
         super().__init__()
@@ -765,6 +900,7 @@ class ColumnParallelLinear(nn.Module):
         self.rank = rank
         self.out_features_per_partition = out_features // tp_size
         self.block_k = block_k
+        self.group = group
         self.weight = nn.Parameter(torch.empty((self.out_features_per_partition, in_features), dtype=dtype))
         self.bias = (
             nn.Parameter(torch.zeros((self.out_features_per_partition,), dtype=dtype)) if bias else None
@@ -785,6 +921,14 @@ class ColumnParallelLinear(nn.Module):
             self.bias.copy_(full_bias[lo:hi])
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            self.tp_size > 1
+            and torch.is_grad_enabled()
+            and x.requires_grad
+            and dist.is_available()
+            and dist.is_initialized()
+        ):
+            x = _CopyToModelParallelRegionFn.apply(x, self.group)
         orig_shape = x.shape
         x2 = x.contiguous().view(-1, self.in_features)
         out = _tp_slab_bfly_gemm(
@@ -884,6 +1028,14 @@ class RowParallelLinear(nn.Module):
         """Complete inter-rank butterfly AllReduce (if ``tp_size > 1``) + optional bias + cast."""
         if skip_allreduce or self.tp_size == 1:
             out_f32 = partial_f32
+        elif torch.is_grad_enabled() and partial_f32.requires_grad:
+            target_dt = out_dtype if self.bias is None else torch.float32
+            reduced = _ReduceFromModelParallelRegionFn.apply(
+                partial_f32, self.oneshot, self.group, self.collective_algo, target_dt
+            )
+            if self.bias is None:
+                return reduced
+            out_f32 = reduced
         elif self.oneshot is not None:
             if self.bias is None:
                 return self.oneshot.allreduce(partial_f32, out_dtype=out_dtype)
@@ -913,6 +1065,12 @@ class RowParallelLinear(nn.Module):
                 block_k=self.block_k,
             )
             return out.view(*orig_shape[:-1], self.out_features)
+        if torch.is_grad_enabled() and (
+            x_shard.requires_grad
+            or self.weight.requires_grad
+            or (self.bias is not None and self.bias.requires_grad)
+        ):
+            return _RowParallelLinearFn.apply(x_shard, self.weight, self.bias, self, skip_allreduce)
         partial_f32 = self.forward_local_partial_fp32(x_shard)
         return self.reduce_partial(partial_f32, out_dtype=x_shard.dtype, skip_allreduce=skip_allreduce)
 
@@ -956,12 +1114,12 @@ class CanonicalTPTransformerBlock(nn.Module):
         self.gqa_ratio = self.n_heads_local // self.n_kv_heads_local
 
         self.norm1 = CanonicalRMSNorm(dim, eps=eps, dtype=dtype)
-        self.wq = ColumnParallelLinear(dim, dim, tp_size=tp_size, rank=rank, block_k=block_k, dtype=dtype)
+        self.wq = ColumnParallelLinear(dim, dim, tp_size=tp_size, rank=rank, block_k=block_k, group=group, dtype=dtype)
         self.wk = ColumnParallelLinear(
-            dim, n_kv_heads * self.head_dim, tp_size=tp_size, rank=rank, block_k=block_k, dtype=dtype
+            dim, n_kv_heads * self.head_dim, tp_size=tp_size, rank=rank, block_k=block_k, group=group, dtype=dtype
         )
         self.wv = ColumnParallelLinear(
-            dim, n_kv_heads * self.head_dim, tp_size=tp_size, rank=rank, block_k=block_k, dtype=dtype
+            dim, n_kv_heads * self.head_dim, tp_size=tp_size, rank=rank, block_k=block_k, group=group, dtype=dtype
         )
         self.wo = RowParallelLinear(
             dim,
@@ -976,8 +1134,12 @@ class CanonicalTPTransformerBlock(nn.Module):
         )
 
         self.norm2 = CanonicalRMSNorm(dim, eps=eps, dtype=dtype)
-        self.wgate = ColumnParallelLinear(dim, ffn_dim, tp_size=tp_size, rank=rank, block_k=block_k, dtype=dtype)
-        self.wup = ColumnParallelLinear(dim, ffn_dim, tp_size=tp_size, rank=rank, block_k=block_k, dtype=dtype)
+        self.wgate = ColumnParallelLinear(
+            dim, ffn_dim, tp_size=tp_size, rank=rank, block_k=block_k, group=group, dtype=dtype
+        )
+        self.wup = ColumnParallelLinear(
+            dim, ffn_dim, tp_size=tp_size, rank=rank, block_k=block_k, group=group, dtype=dtype
+        )
         self.wdown = RowParallelLinear(
             ffn_dim,
             dim,

@@ -128,3 +128,122 @@ def test_e2e_swapab_f2_repair_eliminates_row_sum_flips() -> None:
         assert res["unrepaired_flip_pct"] > min_pct
         assert res["repaired_flips"] == 0
         assert res["repaired_flip_pct"] == 0.0
+
+
+@pytest.mark.parametrize("n_local_slabs", [1, 4, 16])
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float32])
+def test_e2e_strahler_autograd_forward_parity_and_cublas_backward(
+    n_local_slabs: int, out_dtype: torch.dtype
+) -> None:
+    """
+    Verify `strahler_butterfly_linear`, `strahler_butterfly_mm`, `RowParallelLinear`, and
+    `ColumnParallelLinear` preserve 0-ULP primal parity under `requires_grad=True` while
+    differentiating via a single custom `autograd.Function` saving only `(a, b)` (`2` tensors,
+    independent of `n_local_slabs`, never unrolling `O(n_local_slabs)` Python-loop graphs).
+    """
+    from fleet_invariant_ops.collectives import ColumnParallelLinear, RowParallelLinear
+    from tests._helpers import cosine_sim as _cosine
+
+    dev = get_test_device()
+    M, K, N = 12, 256, 48
+    gen = torch.Generator(device="cpu").manual_seed(20261217 + n_local_slabs)
+    a_base = (torch.randn((M, K), generator=gen) * 0.5).to(torch.bfloat16).to(dev)
+    w_base = (torch.randn((N, K), generator=gen) * (K**-0.5)).to(torch.bfloat16).to(dev)
+    b_base = (torch.randn((N,), generator=gen) * 0.1).to(torch.bfloat16).to(dev)
+    g_out = torch.randn((M, N), generator=gen).to(out_dtype).to(dev)
+
+    # Exact FP64 oracle
+    a64 = a_base.double().detach().requires_grad_(True)
+    w64 = w_base.double().detach().requires_grad_(True)
+    b64 = b_base.double().detach().requires_grad_(True)
+    y64 = a64 @ w64.t() + b64
+    (y64 * g_out.double()).sum().backward()
+
+    # 1. strahler_butterfly_linear autograd (exact 2 saved tensors regardless of n_local_slabs!)
+    with torch.no_grad():
+        ref_lin = strahler_butterfly_linear(a_base, w_base, n_local_slabs=n_local_slabs, out_dtype=out_dtype, bias=b_base)
+
+    a_g = a_base.clone().requires_grad_(True)
+    w_g = w_base.clone().requires_grad_(True)
+    b_g = b_base.clone().requires_grad_(True)
+    saved_lin_count = 0
+
+    def _count_saved_lin(t: torch.Tensor) -> torch.Tensor:
+        nonlocal saved_lin_count
+        saved_lin_count += 1
+        return t
+
+    with torch.autograd.graph.saved_tensors_hooks(_count_saved_lin, lambda t: t):
+        y_lin = strahler_butterfly_linear(a_g, w_g, n_local_slabs=n_local_slabs, out_dtype=out_dtype, bias=b_g)
+    assert saved_lin_count == 2, f"Expected 2 saved tensors (no O(S) loop unroll), got {saved_lin_count}"
+    assert _bit_equal(y_lin.detach(), ref_lin)
+    (y_lin.float() * g_out.float()).sum().backward()
+
+    assert a_g.grad is not None and w_g.grad is not None and b_g.grad is not None
+    assert _cosine(a_g.grad, a64.grad) > 0.9999
+    assert _cosine(w_g.grad, w64.grad) > 0.9999
+    assert _cosine(b_g.grad, b64.grad) > 0.9999
+
+    # 2. strahler_butterfly_mm autograd
+    a_m = a_base.clone().requires_grad_(True)
+    bkn_m = w_base.t().contiguous().clone().requires_grad_(True)
+    bias_m = b_base.clone().requires_grad_(True)
+    y_mm = strahler_butterfly_mm(a_m, bkn_m, n_local_slabs=n_local_slabs, out_dtype=out_dtype, bias=bias_m)
+    assert _bit_equal(y_mm.detach(), ref_lin)
+    (y_mm.float() * g_out.float()).sum().backward()
+    assert a_m.grad is not None and bkn_m.grad is not None and bias_m.grad is not None
+    assert _cosine(a_m.grad, a64.grad) > 0.9999
+    assert _cosine(bkn_m.grad, w64.grad.t()) > 0.9999
+    assert _cosine(bias_m.grad, b64.grad) > 0.9999
+
+    # 3. RowParallelLinear (TP=1 and TP=4 skip_allreduce=True) & ColumnParallelLinear autograd
+    if out_dtype == torch.bfloat16:
+        row_tp1 = RowParallelLinear(
+            K, N, tp_size=1, rank=0, n_slabs_global=n_local_slabs, bias=True, dtype=torch.bfloat16
+        ).to(dev)
+        with torch.no_grad():
+            row_tp1.load_from_full_weight(w_base, b_base)
+            ref_row = row_tp1(a_base)
+        x_r = a_base.clone().requires_grad_(True)
+        saved_row_count = 0
+
+        def _count_saved_row(t: torch.Tensor) -> torch.Tensor:
+            nonlocal saved_row_count
+            saved_row_count += 1
+            return t
+
+        with torch.autograd.graph.saved_tensors_hooks(_count_saved_row, lambda t: t):
+            y_r = row_tp1(x_r)
+        assert saved_row_count == 2
+        assert _bit_equal(y_r.detach(), ref_row)
+        (y_r.float() * g_out.float()).sum().backward()
+        assert x_r.grad is not None and row_tp1.weight.grad is not None and row_tp1.bias is not None and row_tp1.bias.grad is not None
+        assert _cosine(x_r.grad, a64.grad) > 0.9999
+        assert _cosine(row_tp1.weight.grad, w64.grad) > 0.9999
+        assert _cosine(row_tp1.bias.grad, b64.grad) > 0.9999
+
+        if n_local_slabs >= 4:
+            row_tp4 = RowParallelLinear(
+                K, N, tp_size=4, rank=1, n_slabs_global=n_local_slabs, bias=True, dtype=torch.bfloat16
+            ).to(dev)
+            with torch.no_grad():
+                row_tp4.load_from_full_weight(w_base, b_base)
+            k_sh = K // 4
+            x_sh = a_base[:, k_sh : 2 * k_sh].contiguous().clone().requires_grad_(True)
+            with torch.no_grad():
+                ref_sh = row_tp4(x_sh.detach(), skip_allreduce=True)
+            y_sh = row_tp4(x_sh, skip_allreduce=True)
+            assert _bit_equal(y_sh.detach(), ref_sh)
+            (y_sh.float() * g_out.float()).sum().backward()
+            assert _cosine(x_sh.grad, a64.grad[:, k_sh : 2 * k_sh]) > 0.9999
+            assert _cosine(row_tp4.weight.grad, w64.grad[:, k_sh : 2 * k_sh]) > 0.9999
+
+        col = ColumnParallelLinear(K, N, tp_size=2, rank=0, bias=True, dtype=torch.bfloat16).to(dev)
+        with torch.no_grad():
+            col.load_from_full_weight(w_base, b_base)
+        x_c = a_base.clone().requires_grad_(True)
+        y_c = col(x_c)
+        g_half = g_out[:, : N // 2]
+        (y_c.float() * g_half.float()).sum().backward()
+        assert x_c.grad is not None and col.weight.grad is not None
+        assert _cosine(col.weight.grad, w64.grad[: N // 2]) > 0.9999

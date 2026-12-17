@@ -17,6 +17,7 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RESULTS_DIR = REPO_ROOT / "benchmarks" / "results"
+ASSETS_DIR = REPO_ROOT / "assets"
 OUT_DIR = Path(__file__).resolve().parent / "out"
 SVG_DIR = OUT_DIR / "svg"
 HTML_DIR = OUT_DIR / "html"
@@ -892,6 +893,995 @@ def generate_rlvr_figure(rl_data: dict) -> None:
     write_plotly_html(HTML_DIR / "fig5_rlvr_300steps.html", "300-Step Cross-Fleet RLVR", "rlvr_plot", traces, layout)
 
 
+# ---------------------------------------------------------------------------
+# 4. Part 2 Visual Suite (Stock Non-Det vs. Naive KL = 0 vs. Ours)
+# ---------------------------------------------------------------------------
+
+def write_dual_svg(svg_name: str, asset_name: str, lines: list[str]) -> None:
+    """Write embedded-Newsreader SVG to both `benchmarks/figures/out/svg/` and `assets/`."""
+    rendered = embed("\n".join(lines))
+    (SVG_DIR / svg_name).write_text(rendered, encoding="utf-8")
+    (ASSETS_DIR / asset_name).write_text(rendered, encoding="utf-8")
+
+
+def legend_2x2_svg(x0: float, pw: float, y0: float, entries: list[tuple[str, str, bool]]) -> str:
+    """Two-row centered legend block matching the v1 RLVR / GEMM visual style."""
+    out = []
+    col_w = pw / 2.0
+    for i, (mark, label, bold) in enumerate(entries):
+        lx = x0 + (i % 2) * col_w
+        ly = y0 + (i // 2) * 22
+        weight = ' font-weight="bold"' if bold else ""
+        out.append(
+            f'<g transform="translate({lx:.1f} {ly:.1f})">{mark}'
+            f'<text x="32" y="4.5" font-size="13" fill="{C_INK}" font-family="{FONT}"{weight}>{label}</text></g>'
+        )
+    return "\n".join(out)
+
+
+def generate_part2_strahler_tp_figure(strahler: dict, tbik_cmp: dict) -> None:
+    """2x2 H100 | B200 throughput curves across batch sizes for 16-slab TP GEMMs."""
+    batches = [int(b) for b in strahler["batches"]]
+    xtick_bs = [b for b in [1, 4, 16, 64, 256, 1024, 4096] if b in batches]
+    blocks = [
+        ("qwen3_8b_o_proj_4096x4096", "Attention O-Proj · 4,096 × 4,096"),
+        ("qwen3_8b_down_proj_12288x4096", "MLP Down-Proj · 12,288 × 4,096"),
+    ]
+
+    def extract_panel(chip: str, shape: str) -> tuple[list[dict[str, float | None]], str]:
+        arms = strahler[chip]["shapes"][shape]["arms"]
+        tbik_key = "tbik_cuda_hopper" if "tbik_cuda_hopper" in arms else "tbik_triton"
+        rows: list[dict[str, float | None]] = []
+        for b in batches:
+            bk = str(b)
+            rows.append({
+                "B": float(b),
+                "cublas": arms["stock_cublas"]["by_batch"][bk]["cold_tflops"],
+                "naive_kl0": arms["old_tp_butterfly_16slab"]["by_batch"][bk]["cold_tflops"],
+                "tbik": arms[tbik_key]["by_batch"][bk]["cold_tflops"],
+                "ours": arms["strahler_tp_16slab"]["by_batch"][bk]["cold_tflops"],
+            })
+        if chip == "h100":
+            cb_flips = arms["stock_cublas"]["total_flips_vs_B4096"]
+            nv_flips = arms["old_tp_butterfly_16slab"]["total_flips_vs_B4096"]
+            tb_flips = arms[tbik_key]["total_flips_vs_B4096"]
+            ou_flips = arms["strahler_tp_16slab"]["total_flips_vs_B4096"]
+            sub = (
+                f'batch flips: <tspan fill="{C_CROSS if cb_flips else C_MUTED}">cuBLAS {cb_flips:,}</tspan>'
+                f' · <tspan fill="{C_MUTED}">naive KL=0 {nv_flips}</tspan>'
+                f' · <tspan fill="{C_MUTED}">TBIK {tb_flips}</tspan>'
+                f' · <tspan fill="{C_MUTED}">ours {ou_flips}</tspan>'
+            )
+        else:
+            cc = strahler["cross_chip_h100_vs_b200_parity"][shape]
+            tb_cc = tbik_cmp["cross_chip_h100_vs_b200_parity"][shape]["tbik_h100_cuda_vs_b200_triton"]
+            cb_mis = len(cc["stock_cublas"]["mismatched_batches"])
+            tb_mis = len(tb_cc["mismatched_batches"])
+            ou_mis = len(cc["strahler_tp_16slab"]["mismatched_batches"])
+            n_b = len(batches)
+            sub = (
+                f'H100 ≠ B200 batches: <tspan fill="{C_CROSS if cb_mis else C_MUTED}">cuBLAS {cb_mis}/{n_b}</tspan>'
+                f' · <tspan fill="{C_CROSS if tb_mis else C_MUTED}">TBIK {tb_mis}/{n_b}</tspan>'
+                f' · <tspan fill="{C_MUTED}">ours {ou_mis}/{n_b}</tspan>'
+            )
+        return rows, sub
+
+    def panel_svg(rows: list[dict[str, float | None]], title: str, subtitle: str,
+                  x0: float, y0: float, pw: float, ph: float) -> str:
+        xmin, xmax = math.log2(batches[0]), math.log2(batches[-1])
+        vmax = max(max(float(r["cublas"]), float(r["ours"]), float(r["tbik"]), float(r["naive_kl0"])) for r in rows)
+        ymax, yticks = nice_ceil(vmax)
+
+        def sx(b: float) -> float:
+            return x0 + (math.log2(b) - xmin) / max(xmax - xmin, 1.0) * pw
+
+        def sy(v: float) -> float:
+            return y0 + ph - (v / ymax) * ph
+
+        parts = [
+            f'<text x="{x0 + pw/2:.1f}" y="{y0 - 38}" font-size="18" fill="{C_INK}" text-anchor="middle" font-family="{FONT}">{title}</text>',
+            f'<text x="{x0 + pw/2:.1f}" y="{y0 - 18}" font-size="12.5" fill="{C_MUTED}" text-anchor="middle" font-family="{FONT}" font-style="italic">{subtitle}</text>',
+        ]
+        for yt in yticks:
+            yy = sy(yt)
+            parts.append(f'<line x1="{x0}" y1="{yy:.1f}" x2="{x0+pw}" y2="{yy:.1f}" stroke="{C_AXIS if yt == 0 else C_GRID}" stroke-width="1"/>')
+            parts.append(f'<text x="{x0 - 10}" y="{yy + 4.5:.1f}" font-size="12" fill="{C_MUTED}" text-anchor="end" font-family="{FONT}">{yt:,}</text>')
+        parts.append(f'<text x="{x0 - 52}" y="{y0 + ph/2:.1f}" font-size="13" fill="{C_MUTED}" text-anchor="middle" font-family="{FONT}" font-style="italic" transform="rotate(-90 {x0-52} {y0+ph/2:.1f})">TFLOP/s</text>')
+
+        for b in xtick_bs:
+            xx = sx(b)
+            parts.append(f'<line x1="{xx:.1f}" y1="{y0+ph}" x2="{xx:.1f}" y2="{y0+ph+5}" stroke="#b8b8b8" stroke-width="1"/>')
+            parts.append(f'<text x="{xx:.1f}" y="{y0+ph+21}" font-size="12" fill="{C_MUTED}" text-anchor="middle" font-family="{FONT}">{b}</text>')
+        parts.append(f'<text x="{x0 + pw/2:.1f}" y="{y0+ph+44}" font-size="13" fill="{C_MUTED}" text-anchor="middle" font-family="{FONT}" font-style="italic">Batch size</text>')
+
+        def poly(key: str) -> str:
+            return " ".join(f"{sx(float(r['B'])):.1f},{sy(float(r[key])):.1f}" for r in rows)
+
+        band = poly("ours") + " " + " ".join(f"{sx(float(r['B'])):.1f},{sy(float(r['naive_kl0'])):.1f}" for r in reversed(rows))
+        parts.append(f'<polygon points="{band}" fill="{C_OURS}" fill-opacity="0.08" stroke="none"/>')
+
+        parts.append(f'<polyline points="{poly("cublas")}" fill="none" stroke="{C_STOCK}" stroke-width="1.8" stroke-dasharray="5 4" stroke-linejoin="round"/>')
+        parts.append(f'<polyline points="{poly("tbik")}" fill="none" stroke="{C_TIS}" stroke-width="1.8" stroke-dasharray="2.5 2.5" stroke-linejoin="round"/>')
+        parts.append(f'<polyline points="{poly("naive_kl0")}" fill="none" stroke="{C_FIXED}" stroke-width="2.2" stroke-linejoin="round"/>')
+        parts.append(f'<polyline points="{poly("ours")}" fill="none" stroke="{C_OURS}" stroke-width="2.6" stroke-linejoin="round"/>')
+
+        for r in rows:
+            xx = sx(float(r["B"]))
+            parts.append(f'<circle cx="{xx:.1f}" cy="{sy(float(r["cublas"])):.1f}" r="2.8" fill="#fff" stroke="{C_STOCK}" stroke-width="1.4"/>')
+            parts.append(f'<circle cx="{xx:.1f}" cy="{sy(float(r["tbik"])):.1f}" r="2.7" fill="{C_TIS}"/>')
+            parts.append(f'<circle cx="{xx:.1f}" cy="{sy(float(r["naive_kl0"])):.1f}" r="3.1" fill="{C_FIXED}"/>')
+            parts.append(f'<circle cx="{xx:.1f}" cy="{sy(float(r["ours"])):.1f}" r="3.6" fill="{C_OURS}"/>')
+
+        last = rows[-1]
+        ex = sx(float(last["B"])) + 9
+        labels = spread_labels([
+            (sy(float(last["cublas"])), f'<tspan fill="{C_STOCK}">{float(last["cublas"]):,.0f}</tspan>'),
+            (sy(float(last["ours"])), f'<tspan fill="{C_OURS}" font-weight="bold">{float(last["ours"]):,.0f}</tspan>'),
+            (sy(float(last["tbik"])), f'<tspan fill="{C_TIS}">{float(last["tbik"]):,.0f}</tspan>'),
+            (sy(float(last["naive_kl0"])), f'<tspan fill="{C_FIXED}">{float(last["naive_kl0"]):,.0f}</tspan>'),
+        ], gap=14.0)
+        for y, s in labels:
+            parts.append(f'<text x="{ex:.1f}" y="{y+4:.1f}" font-size="11.5" font-family="{FONT}">{s}</text>')
+        return "\n".join(parts)
+
+    W, H = 1100, 920
+    legend_entries = [
+        (f'<line x1="0" y1="0" x2="25" y2="0" stroke="{C_STOCK}" stroke-width="2" stroke-dasharray="5 4"/>'
+         f'<circle cx="12.5" cy="0" r="2.8" fill="#fff" stroke="{C_STOCK}" stroke-width="1.4"/>',
+         "cuBLAS (stock, non-TP-invariant)", False),
+        (f'<line x1="0" y1="0" x2="25" y2="0" stroke="{C_OURS}" stroke-width="2.6"/>'
+         f'<circle cx="12.5" cy="0" r="3.5" fill="{C_OURS}"/>',
+         "Ours: Horton-Strahler 16-slab TP (TP 1..16, H100 = B200)", True),
+        (f'<line x1="0" y1="0" x2="25" y2="0" stroke="{C_FIXED}" stroke-width="2.2"/>'
+         f'<circle cx="12.5" cy="0" r="3.1" fill="{C_FIXED}"/>',
+         "Naive KL = 0 (Part 1 Triton 16-slab TP)", False),
+        (f'<line x1="0" y1="0" x2="25" y2="0" stroke="{C_TIS}" stroke-width="1.9" stroke-dasharray="2.5 2.5"/>'
+         f'<circle cx="12.5" cy="0" r="2.7" fill="{C_TIS}"/>',
+         "TBIK 16-slab (H100 CuTe BF16 fold / B200 Triton)", False),
+    ]
+    svg = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}">',
+        f'<rect width="{W}" height="{H}" fill="#fff"/>',
+        legend_2x2_svg(82, 956, 22, legend_entries),
+    ]
+    html_traces: list[dict] = []
+    for i, (shape, heading) in enumerate(blocks):
+        h_rows, h_sub = extract_panel("h100", shape)
+        b_rows, b_sub = extract_panel("b200", shape)
+        top = 80 + i * 422
+        if i:
+            svg.append(f'<line x1="40" y1="{top - 8}" x2="{W-40}" y2="{top - 8}" stroke="#e5e5e5" stroke-width="1"/>')
+        svg.append(f'<text x="40" y="{top + 22}" font-size="16" fill="{C_INK}" font-family="{FONT}">{heading}</text>')
+        svg.append(f'<line x1="550" y1="{top + 42}" x2="550" y2="{top + 394}" stroke="#ececec" stroke-width="1"/>')
+        svg.append(panel_svg(h_rows, "H100", h_sub, 82, top + 100, 362, 240))
+        svg.append(panel_svg(b_rows, "B200", b_sub, 632, top + 100, 362, 240))
+        if i == 1:
+            for idx, rows in enumerate((h_rows, b_rows)):
+                sfx = "" if idx == 0 else "2"
+                bs = [r["B"] for r in rows]
+                for key, name, col, dash, width in [
+                    ("cublas", "cuBLAS (stock)", C_STOCK, "dash", 2.0),
+                    ("ours", "Ours: Horton-Strahler 16-slab TP", C_OURS, "solid", 2.8),
+                    ("tbik", "TBIK 16-slab", C_TIS, "dot", 2.0),
+                    ("naive_kl0", "Naive KL = 0 (v1 Triton TP)", C_FIXED, "solid", 2.2),
+                ]:
+                    html_traces.append({
+                        "x": bs, "y": [r[key] for r in rows],
+                        "name": name, "legendgroup": key, "showlegend": idx == 0,
+                        "mode": "lines+markers", "line": {"color": col, "width": width, "dash": dash},
+                        "xaxis": f"x{sfx}", "yaxis": f"y{sfx}",
+                    })
+    svg.append("</svg>")
+    write_dual_svg("fig7_part2_strahler_tp.svg", "nondeterminism-fig-strahler-tp.svg", svg)
+
+    layout = {
+        "font": {"family": FONT, "color": C_INK},
+        "paper_bgcolor": "#fff", "plot_bgcolor": "#fff",
+        "legend": {"orientation": "h", "x": 0.5, "xanchor": "center", "y": 1.15},
+        "grid": {"rows": 1, "columns": 2, "pattern": "independent"},
+        "xaxis": {"title": "Batch size (12,288 × 4,096)", "type": "log", "gridcolor": C_GRID},
+        "yaxis": {"title": "H100 TFLOP/s", "gridcolor": C_GRID, "rangemode": "tozero"},
+        "xaxis2": {"title": "Batch size (12,288 × 4,096)", "type": "log", "gridcolor": C_GRID},
+        "yaxis2": {"title": "B200 TFLOP/s", "gridcolor": C_GRID, "rangemode": "tozero"},
+        "margin": {"t": 75, "b": 55, "l": 65, "r": 25},
+    }
+    write_plotly_html(HTML_DIR / "fig7_part2_strahler_tp.html", "Horton-Strahler 16-Slab TP GEMM", "strahler_plot", html_traces, layout)
+
+
+def generate_part2_mla_figure(mla: dict, mla_bos: dict) -> None:
+    """2x2 H100 | B200 MLA figure: 32K absorbed decode (top) + 1K..16K single-layer checkpointed step (bottom)."""
+    part_a = mla["part_a_deepseek_v3_mla"]
+
+    dec_bs = [1, 4, 8, 16]
+    pref_ss = [1024, 4096, 16384]
+
+    def decode_panel(chip: str, title: str, x0: float, y0: float, pw: float, ph: float) -> str:
+        d = part_a[chip]["decode"]
+        p16 = part_a[chip]["prefill"]["S_16384"]
+        rows = [d[f"B{b}_Skv32768"] for b in dec_bs]
+        yticks = [100, 200, 500, 1000, 2000, 5000, 15000]
+        lmin, lmax = math.log10(100.0), math.log10(20000.0)
+        xmin, xmax = math.log2(dec_bs[0]), math.log2(dec_bs[-1])
+
+        def sx(b: float) -> float:
+            return x0 + (math.log2(b) - xmin) / (xmax - xmin) * pw
+
+        def sy(us: float) -> float:
+            return y0 + ph - (math.log10(us) - lmin) / (lmax - lmin) * ph
+
+        max_sp = max(r["speedup_vs_unsplit"] for r in rows)
+        flip_pct = p16["uncomp_bf16_flip_pct_vs_absorbed"]
+        subtitle = (
+            f'vs absorbed flips: <tspan fill="{C_CROSS}">stock uncomp {flip_pct:.1f}%</tspan>'
+            f' · <tspan fill="{C_MUTED}">ours 0 (up to {max_sp:.1f}× vs unsplit)</tspan>'
+        )
+        parts = [
+            f'<text x="{x0 + pw/2:.1f}" y="{y0 - 38}" font-size="18" fill="{C_INK}" text-anchor="middle" font-family="{FONT}">{title}</text>',
+            f'<text x="{x0 + pw/2:.1f}" y="{y0 - 18}" font-size="12.5" fill="{C_MUTED}" text-anchor="middle" font-family="{FONT}" font-style="italic">{subtitle}</text>',
+        ]
+        for yt in yticks:
+            yy = sy(float(yt))
+            lbl = f"{yt//1000}k" if yt >= 5000 else f"{yt:,}"
+            parts.append(f'<line x1="{x0}" y1="{yy:.1f}" x2="{x0+pw}" y2="{yy:.1f}" stroke="{C_AXIS if yt == 100 else C_GRID}" stroke-width="1"/>')
+            parts.append(f'<text x="{x0 - 10}" y="{yy + 4.5:.1f}" font-size="12" fill="{C_MUTED}" text-anchor="end" font-family="{FONT}">{lbl}</text>')
+        parts.append(f'<text x="{x0 - 50}" y="{y0 + ph/2:.1f}" font-size="13" fill="{C_MUTED}" text-anchor="middle" font-family="{FONT}" font-style="italic" transform="rotate(-90 {x0-50} {y0+ph/2:.1f})">Decode latency (µs)</text>')
+
+        for b in dec_bs:
+            xx = sx(float(b))
+            parts.append(f'<line x1="{xx:.1f}" y1="{y0+ph}" x2="{xx:.1f}" y2="{y0+ph+5}" stroke="#b8b8b8" stroke-width="1"/>')
+            parts.append(f'<text x="{xx:.1f}" y="{y0+ph+21}" font-size="12" fill="{C_MUTED}" text-anchor="middle" font-family="{FONT}">{b}</text>')
+        parts.append(
+            f'<text x="{x0 + pw/2:.1f}" y="{y0+ph+44}" font-size="13" fill="{C_MUTED}" text-anchor="middle" font-family="{FONT}" font-style="italic">'
+            f'Batch size (S<tspan dy="3" font-size="9.5">kv</tspan><tspan dy="-3"> = 32,768)</tspan></text>'
+        )
+
+        def poly(key: str, subset: list[dict]) -> str:
+            return " ".join(f"{sx(float(r['B'])):.1f},{sy(float(r[key])):.1f}" for r in subset)
+
+        band = poly("unsplit_absorbed_us", rows) + " " + " ".join(
+            f"{sx(float(r['B'])):.1f},{sy(float(r['ours_split2048_us'])):.1f}" for r in reversed(rows)
+        )
+        parts.append(f'<polygon points="{band}" fill="{C_OURS}" fill-opacity="0.08" stroke="none"/>')
+
+        uncomp_rows = [r for r in rows if r["uncomp_decode_us"] is not None]
+        if uncomp_rows:
+            parts.append(f'<polyline points="{poly("uncomp_decode_us", uncomp_rows)}" fill="none" stroke="{C_STOCK}" stroke-width="1.8" stroke-dasharray="5 4" stroke-linejoin="round"/>')
+            parts.extend(
+                f'<circle cx="{sx(float(r["B"])):.1f}" cy="{sy(float(r["uncomp_decode_us"])):.1f}" r="2.8" fill="#fff" stroke="{C_STOCK}" stroke-width="1.4"/>'
+                for r in uncomp_rows
+            )
+            u_last = uncomp_rows[-1]
+            parts.append(
+                f'<text x="{sx(float(u_last["B"])) + 8:.1f}" y="{sy(float(u_last["uncomp_decode_us"])) + 4:.1f}" '
+                f'font-size="11" fill="{C_STOCK}" font-family="{FONT}">{float(u_last["uncomp_decode_us"]):,.0f} (uncomp B=4)</text>'
+            )
+
+        parts.append(f'<polyline points="{poly("unsplit_absorbed_us", rows)}" fill="none" stroke="{C_FIXED}" stroke-width="2.2" stroke-linejoin="round"/>')
+        parts.append(f'<polyline points="{poly("triton_split2048_us", rows)}" fill="none" stroke="{C_TIS}" stroke-width="1.8" stroke-dasharray="2.5 2.5" stroke-linejoin="round"/>')
+        parts.append(f'<polyline points="{poly("ours_split2048_us", rows)}" fill="none" stroke="{C_OURS}" stroke-width="2.6" stroke-linejoin="round"/>')
+
+        for r in rows:
+            xx = sx(float(r["B"]))
+            parts.append(f'<circle cx="{xx:.1f}" cy="{sy(float(r["unsplit_absorbed_us"])):.1f}" r="3.1" fill="{C_FIXED}"/>')
+            parts.append(f'<circle cx="{xx:.1f}" cy="{sy(float(r["triton_split2048_us"])):.1f}" r="2.7" fill="{C_TIS}"/>')
+            parts.append(f'<circle cx="{xx:.1f}" cy="{sy(float(r["ours_split2048_us"])):.1f}" r="3.6" fill="{C_OURS}"/>')
+
+        last = rows[-1]
+        ex = sx(float(last["B"])) + 9
+        labels = spread_labels([
+            (sy(float(last["unsplit_absorbed_us"])), f'<tspan fill="{C_FIXED}">{float(last["unsplit_absorbed_us"]):,.0f}</tspan>'),
+            (sy(float(last["triton_split2048_us"])), f'<tspan fill="{C_TIS}">{float(last["triton_split2048_us"]):,.0f}</tspan>'),
+            (sy(float(last["ours_split2048_us"])), f'<tspan fill="{C_OURS}" font-weight="bold">{float(last["ours_split2048_us"]):,.0f}</tspan>'),
+        ], gap=14.0)
+        for y, s in labels:
+            parts.append(f'<text x="{ex:.1f}" y="{y+4:.1f}" font-size="11.5" font-family="{FONT}">{s}</text>')
+        return "\n".join(parts)
+
+    def train_panel(chip: str, title: str, x0: float, y0: float, pw: float, ph: float) -> str:
+        pr = mla_bos[chip]["layer_benchmarks"]
+        rows = [pr[f"S_{s}"] for s in pref_ss]
+        yticks = [1, 3, 10, 30, 100, 300, 1000]
+        lmin, lmax = math.log10(0.8), math.log10(1350.0)
+        xmin, xmax = math.log2(pref_ss[0]), math.log2(pref_ss[-1])
+
+        def sx(s: float) -> float:
+            return x0 + (math.log2(s) - xmin) / (xmax - xmin) * pw
+
+        def sy(ms: float) -> float:
+            return y0 + ph - (math.log10(ms) - lmin) / (lmax - lmin) * ph
+
+        sp16 = rows[-1]["speedup_ours_4f_vs_sym_absorbed_4f"]
+        flip16 = rows[-1]["stock_uncomp_vs_absorbed_bf16_flip_pct"]
+        subtitle = (
+            f'16K layer flips: <tspan fill="{C_CROSS}">stock {flip16:.1f}%</tspan>'
+            f' · <tspan fill="{C_MUTED}">ours 0 ({sp16:.1f}× vs sym absorbed)</tspan>'
+        )
+
+        parts = [
+            f'<text x="{x0 + pw/2:.1f}" y="{y0 - 38}" font-size="18" fill="{C_INK}" text-anchor="middle" font-family="{FONT}">{title}</text>',
+            f'<text x="{x0 + pw/2:.1f}" y="{y0 - 18}" font-size="12.5" fill="{C_MUTED}" text-anchor="middle" font-family="{FONT}" font-style="italic">{subtitle}</text>',
+        ]
+        for yt in yticks:
+            yy = sy(float(yt))
+            parts.append(f'<line x1="{x0}" y1="{yy:.1f}" x2="{x0+pw}" y2="{yy:.1f}" stroke="{C_AXIS if yt == 1 else C_GRID}" stroke-width="1"/>')
+            parts.append(f'<text x="{x0 - 10}" y="{yy + 4.5:.1f}" font-size="12" fill="{C_MUTED}" text-anchor="end" font-family="{FONT}">{yt:,}</text>')
+        parts.append(f'<text x="{x0 - 50}" y="{y0 + ph/2:.1f}" font-size="13" fill="{C_MUTED}" text-anchor="middle" font-family="{FONT}" font-style="italic" transform="rotate(-90 {x0-50} {y0+ph/2:.1f})">Layer step (ms)</text>')
+
+        s_labels = {1024: "1K", 4096: "4K", 16384: "16K"}
+        for s in pref_ss:
+            xx = sx(float(s))
+            parts.append(f'<line x1="{xx:.1f}" y1="{y0+ph}" x2="{xx:.1f}" y2="{y0+ph+5}" stroke="#b8b8b8" stroke-width="1"/>')
+            parts.append(f'<text x="{xx:.1f}" y="{y0+ph+21}" font-size="12" fill="{C_MUTED}" text-anchor="middle" font-family="{FONT}">{s_labels[s]}</text>')
+        parts.append(f'<text x="{x0 + pw/2:.1f}" y="{y0+ph+44}" font-size="13" fill="{C_MUTED}" text-anchor="middle" font-family="{FONT}" font-style="italic">Sequence length</text>')
+
+        def poly(key: str) -> str:
+            return " ".join(f"{sx(float(r['S'])):.1f},{sy(float(r[key])):.1f}" for r in rows)
+
+        band = poly("sym_absorbed_ckpt_4f_ms") + " " + " ".join(
+            f"{sx(float(r['S'])):.1f},{sy(float(r['ours_zero_cache_ckpt_4f_ms'])):.1f}" for r in reversed(rows)
+        )
+        parts.append(f'<polygon points="{band}" fill="{C_OURS}" fill-opacity="0.08" stroke="none"/>')
+
+        parts.append(f'<polyline points="{poly("stock_uncomp_ckpt_5f_verl_ms")}" fill="none" stroke="{C_STOCK}" stroke-width="1.8" stroke-dasharray="5 4" stroke-linejoin="round"/>')
+        parts.append(f'<polyline points="{poly("sym_absorbed_ckpt_4f_ms")}" fill="none" stroke="{C_FIXED}" stroke-width="2.2" stroke-linejoin="round"/>')
+        parts.append(f'<polyline points="{poly("ours_zero_cache_ckpt_4f_ms")}" fill="none" stroke="{C_OURS}" stroke-width="2.6" stroke-linejoin="round"/>')
+
+        for r in rows:
+            xx = sx(float(r["S"]))
+            parts.append(f'<circle cx="{xx:.1f}" cy="{sy(float(r["stock_uncomp_ckpt_5f_verl_ms"])):.1f}" r="2.8" fill="#fff" stroke="{C_STOCK}" stroke-width="1.4"/>')
+            parts.append(f'<circle cx="{xx:.1f}" cy="{sy(float(r["sym_absorbed_ckpt_4f_ms"])):.1f}" r="3.1" fill="{C_FIXED}"/>')
+            parts.append(f'<circle cx="{xx:.1f}" cy="{sy(float(r["ours_zero_cache_ckpt_4f_ms"])):.1f}" r="3.6" fill="{C_OURS}"/>')
+
+        last = rows[-1]
+        ex = sx(float(last["S"])) + 9
+        labels = spread_labels([
+            (sy(float(last["sym_absorbed_ckpt_4f_ms"])), f'<tspan fill="{C_FIXED}">{float(last["sym_absorbed_ckpt_4f_ms"]):,.0f}</tspan>'),
+            (sy(float(last["ours_zero_cache_ckpt_4f_ms"])), f'<tspan fill="{C_OURS}" font-weight="bold">{float(last["ours_zero_cache_ckpt_4f_ms"]):,.0f}</tspan>'),
+            (sy(float(last["stock_uncomp_ckpt_5f_verl_ms"])), f'<tspan fill="{C_STOCK}">{float(last["stock_uncomp_ckpt_5f_verl_ms"]):,.0f}</tspan>'),
+        ], gap=14.0)
+        for y, s in labels:
+            parts.append(f'<text x="{ex:.1f}" y="{y+4:.1f}" font-size="11.5" font-family="{FONT}">{s}</text>')
+        return "\n".join(parts)
+
+    W, H = 1100, 920
+    legend_entries = [
+        (f'<line x1="0" y1="0" x2="25" y2="0" stroke="{C_STOCK}" stroke-width="2" stroke-dasharray="5 4"/>'
+         f'<circle cx="12.5" cy="0" r="2.8" fill="#fff" stroke="{C_STOCK}" stroke-width="1.4"/>',
+         "Stock uncompressed MLA (52–62% flips vs absorbed)", False),
+        (f'<line x1="0" y1="0" x2="25" y2="0" stroke="{C_OURS}" stroke-width="2.6"/>'
+         f'<circle cx="12.5" cy="0" r="3.5" fill="{C_OURS}"/>',
+         "Ours: CUDA Split-KV decode + Zero-cache asymmetric step (KL = 0)", True),
+        (f'<line x1="0" y1="0" x2="25" y2="0" stroke="{C_FIXED}" stroke-width="2.2"/>'
+         f'<circle cx="12.5" cy="0" r="3.1" fill="{C_FIXED}"/>',
+         "Naive KL = 0 (unsplit decode / symmetric absorbed step)", False),
+        (f'<line x1="0" y1="0" x2="25" y2="0" stroke="{C_TIS}" stroke-width="1.9" stroke-dasharray="2.5 2.5"/>'
+         f'<circle cx="12.5" cy="0" r="2.7" fill="{C_TIS}"/>',
+         "Triton Split-KV absorbed decode (KL = 0)", False),
+    ]
+    svg = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}">',
+        f'<rect width="{W}" height="{H}" fill="#fff"/>',
+        legend_2x2_svg(82, 956, 22, legend_entries),
+        f'<text x="40" y="102" font-size="16" fill="{C_INK}" font-family="{FONT}">Absorbed Decode · DeepSeek-V3 MLA</text>',
+        '<line x1="550" y1="122" x2="550" y2="474" stroke="#ececec" stroke-width="1"/>',
+        decode_panel("h100", "H100", 82, 180, 352, 240),
+        decode_panel("b200", "B200", 632, 180, 352, 240),
+        f'<line x1="40" y1="494" x2="{W-40}" y2="494" stroke="#e5e5e5" stroke-width="1"/>',
+        f'<text x="40" y="524" font-size="16" fill="{C_INK}" font-family="{FONT}">Single-Layer Checkpointed Training Step · DeepSeek-V3 MLA</text>',
+        '<line x1="550" y1="544" x2="550" y2="896" stroke="#ececec" stroke-width="1"/>',
+        train_panel("h100", "H100", 82, 602, 352, 240),
+        train_panel("b200", "B200", 632, 602, 352, 240),
+        "</svg>",
+    ]
+    write_dual_svg("fig8_part2_mla.svg", "nondeterminism-fig-mla.svg", svg)
+
+    traces = []
+    for idx, chip in enumerate(("h100", "b200")):
+        sfx = "" if idx == 0 else "2"
+        rows = [mla_bos[chip]["layer_benchmarks"][f"S_{s}"] for s in pref_ss]
+        for key, name, col, dash, width in [
+            ("stock_uncomp_ckpt_5f_verl_ms", "Stock uncompressed step (52–62% flips)", C_STOCK, "dash", 2.0),
+            ("sym_absorbed_ckpt_4f_ms", "Naive KL = 0 (symmetric absorbed step)", C_FIXED, "solid", 2.2),
+            ("ours_zero_cache_ckpt_4f_ms", "Ours: Zero-cache asymmetric CUDA step (KL = 0)", C_OURS, "solid", 2.8),
+        ]:
+            traces.append({
+                "x": pref_ss, "y": [r[key] for r in rows],
+                "name": name, "legendgroup": key, "showlegend": idx == 0,
+                "mode": "lines+markers", "line": {"color": col, "width": width, "dash": dash},
+                "xaxis": f"x{sfx}", "yaxis": f"y{sfx}",
+            })
+    layout = {
+        "font": {"family": FONT, "color": C_INK},
+        "paper_bgcolor": "#fff", "plot_bgcolor": "#fff",
+        "legend": {"orientation": "h", "x": 0.5, "xanchor": "center", "y": 1.15},
+        "grid": {"rows": 1, "columns": 2, "pattern": "independent"},
+        "xaxis": {"title": "Sequence length", "type": "log", "gridcolor": C_GRID},
+        "yaxis": {"title": "H100 layer step (ms)", "type": "log", "gridcolor": C_GRID},
+        "xaxis2": {"title": "Sequence length", "type": "log", "gridcolor": C_GRID},
+        "yaxis2": {"title": "B200 layer step (ms)", "type": "log", "gridcolor": C_GRID},
+        "margin": {"t": 75, "b": 55, "l": 65, "r": 25},
+    }
+    write_plotly_html(HTML_DIR / "fig8_part2_mla.html", "DeepSeek-V3 MLA Training & Decode", "mla_plot", traces, layout)
+
+
+def _render_dual_hbar_band(
+    svg: list[str],
+    traces: list[dict],
+    arms: list[tuple],
+    panels: list[tuple[str, dict, float, float, float, list[int]]],
+    *,
+    y0: float,
+    row_h: float,
+    bar_h: float,
+    x_lbl: float = 246.0,
+    val_fmt: str = "{:,.0f}",
+    xtick_k: bool = False,
+    axis_start: int = 1,
+    trace_prefix: str = "",
+    hdr_dy: float = 18.0,
+    hdr_fs: float = 16.5,
+    lbl_fs: float = 12.8,
+    sub_fs: float = 10.6,
+    val_fs: float = 11.3,
+    badge_fs: float = 10.5,
+    val_dy: float = 16.5,
+    xlab_dy: float = 40.0,
+    xlab_fs: float = 12.2,
+) -> None:
+    """Render one shared-label dual-chip (H100 | B200) horizontal bar band into `svg` and `traces`."""
+    ph = len(arms) * row_h - (row_h - bar_h)
+    for i, (main_lbl, sub_lbl, _get, _fill, _stroke, _dash, is_bold, _badge) in enumerate(arms):
+        ry = y0 + i * row_h
+        weight = ' font-weight="bold"' if is_bold else ""
+        svg.append(
+            f'<text x="{x_lbl}" y="{ry + 10.8:.1f}" font-size="{lbl_fs}" fill="{C_INK}" '
+            f'text-anchor="end" font-family="{FONT}"{weight}>{main_lbl}</text>'
+        )
+        svg.append(
+            f'<text x="{x_lbl}" y="{ry + 25.0:.1f}" font-size="{sub_fs}" fill="{C_MUTED}" '
+            f'text-anchor="end" font-family="{FONT}" font-style="italic">{sub_lbl}</text>'
+        )
+
+    for p_idx, (title, tr, x0, pw, xmax, xticks) in enumerate(panels):
+        svg.append(
+            f'<text x="{x0 + pw/2:.1f}" y="{y0 - hdr_dy:.1f}" font-size="{hdr_fs}" fill="{C_INK}" '
+            f'text-anchor="middle" font-family="{FONT}">{title}</text>'
+        )
+        for xt in xticks:
+            xx = x0 + (xt / xmax) * pw
+            svg.append(
+                f'<line x1="{xx:.1f}" y1="{y0 - 6:.1f}" x2="{xx:.1f}" y2="{y0 + ph + 4:.1f}" '
+                f'stroke="{C_AXIS if xt == 0 else C_GRID}" stroke-width="1"/>'
+            )
+            lbl = ("0" if xt == 0 else f"{xt//1000}k") if xtick_k else str(xt)
+            svg.append(
+                f'<text x="{xx:.1f}" y="{y0 + ph + 20.5:.1f}" font-size="11.5" fill="{C_MUTED}" '
+                f'text-anchor="middle" font-family="{FONT}">{lbl}</text>'
+            )
+        svg.append(
+            f'<text x="{x0 + pw/2:.1f}" y="{y0 + ph + xlab_dy:.1f}" font-size="{xlab_fs}" fill="{C_MUTED}" '
+            f'text-anchor="middle" font-family="{FONT}" font-style="italic">Step latency (ms)</text>'
+        )
+
+        y_names, x_vals, bar_cols = [], [], []
+        for i, (main_lbl, _sub, getter, fill, stroke, dash, is_bold, badge_fn) in enumerate(arms):
+            ry = y0 + i * row_h
+            val = float(getter(tr) if callable(getter) else tr[getter])
+            bw = (val / xmax) * pw
+            svg.append(
+                f'<rect x="{x0:.1f}" y="{ry:.1f}" width="{bw:.1f}" height="{bar_h:.1f}" rx="2.5" '
+                f'fill="{fill}" stroke="{stroke}" stroke-width="1.5"{dash}/>'
+            )
+            badge_txt, badge_col = badge_fn(tr)
+            weight = ' font-weight="bold"' if is_bold else ""
+            val_col = C_OURS if is_bold else C_INK
+            svg.append(
+                f'<text x="{x0 + bw + 7:.1f}" y="{ry + val_dy:.1f}" font-size="{val_fs}" font-family="{FONT}">'
+                f'<tspan fill="{val_col}"{weight}>{val_fmt.format(val)} ms</tspan>'
+                f' <tspan fill="{badge_col}" font-size="{badge_fs}">· {badge_txt}</tspan></text>'
+            )
+            y_names.append(main_lbl)
+            x_vals.append(val)
+            bar_cols.append(C_STOCK if fill in ("#f3f3f3", "#ebebeb") else fill)
+
+        axis_idx = axis_start + p_idx
+        sfx = "" if axis_idx == 1 else str(axis_idx)
+        t_name = f"{trace_prefix} ({title})" if trace_prefix else title
+        traces.append({
+            "type": "bar", "orientation": "h",
+            "y": list(reversed(y_names)), "x": list(reversed(x_vals)),
+            "marker": {"color": list(reversed(bar_cols))},
+            "name": t_name, "showlegend": False,
+            "xaxis": f"x{sfx}", "yaxis": f"y{sfx}",
+        })
+
+
+def generate_part2_swa_figure(swa: dict) -> None:
+    """Shared-label dual-chip horizontal bar chart for 32K 36-layer SWA chunked training."""
+    h_tr = swa["h100"]["training_32k_bakeoff"]
+    b_tr = swa["b200"]["training_32k_bakeoff"]
+    cfg = h_tr["config"]
+
+    arms = [
+        (
+            "Stock unchunked 32K",
+            "non-deterministic · full 32K HBM",
+            lambda tr: tr["ideal_monolithic_4f"]["stock_cublas_linear_triton_swa_step_ms"],
+            "#f3f3f3", C_STOCK, ' stroke-dasharray="4 3"', False,
+            lambda _tr: ("KL &gt; 0", C_MUTED),
+        ),
+        (
+            "Naive chunked replay (R = W)",
+            "+22% halo tokens · breaks causal cone",
+            lambda tr: tr["naive_bounded_replay_R1024"]["step_ms"],
+            "#f7b8b4", C_CROSS, "", False,
+            lambda tr: (f'{tr["naive_bounded_replay_R1024"]["fwd_u16_flip_pct"]:.1f}% flips', C_CROSS),
+        ),
+        (
+            "Naive KL = 0 frustum (L × W)",
+            f'+{h_tr["full_frustum_replay_LxW"]["replay_token_overhead_pct"]:.0f}% replayed tokens · 0 flips',
+            lambda tr: tr["full_frustum_replay_LxW"]["step_ms"],
+            "#f1c97d", C_FIXED, "", False,
+            lambda _tr: ("0 flips", C_FIXED),
+        ),
+        (
+            "Ours: Two-Sweep (det. bwd + offload)",
+            "det. fwd &amp; bwd · PCIe5 offload (+1–2% vs HBM)",
+            lambda tr: tr["ours_twosweep_cpu_offload"]["step_ms"],
+            "#cfe0a0", C_OURS, "", False,
+            lambda tr: (f'{tr["ours_twosweep_cpu_offload"]["speedup_vs_frustum_replay"]:.2f}× vs frustum', C_OURS),
+        ),
+        (
+            "Ours: Two-Sweep (cuBLAS bwd)",
+            "KL = 0 det. fwd + cuBLAS bwd · vLLM parity",
+            lambda tr: tr["ours_twosweep_asymmetric_sol"]["step_ms"],
+            C_OURS, C_OURS, "", True,
+            lambda tr: (f'{tr["ours_twosweep_asymmetric_sol"]["speedup_vs_full_bi_frustum_replay"]:.2f}× (0 flips)', C_OURS),
+        ),
+    ]
+
+    W, H = 1100, 445
+    svg = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}">',
+        f'<rect width="{W}" height="{H}" fill="#fff"/>',
+        f'<text x="{W/2}" y="28" font-size="16.5" fill="{C_INK}" text-anchor="middle" font-family="{FONT}">'
+        f'32K Long-Context Sliding-Window Training Step ({cfg["L"]} Layers, W = {cfg["W"]:,}, {cfg["num_chunks"]} × {cfg["C"]//1024}K Chunks)</text>',
+        f'<text x="{W/2}" y="49" font-size="13" fill="{C_MUTED}" text-anchor="middle" font-family="{FONT}" font-style="italic">'
+        f'Step latency in ms (lower is faster) · Markov-blanket boundary KV cuts eliminate the L × W token-replay cone</text>',
+        '<line x1="670" y1="68" x2="670" y2="424" stroke="#ececec" stroke-width="1"/>',
+    ]
+    panels = [
+        ("H100", h_tr, 262.0, 275.0, 5200.0, [0, 1000, 2000, 3000, 4000, 5000]),
+        ("B200", b_tr, 692.0, 256.0, 4000.0, [0, 1000, 2000, 3000, 4000]),
+    ]
+    traces: list[dict] = []
+    _render_dual_hbar_band(
+        svg, traces, arms, panels,
+        y0=108.0, row_h=56.0, bar_h=26.0, xtick_k=True,
+        hdr_dy=20.0, hdr_fs=17.0, lbl_fs=13.0, sub_fs=10.8, val_fs=11.5, badge_fs=10.8, val_dy=17.5, xlab_dy=42.0, xlab_fs=12.5,
+    )
+    svg.append("</svg>")
+    write_dual_svg("fig9_part2_swa_32k.svg", "nondeterminism-fig-swa.svg", svg)
+
+    layout = {
+        "font": {"family": FONT, "color": C_INK},
+        "paper_bgcolor": "#fff", "plot_bgcolor": "#fff",
+        "grid": {"rows": 1, "columns": 2, "pattern": "independent"},
+        "xaxis": {"title": "H100 Step Latency (ms)", "gridcolor": C_GRID},
+        "yaxis": {"automargin": True},
+        "xaxis2": {"title": "B200 Step Latency (ms)", "gridcolor": C_GRID},
+        "yaxis2": {"showticklabels": False},
+        "margin": {"t": 50, "b": 55, "l": 230, "r": 25},
+    }
+    write_plotly_html(HTML_DIR / "fig9_part2_swa_32k.html", "32K SWA Two-Sweep Training", "swa_plot", traces, layout)
+
+
+def generate_part2_csa2_figure(csa2: dict) -> None:
+    """Two-band shared-label dual-chip horizontal bar chart for DeepSeek-V4.1-Flash CSA2 training."""
+    h_blk = csa2["h100"]["v41_flash_full_dim_block"]["S4096"]
+    b_blk = csa2["b200"]["v41_flash_full_dim_block"]["S4096"]
+    h_40l = csa2["h100"]["rl_training_40l_scaled"]
+    b_40l = csa2["b200"]["rl_training_40l_scaled"]
+
+    W, H = 1100, 690
+    row_h, bar_h = 52.0, 24.0
+
+    svg = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}">',
+        f'<rect width="{W}" height="{H}" fill="#fff"/>',
+        f'<text x="{W/2}" y="28" font-size="16.5" fill="{C_INK}" text-anchor="middle" font-family="{FONT}">'
+        f'DeepSeek-V4.1-Flash CSA2 Checkpointed Training Step (Shared-KV MQA, 890 B/tok FP4/MXFP4 + 8-Layer Tape)</text>',
+        f'<text x="{W/2}" y="48" font-size="12.8" fill="{C_MUTED}" text-anchor="middle" font-family="{FONT}" font-style="italic">'
+        f'Step latency in ms (lower is faster) · Shared-KV MQA eliminates MLA’s 3× forward dot-product tax</text>',
+    ]
+
+    bands = [
+        (
+            "Full-Dimension V4.1-Flash Block · 4K Context (d = 5,120, 64 Heads, 512-dim Shared KV, K = 512)",
+            76.0,
+            122.0,
+            "{:.1f}",
+            [
+                ("Stock single-pass ckpt", "non-deterministic · KL &gt; 0", "stock_fused_ckpt_4f_ms", "#f3f3f3", C_STOCK, ' stroke-dasharray="4 3"', False,
+                 lambda _d: ("KL &gt; 0", C_MUTED)),
+                ("Stock veRL (+ old_log_probs)", "extra scoring forward · KL &gt; 0", "stock_fused_verl_5f_ms", "#ebebeb", C_STOCK, ' stroke-dasharray="4 3"', False,
+                 lambda _d: ("KL &gt; 0", C_MUTED)),
+                ("Naive KL = 0 (symmetric)", "deterministic fwd &amp; bwd · 0 flips", "symmetric_bi_ckpt_4f_ms", "#f1c97d", C_FIXED, "", False,
+                 lambda _d: ("0 flips", C_FIXED)),
+                ("Ours: Asymmetric taped CSA2", "KL = 0 · 8-layer tape · H100 = B200", "asymmetric_taped_ckpt_4f_ms", C_OURS, C_OURS, "", True,
+                 lambda d: (f'{abs(d["asym_4f_delta_vs_stock_verl_5f_pct"]):.1f}% faster vs veRL (0 flips)', C_OURS)),
+            ],
+            [
+                ("H100", h_blk, 262.0, 244.0, 105.0, [0, 25, 50, 75, 100]),
+                ("B200", b_blk, 694.0, 236.0, 75.0, [0, 25, 50, 75]),
+            ],
+        ),
+        (
+            "Scaled 40-Layer V4.1-Flash Topology · CED RL Step (d = 1,024, 16 Heads, K = 128 · 2,048 Prompt + 128 Rollout, keep = 128)",
+            396.0,
+            442.0,
+            "{:,.0f}",
+            [
+                ("Stock single-pass ckpt", "recomputes indexer in bwd · 100% fleet flips", "stock_fused_ckpt_4f_ms", "#f3f3f3", C_STOCK, ' stroke-dasharray="4 3"', False,
+                 lambda _d: ("100% fleet flips", C_CROSS)),
+                ("Stock veRL (+ old_log_probs)", "extra scoring forward · 100% fleet flips", "stock_fused_verl_5f_ms", "#ebebeb", C_STOCK, ' stroke-dasharray="4 3"', False,
+                 lambda _d: ("100% fleet flips", C_CROSS)),
+                ("Naive KL = 0 (symmetric)", "deterministic fwd &amp; bwd · 0 flips", "symmetric_bi_ckpt_4f_ms", "#f1c97d", C_FIXED, "", False,
+                 lambda _d: ("0 flips", C_FIXED)),
+                ("Ours: Asymmetric taped CSA2", "replays taped Top-K + t_cut · KL = 0", "asymmetric_taped_ckpt_4f_ms", C_OURS, C_OURS, "", True,
+                 lambda d: (f'{abs(d["asym_overhead_vs_stock_4f_pct"]):.1f}% faster vs stock ({d["asym_4f_speedup_vs_stock_verl_5f"]:.2f}× vs veRL)', C_OURS)),
+            ],
+            [
+                ("H100", h_40l, 262.0, 244.0, 400.0, [0, 100, 200, 300, 400]),
+                ("B200", b_40l, 694.0, 236.0, 300.0, [0, 100, 200, 300]),
+            ],
+        ),
+    ]
+
+    traces: list[dict] = []
+    for b_idx, (b_title, y_hdr, y0, fmt, arms, panels) in enumerate(bands):
+        ph = len(arms) * row_h - (row_h - bar_h)
+        if b_idx == 1:
+            svg.append(f'<line x1="40" y1="{y_hdr - 22:.1f}" x2="{W - 40}" y2="{y_hdr - 22:.1f}" stroke="#e5e5e5" stroke-width="1"/>')
+        svg.append(f'<text x="40" y="{y_hdr:.1f}" font-size="14.5" fill="{C_INK}" font-family="{FONT}">{b_title}</text>')
+        svg.append(f'<line x1="674" y1="{y0 - 28:.1f}" x2="674" y2="{y0 + ph + 40:.1f}" stroke="#ececec" stroke-width="1"/>')
+        _render_dual_hbar_band(
+            svg, traces, arms, panels,
+            y0=y0, row_h=row_h, bar_h=bar_h, val_fmt=fmt,
+            axis_start=b_idx * 2 + 1, trace_prefix=b_title.split("·")[0].strip(), hdr_dy=16.0,
+        )
+
+    svg.append("</svg>")
+    write_dual_svg("fig11_part2_csa2.svg", "nondeterminism-fig-csa2.svg", svg)
+
+    layout = {
+        "font": {"family": FONT, "color": C_INK},
+        "paper_bgcolor": "#fff", "plot_bgcolor": "#fff",
+        "grid": {"rows": 2, "columns": 2, "pattern": "independent"},
+        "xaxis": {"title": "H100 4K Block (ms)", "gridcolor": C_GRID},
+        "yaxis": {"automargin": True},
+        "xaxis2": {"title": "B200 4K Block (ms)", "gridcolor": C_GRID},
+        "yaxis2": {"showticklabels": False},
+        "xaxis3": {"title": "H100 40L CED RL (ms)", "gridcolor": C_GRID},
+        "yaxis3": {"automargin": True},
+        "xaxis4": {"title": "B200 40L CED RL (ms)", "gridcolor": C_GRID},
+        "yaxis4": {"showticklabels": False},
+        "margin": {"t": 50, "b": 55, "l": 230, "r": 25},
+    }
+    write_plotly_html(HTML_DIR / "fig11_part2_csa2.html", "DeepSeek-V4.1-Flash CSA2 Training", "csa2_plot", traces, layout)
+
+
+def generate_part2_hybrid_and_parity_figure(
+    gen: dict, strahler: dict, mla: dict, mla_bos: dict, swa: dict, tp_v1: dict, csa2: dict
+) -> None:
+    """Gated DeltaNet Fwd+Bwd curves (H100 | B200) on top + Part 2 Fleet & Checkpoint Parity Strip below."""
+    ts = [512, 1024, 2048, 4096]
+
+    def gdn_panel(chip: str, title: str, x0: float, y0: float, pw: float, ph: float) -> tuple[str, list[dict]]:
+        p1 = gen[chip]["pillar1_hybrid_ssm"]
+        sp = p1["gdn_speed_B2_Hk8_Hv16_K128_V128"]
+        par = p1["gdn_primal_parity"]
+        rows = []
+        for t in ts:
+            r = sp[f"T{t}"]
+            rows.append({
+                "T": float(t),
+                "stock": float(r["stock_wy_total_ms"]),
+                "naive_kl0": float(r["primal_recurrent_fwd_ms"] + r["triton_seq_bwd_ms"]),
+                "ours": float(r["asym_total_ms"]),
+                "bwd_sp": float(r["bwd_speedup_wy_bf16_vs_triton_seq"]),
+            })
+        xmin, xmax = math.log2(ts[0]), math.log2(ts[-1])
+        ymax = 26.5
+        yticks = [0, 5, 10, 15, 20, 25]
+
+        def sx(t: float) -> float:
+            return x0 + (math.log2(t) - xmin) / (xmax - xmin) * pw
+
+        def sy(ms: float) -> float:
+            return y0 + ph - (ms / ymax) * ph
+
+        flip_pct = par["stock_wy_bf16_flip_pct"]
+        bwd_sp_4k = rows[-1]["bwd_sp"]
+        subtitle = (
+            f'decode flips: <tspan fill="{C_CROSS}">stock WY {flip_pct:.1f}%</tspan>'
+            f' · <tspan fill="{C_MUTED}">ours 0 ({bwd_sp_4k:.2f}× bwd at 4K)</tspan>'
+        )
+        parts = [
+            f'<text x="{x0 + pw/2:.1f}" y="{y0 - 38}" font-size="18" fill="{C_INK}" text-anchor="middle" font-family="{FONT}">{title}</text>',
+            f'<text x="{x0 + pw/2:.1f}" y="{y0 - 18}" font-size="12.5" fill="{C_MUTED}" text-anchor="middle" font-family="{FONT}" font-style="italic">{subtitle}</text>',
+        ]
+        for yt in yticks:
+            yy = sy(float(yt))
+            parts.append(f'<line x1="{x0}" y1="{yy:.1f}" x2="{x0+pw}" y2="{yy:.1f}" stroke="{C_AXIS if yt == 0 else C_GRID}" stroke-width="1"/>')
+            parts.append(f'<text x="{x0 - 10}" y="{yy + 4.5:.1f}" font-size="12" fill="{C_MUTED}" text-anchor="end" font-family="{FONT}">{yt}</text>')
+        parts.append(f'<text x="{x0 - 46}" y="{y0 + ph/2:.1f}" font-size="13" fill="{C_MUTED}" text-anchor="middle" font-family="{FONT}" font-style="italic" transform="rotate(-90 {x0-46} {y0+ph/2:.1f})">Fwd + Bwd (ms)</text>')
+
+        for t in ts:
+            xx = sx(float(t))
+            parts.append(f'<line x1="{xx:.1f}" y1="{y0+ph}" x2="{xx:.1f}" y2="{y0+ph+5}" stroke="#b8b8b8" stroke-width="1"/>')
+            parts.append(f'<text x="{xx:.1f}" y="{y0+ph+21}" font-size="12" fill="{C_MUTED}" text-anchor="middle" font-family="{FONT}">{t:,}</text>')
+        parts.append(f'<text x="{x0 + pw/2:.1f}" y="{y0+ph+44}" font-size="13" fill="{C_MUTED}" text-anchor="middle" font-family="{FONT}" font-style="italic">Sequence length</text>')
+
+        # Shade only where Ours beats Naive KL = 0 (interpolating any crossover, e.g., H100 T=512 -> T=1024).
+        win_top: list[tuple[float, float]] = []
+        win_bot: list[tuple[float, float]] = []
+        for idx_r, r in enumerate(rows):
+            if idx_r > 0 and (rows[idx_r - 1]["ours"] > rows[idx_r - 1]["naive_kl0"]) != (r["ours"] > r["naive_kl0"]):
+                r0, r1 = rows[idx_r - 1], r
+                d0 = r0["naive_kl0"] - r0["ours"]
+                d1 = r1["naive_kl0"] - r1["ours"]
+                f = d0 / (d0 - d1)
+                xc = sx(r0["T"]) + f * (sx(r1["T"]) - sx(r0["T"]))
+                yc = sy(r0["naive_kl0"]) + f * (sy(r1["naive_kl0"]) - sy(r0["naive_kl0"]))
+                win_top.append((xc, yc))
+                win_bot.append((xc, yc))
+            if r["ours"] <= r["naive_kl0"]:
+                win_top.append((sx(r["T"]), sy(r["naive_kl0"])))
+                win_bot.append((sx(r["T"]), sy(r["ours"])))
+        if len(win_top) >= 2:
+            band = " ".join(f"{x:.1f},{y:.1f}" for x, y in win_top + win_bot[::-1])
+            parts.append(f'<polygon points="{band}" fill="{C_OURS}" fill-opacity="0.08" stroke="none"/>')
+
+        def poly(key: str) -> str:
+            return " ".join(f"{sx(r['T']):.1f},{sy(r[key]):.1f}" for r in rows)
+
+        parts.append(f'<polyline points="{poly("stock")}" fill="none" stroke="{C_STOCK}" stroke-width="1.8" stroke-dasharray="5 4" stroke-linejoin="round"/>')
+        parts.append(f'<polyline points="{poly("naive_kl0")}" fill="none" stroke="{C_FIXED}" stroke-width="2.2" stroke-linejoin="round"/>')
+        parts.append(f'<polyline points="{poly("ours")}" fill="none" stroke="{C_OURS}" stroke-width="2.6" stroke-linejoin="round"/>')
+
+        for r in rows:
+            xx = sx(r["T"])
+            parts.append(f'<circle cx="{xx:.1f}" cy="{sy(r["stock"]):.1f}" r="2.8" fill="#fff" stroke="{C_STOCK}" stroke-width="1.4"/>')
+            parts.append(f'<circle cx="{xx:.1f}" cy="{sy(r["naive_kl0"]):.1f}" r="3.1" fill="{C_FIXED}"/>')
+            parts.append(f'<circle cx="{xx:.1f}" cy="{sy(r["ours"]):.1f}" r="3.6" fill="{C_OURS}"/>')
+
+        eag512 = sp["T512"]["hybrid_py_autograd_total_ms"]
+        eag1024 = sp["T1024"]["hybrid_py_autograd_total_ms"]
+        parts.append(
+            f'<text x="{x0 + 10:.1f}" y="{sy(22.5) + 4.0:.1f}" font-size="11" fill="{C_MUTED}" font-style="italic" font-family="{FONT}">'
+            f'eager autograd: {eag512:,.0f}–{eag1024:,.0f} ms</text>'
+        )
+
+        last = rows[-1]
+        ex = sx(last["T"]) + 9
+        labels = spread_labels([
+            (sy(last["naive_kl0"]), f'<tspan fill="{C_FIXED}">{last["naive_kl0"]:.1f}</tspan>'),
+            (sy(last["stock"]), f'<tspan fill="{C_STOCK}">{last["stock"]:.1f}</tspan>'),
+            (sy(last["ours"]), f'<tspan fill="{C_OURS}" font-weight="bold">{last["ours"]:.1f}</tspan>'),
+        ], gap=14.0)
+        for y, s in labels:
+            parts.append(f'<text x="{ex:.1f}" y="{y+4:.1f}" font-size="11.5" font-family="{FONT}">{s}</text>')
+        return "\n".join(parts), rows
+
+    def part2_parity_strip(y0: float, width_svg: float) -> str:
+        """Exact-match & checkpoint-safety grid derived directly from Part 2 archived JSONs."""
+        st_shapes_h = strahler["h100"]["shapes"]
+        st_cc = strahler["cross_chip_h100_vs_b200_parity"]
+        mla_a = mla["part_a_deepseek_v3_mla"]
+        mla_grpo = mla["part_b_crosschip_h100_to_b200_grpo_30steps"]["trainer"]["arms"]
+        swa_tr = swa["h100"]["training_32k_bakeoff"]
+        swa_cc = swa["cross_chip_h100_vs_b200_parity"]
+        p1 = gen["h100"]["pillar1_hybrid_ssm"]
+        p2 = gen["h100"]["pillar2_control_tape_and_lora"]
+        g_cc = gen["cross_chip_H100_vs_B200_parity"]
+        csa2_cc = csa2["cross_chip_H100_vs_B200_parity"]
+        csa2_h = csa2["h100"]
+
+        groups = [
+            ("Strahler 16-Slab TP", [
+                ("Batch|1..4K", {
+                    "stock": all(sd["arms"]["stock_cublas"]["batch_invariant_all_B"] for sd in st_shapes_h.values()),
+                    "ours": all(sd["arms"]["strahler_tp_16slab"]["batch_invariant_all_B"] for sd in st_shapes_h.values()),
+                }),
+                ("TP|1..16", {
+                    "stock": bool(tp_v1["cross_tp_x_batch_matrix"]["stock"]["cells"]["TP4_B1"]["exact_bitwise_equal"]),
+                    "ours": all(
+                        flips == 0
+                        for bm in st_shapes_h["qwen3_8b_o_proj_4096x4096"]["tp_invariance_flips_vs_old_tp"].values()
+                        for flips in bm.values()
+                    ),
+                }),
+                ("H100 =|B200", {
+                    "stock": all(v["stock_cublas"]["all_match"] for v in st_cc.values()),
+                    "ours": all(v["strahler_tp_16slab"]["all_match"] for v in st_cc.values()),
+                }),
+            ]),
+            ("Asymmetric MLA", [
+                ("Decode =|Prefill", {
+                    "stock": mla_a["h100"]["prefill"]["S_16384"]["uncomp_bf16_flip_pct_vs_absorbed"] == 0.0,
+                    "ours": all(
+                        v["dynamic_o_flips"] == 0 and v["lse_fp32_flips"] == 0
+                        for v in mla_a["h100"]["decode_prefill_parity"].values()
+                    )
+                    and mla_bos["h100"]["layer_benchmarks"]["S_16384"]["ours_vs_sym_bf16_flips"] == 0,
+                }),
+                ("H100 =|B200", {
+                    "stock": mla_grpo["stock_uncompressed_mla"]["total_fp32_bit_flips"] == 0,
+                    "ours": bool(mla_a["cross_chip_sha256_parity"]["all_exact_match"])
+                    and bool(mla_bos["all_cross_chip_exact"]),
+                }),
+                ("GRPO|KL = 0", {
+                    "stock": mla_grpo["stock_uncompressed_mla"]["max_kl_k3"] == 0.0,
+                    "ours": mla_grpo["ours_asymmetric_mla"]["total_fp32_bit_flips"] == 0,
+                }),
+            ]),
+            ("Two-Sweep SWA", [
+                ("32K|Chunked", {
+                    "stock": swa_tr["naive_bounded_replay_R1024"]["fwd_u16_flips"] == 0,
+                    "ours": swa_tr["ours_twosweep_asymmetric_sol"]["fwd_u16_flips"] == 0
+                    and bool(swa_cc["training_32k_L36_twosweep_h100_eq_b200"]),
+                }),
+                ("Ring +|Sinks", {
+                    "stock": None,
+                    "ours": all(
+                        swa_cc[k]["h100_ring17_decode_eq_b200_full_prefill"]
+                        and swa_cc[k]["h100_full_prefill_eq_b200_ring17_decode"]
+                        for k in ("nosinks_slab0", "sinks_slab0")
+                    ),
+                }),
+            ]),
+            ("Hybrid &amp; Tapes", [
+                ("GDN &amp;|SSD", {
+                    "stock": p1["gdn_primal_parity"]["stock_wy_bf16_flips_vs_decode"] == 0,
+                    "ours": p1["gdn_primal_parity"]["flips_prefill_vs_1tok_solo_decode"] == 0
+                    and p1["mamba2_ssd_B2_T2048_Hv16_K128_V64"]["flips_prefill_vs_1tok_decode"] == 0
+                    and bool(g_cc["gdn_primal_H100_eq_B200"])
+                    and bool(g_cc["mamba2_ssd_primal_H100_eq_B200"]),
+                }),
+                ("MoE-256|Ckpt", {
+                    "stock": p2["moe_top8_E256_real_hw_drift"]["naive_checkpoint_crash_rate"] == "0/10",
+                    "ours": p2["moe_top8_E256_real_hw_drift"]["taped_asymmetric_crash_rate"] == "0/10",
+                }),
+                ("Loop|Ckpt", {
+                    "stock": p2["adaptive_loop_early_exit_real_hw_drift"]["naive_checkpoint_crash_rate"] == "0/10",
+                    "ours": p2["adaptive_loop_early_exit_real_hw_drift"]["taped_asymmetric_crash_rate"] == "0/10",
+                }),
+                ("Sparse &amp;|LoRA", {
+                    "stock": p2["sparse_attention_indexer_real_hw_drift"]["tokens_with_flipped_topk_blocks"] == 0
+                    and p2["multitenant_lora_4096x4096_r32_B2048"]["stock_cublas_vs_unmerged_flip_pct"] == 0.0,
+                    "ours": bool(g_cc["sparse_attn_primal_H100_eq_B200"])
+                    and bool(g_cc["lora_unmerged_primal_H100_eq_B200"])
+                    and p2["multitenant_lora_4096x4096_r32_B2048"]["flips_B2048_vs_B1_solo"] == 0,
+                }),
+            ]),
+            ("CSA2 (V4.1)", [
+                ("FP4 +|CED", {
+                    "stock": csa2_h["parity_40l_and_drift_controls"]["control_ignore_ced_cut"]["lp_flips"] == 0
+                    and csa2_cc["stock_H100_decode_b1_vs_B200_rl_b4"]["lp_flips"] == 0,
+                    "ours": bool(csa2_cc["csa2_40l_H100_srv_b1_eq_B200_rl_b4"])
+                    and bool(csa2_cc["quant_fp4_main_kv_H100_eq_B200"])
+                    and bool(csa2_cc["v41_full_dim_5120_S1024_H100_eq_B200"]),
+                }),
+                ("HSI|Ckpt", {
+                    "stock": csa2_h["real_hw_drift_untaped_checkpoint_probe"]["untaped_dynamic_gather_checkpoint_crashes"] == "0/6",
+                    "ours": csa2_h["real_hw_drift_untaped_checkpoint_probe"]["taped_dynamic_gather_checkpoint_crashes"] == "0/6"
+                    and csa2_h["real_hw_drift_untaped_checkpoint_probe"]["taped_topk_and_hsi_flip_pct"] == 0.0,
+                }),
+            ]),
+        ]
+
+        stacks = (("stock", "Stock / Untaped"), ("ours", "Fleet-invariant"))
+        cs, gap, ggap = 25, 6, 30
+        col_w = 50
+        label_w, score_w = 128, 104
+        gws = [len(cols) * col_w - (col_w - cs) for _, cols in groups]
+        total_w = label_w + sum(gws) + (len(groups) - 1) * ggap + score_w
+        x_cells = (width_svg - total_w) / 2 + label_w
+
+        parts = [
+            f'<line x1="40" y1="{y0 - 16}" x2="{width_svg - 40}" y2="{y0 - 16}" stroke="#e5e5e5" stroke-width="1"/>',
+            f'<text x="{width_svg / 2}" y="{y0 + 10}" font-size="15" fill="{C_INK}" text-anchor="middle" font-family="{FONT}">'
+            f'Bitwise match &amp; checkpoint safety across Part 2 architectures (H100 &amp; B200)</text>',
+        ]
+        hy, ty = y0 + 38, y0 + 82
+        gx = x_cells
+        starts = []
+        for (gname, cols), gw in zip(groups, gws, strict=True):
+            starts.append(gx)
+            parts.append(f'<text x="{gx + gw/2:.1f}" y="{hy:.1f}" font-size="12.5" fill="{C_INK}" text-anchor="middle" font-family="{FONT}">{gname}</text>')
+            parts.append(f'<line x1="{gx:.1f}" y1="{hy + 7:.1f}" x2="{gx + gw:.1f}" y2="{hy + 7:.1f}" stroke="#d8d8d8" stroke-width="1"/>')
+            for c, (lab, _) in enumerate(cols):
+                lines = lab.split("|")
+                for i_l, line in enumerate(lines):
+                    yl = ty - 12.5 * (len(lines) - 1 - i_l)
+                    parts.append(f'<text x="{gx + c * col_w + cs/2:.1f}" y="{yl:.1f}" font-size="10.2" fill="{C_MUTED}" text-anchor="middle" font-family="{FONT}">{line}</text>')
+            gx += gw + ggap
+
+        for s_i, (st, name) in enumerate(stacks):
+            ry = ty + 14 + s_i * (cs + gap)
+            weight = ' font-weight="bold"' if st == "ours" else ""
+            parts.append(f'<text x="{x_cells - 12:.1f}" y="{ry + cs/2 + 4.5:.1f}" font-size="12.5" fill="{C_INK}" text-anchor="end" font-family="{FONT}"{weight}>{name}</text>')
+            exact = total = 0
+            for (_, cols), x0_g in zip(groups, starts, strict=True):
+                for c, (_, res) in enumerate(cols):
+                    x = x0_g + c * col_w
+                    if res[st] is None:
+                        parts.append(f'<rect x="{x + 0.5:.1f}" y="{ry + 0.5:.1f}" width="{cs - 1}" height="{cs - 1}" rx="2" fill="none" stroke="{C_AXIS}" stroke-dasharray="2 2"/>')
+                        continue
+                    ok = bool(res[st])
+                    total += 1
+                    exact += ok
+                    parts.append(f'<rect x="{x:.1f}" y="{ry:.1f}" width="{cs}" height="{cs}" rx="2" fill="{"#cfe0a0" if ok else "#f7b8b4"}"/>')
+            col = C_OURS if exact == total else C_CROSS
+            parts.append(f'<text x="{starts[-1] + gws[-1] + 16:.1f}" y="{ry + cs/2 + 4.5:.1f}" font-size="12.5" fill="{col}" font-family="{FONT}"{weight}>{exact} / {total} exact</text>')
+        return "\n".join(parts)
+
+    W, H = 1100, 700
+    legend_entries = [
+        (f'<line x1="0" y1="0" x2="25" y2="0" stroke="{C_STOCK}" stroke-width="2" stroke-dasharray="5 4"/>'
+         f'<circle cx="12.5" cy="0" r="2.8" fill="#fff" stroke="{C_STOCK}" stroke-width="1.4"/>',
+         "PyTorch chunked WY BF16 (67.1% decode flips)", False),
+        (f'<line x1="0" y1="0" x2="25" y2="0" stroke="{C_OURS}" stroke-width="2.6"/>'
+         f'<circle cx="12.5" cy="0" r="3.5" fill="{C_OURS}"/>',
+         "Ours: Recurrent fwd + Tensor-Core WY bwd (0 flips, 64× state cut)", True),
+        (f'<line x1="0" y1="0" x2="25" y2="0" stroke="{C_FIXED}" stroke-width="2.2"/>'
+         f'<circle cx="12.5" cy="0" r="3.1" fill="{C_FIXED}"/>',
+         "Naive KL = 0 (recurrent fwd + fused Triton sequential bwd)", False),
+    ]
+    h_svg, h_rows = gdn_panel("h100", "H100", 82, 164, 368, 238)
+    b_svg, b_rows = gdn_panel("b200", "B200", 632, 164, 368, 238)
+    svg = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}">',
+        f'<rect width="{W}" height="{H}" fill="#fff"/>',
+        legend_2x2_svg(62, 956, 22, legend_entries),
+        f'<text x="40" y="96" font-size="16" fill="{C_INK}" font-family="{FONT}">Gated DeltaNet · Fwd + Bwd Step</text>',
+        '<line x1="550" y1="116" x2="550" y2="456" stroke="#ececec" stroke-width="1"/>',
+        h_svg,
+        b_svg,
+        part2_parity_strip(492, W),
+        "</svg>",
+    ]
+    write_dual_svg("fig10_part2_hybrid_and_parity.svg", "nondeterminism-fig-hybrid-parity.svg", svg)
+
+    traces = []
+    for idx, rows in enumerate((h_rows, b_rows)):
+        sfx = "" if idx == 0 else "2"
+        for key, name, col, dash, width in [
+            ("stock", "Stock chunked WY BF16 (67.1% flips)", C_STOCK, "dash", 2.0),
+            ("naive_kl0", "Naive KL = 0 (Triton sequential bwd)", C_FIXED, "solid", 2.2),
+            ("ours", "Ours: Recurrent fwd + Tensor-Core WY bwd", C_OURS, "solid", 2.8),
+        ]:
+            traces.append({
+                "x": [r["T"] for r in rows], "y": [r[key] for r in rows],
+                "name": name, "legendgroup": key, "showlegend": idx == 0,
+                "mode": "lines+markers", "line": {"color": col, "width": width, "dash": dash},
+                "xaxis": f"x{sfx}", "yaxis": f"y{sfx}",
+            })
+    layout = {
+        "font": {"family": FONT, "color": C_INK},
+        "paper_bgcolor": "#fff", "plot_bgcolor": "#fff",
+        "legend": {"orientation": "h", "x": 0.5, "xanchor": "center", "y": 1.15},
+        "grid": {"rows": 1, "columns": 2, "pattern": "independent"},
+        "xaxis": {"title": "Sequence length", "type": "log", "gridcolor": C_GRID},
+        "yaxis": {"title": "H100 Fwd + Bwd (ms)", "gridcolor": C_GRID, "rangemode": "tozero"},
+        "xaxis2": {"title": "Sequence length", "type": "log", "gridcolor": C_GRID},
+        "yaxis2": {"title": "B200 Fwd + Bwd (ms)", "gridcolor": C_GRID, "rangemode": "tozero"},
+        "margin": {"t": 75, "b": 55, "l": 65, "r": 25},
+    }
+    write_plotly_html(HTML_DIR / "fig10_part2_hybrid_and_parity.html", "Gated DeltaNet Dual-Factorization", "gdn_plot", traces, layout)
+
+
 def main() -> None:
     SVG_DIR.mkdir(parents=True, exist_ok=True)
     HTML_DIR.mkdir(parents=True, exist_ok=True)
@@ -909,6 +1899,22 @@ def main() -> None:
     generate_5d_multinode_figure(d5_data)
     generate_models_parity_figure(serving_data, modern_data)
     generate_rlvr_figure(rl_data)
+
+    strahler_data = load_json("probe_strahler_tp_sol.json")
+    tbik_data = load_json("probe_tbik_comparison.json")
+    mla_data = load_json("probe_mla_asymmetric_kl0.json")
+    mla_bos_data = load_json("probe_mla_bos_fix.json")
+    swa_data = load_json("probe_swa_twosweep_kl0.json")
+    general_data = load_json("probe_general_applications.json")
+    csa2_data = load_json("probe_csa2_kl0.json")
+
+    generate_part2_strahler_tp_figure(strahler_data, tbik_data)
+    generate_part2_mla_figure(mla_data, mla_bos_data)
+    generate_part2_csa2_figure(csa2_data)
+    generate_part2_swa_figure(swa_data)
+    generate_part2_hybrid_and_parity_figure(
+        general_data, strahler_data, mla_data, mla_bos_data, swa_data, tp_data, csa2_data
+    )
 
     svgs = sorted(SVG_DIR.glob("*.svg"))
     htmls = sorted(HTML_DIR.glob("*.html"))

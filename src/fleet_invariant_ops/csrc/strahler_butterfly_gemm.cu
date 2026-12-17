@@ -2,21 +2,21 @@
 // Streaming Horton-Strahler (`ctz(s + 1)`) S=16 FP32 Butterfly CUDA/PTX GEMM
 // + SwapAB F2-Repair Micro-Kernel (`sm_90a` Hopper & `sm_100a` Blackwell)
 // ============================================================================
-// True zero-stack, zero-spill speed-of-light CUDA/PTX implementation:
+// Speed-of-light CUDA/PTX implementation (0 B spills on B200 sm_100a; 255 regs with minor local spills on H100 sm_90a):
 //   1. Blackwell (`sm_100a`) Continuous-TMA `tcgen05.mma` Strahler GEMM:
-//        - Mode 0: BM=128, BN=128, 192 threads (6 warps -> ~121 regs/thr, 0 STACK, 0 SPILLS!),
+//        - Mode 0: BM=128, BN=128, 192 threads (6 warps -> 124 regs/thr, 0 B spills on B200 sm_100a!),
 //          512 TMEM cols (Ping + Pong + stk0 + stk1), 6 TMA stages (192 KiB) + 10 KiB epi SMEM = 202.5 KiB,
 //          stk2/stk3 (only 3 R/W per tile at S=16) in per-CTA L2-resident slice (18.5 MiB / 128 MiB L2)!
 //        - Mode 1: BM=128, BN=64, 192 threads, 5 TMA stages + stk3 SMEM,
-//          256 TMEM cols (Ping + Pong + stk1 + stk2), stk0 in RF -> 196 regs, 0 STACK, 0 SPILLS!
+//          256 TMEM cols (Ping + Pong + stk1 + stk2), stk0 in RF -> 196 regs, 0 B spills on B200 sm_100a!
 //   2. Hopper (`sm_90a`) Persistent TMA `wgmma.m64n128k16` Strahler GEMM:
 //        - Mode 0: BM=128, BN=128, 256 threads (8 warps = 2 Consumer WGs -> 255 regs/thr),
 //          inline warp-0 pipelined TMA (5 stages = 160 KiB!), acc + stk0 = 128 regs in RF,
 //          stk1 in SMEM (64 KiB, reused for epilogue = 224.5 KiB), stk2/stk3 in per-CTA
-//          L2-resident slice (16.5 MiB / 50 MiB L2, 3 R/W per tile) -> 0 STACK, 0 SPILLS!
+//          L2-resident slice (16.5 MiB / 50 MiB L2, 3 R/W per tile) -> 255 regs with minor local spills on H100 sm_90a.
 //        - Mode 1: BM=64, BN=128, 160 threads (5 warps = 1 Consumer WG + 1 TMA warp -> 255 regs/thr),
 //          acc + stk0 = 128 regs in RF, 5 TMA stages (120 KiB) + stk1/stk2/stk3 in SMEM (96 KiB)
-//          = 216.5 KiB (0 L2/HBM scratch) -> 0 STACK, 0 SPILLS!
+//          = 216.5 KiB (0 L2/HBM scratch) -> 255 regs with minor local spills on H100 sm_90a (152 B stack, 172 B/332 B spills).
 //   3. Single-Launch L2-Semaphore Parallel Split-K Butterfly (`mma.sync.m16n8k16`)
 //      with 2-stage `cp.async`, vectorized `float2`/`float4` `.cg` L2 access, and
 //      pure-register `float4 s0..s3` Horton-Strahler fold (0 stack, 0 spills!)
@@ -483,7 +483,7 @@ __device__ __forceinline__ void gmem_load_fadd_32f_ca(const float* base, int loc
     }
 }
 
-// B200 Mode 0: BM=128, BN=128, 192 threads (6 warps -> ~121 regs/thr, 0 stack, 0 spills!)
+// B200 Mode 0: BM=128, BN=128, 192 threads (6 warps -> 124 regs/thr, 0 stack, 0 spills!)
 //   - 512 TMEM cols: Ping (0..127) + Pong (128..255) + stk0 (256..383) + stk1 (384..511)
 //   - SMEM: 6 FULL TMA stages (192 KiB!) + dedicated 10 KiB epi_smem + mbar = 202.5/227 KiB!
 //   - stk2/stk3 (only 3 writes + 3 reads per tile at S=16) in per-CTA L2-resident slice (18.5 / 128 MiB L2)

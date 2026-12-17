@@ -26,6 +26,7 @@ from typing import Any
 
 import torch
 
+from ._runtime_cache import cublas_linear_backward
 from .gemm import _get_dev_meta, _get_raw_stream, _is_stream_capturing
 from .slab_plan import CANONICAL_BK
 
@@ -322,29 +323,21 @@ def _cpu_strahler_butterfly_gemm(
     return final_res.to(out_dtype) if out_dtype != torch.float32 else final_res
 
 
-def _strahler_butterfly_gemm_impl(
+def _strahler_butterfly_gemm_forward_nograd(
     a: torch.Tensor,
     b_raw: torch.Tensor,
     *,
     b_transposed: bool,
     n_local_slabs: int = 16,
-    out_dtype: torch.dtype | None = None,
+    out_dtype: torch.dtype,
     bias: torch.Tensor | None = None,
     block_k: int = CANONICAL_BK,
     mode_override: int | None = None,
 ) -> torch.Tensor:
-    if a.ndim != 2 or b_raw.ndim != 2:
-        raise ValueError(f"Expected 2D tensors, got a={a.shape}, b={b_raw.shape}")
     M, K = a.shape
-    N, K2 = b_raw.shape if b_transposed else (b_raw.shape[1], b_raw.shape[0])
-    if K != K2:
-        raise ValueError(f"K mismatch: a={a.shape}, b={b_raw.shape}, b_transposed={b_transposed}")
-    eff_out_dtype = a.dtype if out_dtype is None else out_dtype
-    if bias is not None and (bias.ndim != 1 or bias.numel() != N):
-        raise ValueError(f"Expected 1D bias of length {N}, got {bias.shape}")
-
+    N = b_raw.shape[0] if b_transposed else b_raw.shape[1]
     if M == 0 or N == 0:
-        return torch.empty((M, N), device=a.device, dtype=eff_out_dtype)
+        return torch.empty((M, N), device=a.device, dtype=out_dtype)
 
     k_slab, slab_tiles, tma_aligned = compute_strahler_slab_spec(K, n_local_slabs, block_k)
 
@@ -353,14 +346,10 @@ def _strahler_butterfly_gemm_impl(
         and b_raw.is_cuda
         and a.dtype == torch.bfloat16
         and b_raw.dtype == torch.bfloat16
-        and eff_out_dtype in (torch.bfloat16, torch.float32)
+        and out_dtype in (torch.bfloat16, torch.float32)
         and (bias is None or (bias.is_cuda and bias.dtype == torch.bfloat16))
         and K > 0
         and block_k == CANONICAL_BK
-        and not (
-            torch.is_grad_enabled()
-            and (a.requires_grad or b_raw.requires_grad or (bias is not None and bias.requires_grad))
-        )
     )
     if can_cuda:
         meta = load_strahler_extension(a.device)
@@ -377,10 +366,10 @@ def _strahler_butterfly_gemm_impl(
                 else:
                     b_c = b_raw.contiguous()
                 bias_c = (bias if bias.is_contiguous() else bias.contiguous()) if bias is not None else None
-                out = torch.empty((M, N), device=a.device, dtype=eff_out_dtype)
+                out = torch.empty((M, N), device=a.device, dtype=out_dtype)
                 dev_idx = a.device.index if a.device.index is not None else torch.cuda.current_device()
                 stream = _get_raw_stream(dev_idx)
-                out_fp32 = 1 if eff_out_dtype == torch.float32 else 0
+                out_fp32 = 1 if out_dtype == torch.float32 else 0
                 has_bias = 1 if bias_c is not None else 0
                 bias_ptr = bias_c.data_ptr() if bias_c is not None else 0
 
@@ -496,9 +485,101 @@ def _strahler_butterfly_gemm_impl(
         b_raw,
         b_transposed=b_transposed,
         n_local_slabs=n_local_slabs,
+        out_dtype=out_dtype,
+        bias=bias,
+        block_k=block_k,
+    )
+
+
+class _StrahlerButterflyGemmFn(torch.autograd.Function):
+    """
+    Asymmetric autograd wrapper for Strahler butterfly GEMM/linear:
+      - Forward executes the fast bit-exact CUDA/reference Strahler butterfly kernel (`KL = 0` primal).
+      - Backward computes `dA`, `dB`, `dBias` at full speed via unconstrained `torch.matmul` (`cuBLAS`),
+        never falling back to Python `for kk` reduction loops.
+    """
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any,
+        a: torch.Tensor,
+        b_raw: torch.Tensor,
+        bias: torch.Tensor | None,
+        b_transposed: bool,
+        n_local_slabs: int,
+        out_dtype: torch.dtype,
+        block_k: int,
+        mode_override: int | None,
+    ) -> torch.Tensor:
+        with torch.no_grad():
+            out = _strahler_butterfly_gemm_forward_nograd(
+                a,
+                b_raw,
+                b_transposed=b_transposed,
+                n_local_slabs=n_local_slabs,
+                out_dtype=out_dtype,
+                bias=bias,
+                block_k=block_k,
+                mode_override=mode_override,
+            )
+        ctx.b_transposed = b_transposed
+        ctx.bias_dtype = bias.dtype if bias is not None else None
+        ctx.save_for_backward(a, b_raw)
+        return out
+
+    @staticmethod
+    def backward(ctx: Any, grad_out: torch.Tensor):  # type: ignore[override]
+        a, b_raw = ctx.saved_tensors
+        grad_a, grad_b, grad_bias = cublas_linear_backward(
+            grad_out,
+            a,
+            b_raw,
+            needs_x=ctx.needs_input_grad[0],
+            needs_w=ctx.needs_input_grad[1],
+            needs_bias=ctx.needs_input_grad[2],
+            bias_dtype=ctx.bias_dtype,
+            b_transposed=ctx.b_transposed,
+        )
+        return grad_a, grad_b, grad_bias, None, None, None, None, None
+
+
+def _strahler_butterfly_gemm_impl(
+    a: torch.Tensor,
+    b_raw: torch.Tensor,
+    *,
+    b_transposed: bool,
+    n_local_slabs: int = 16,
+    out_dtype: torch.dtype | None = None,
+    bias: torch.Tensor | None = None,
+    block_k: int = CANONICAL_BK,
+    mode_override: int | None = None,
+) -> torch.Tensor:
+    if a.ndim != 2 or b_raw.ndim != 2:
+        raise ValueError(f"Expected 2D tensors, got a={a.shape}, b={b_raw.shape}")
+    _M, K = a.shape
+    N, K2 = b_raw.shape if b_transposed else (b_raw.shape[1], b_raw.shape[0])
+    if K != K2:
+        raise ValueError(f"K mismatch: a={a.shape}, b={b_raw.shape}, b_transposed={b_transposed}")
+    eff_out_dtype = a.dtype if out_dtype is None else out_dtype
+    if bias is not None and (bias.ndim != 1 or bias.numel() != N):
+        raise ValueError(f"Expected 1D bias of length {N}, got {bias.shape}")
+
+    if torch.is_grad_enabled() and (
+        a.requires_grad or b_raw.requires_grad or (bias is not None and bias.requires_grad)
+    ):
+        return _StrahlerButterflyGemmFn.apply(
+            a, b_raw, bias, b_transposed, n_local_slabs, eff_out_dtype, block_k, mode_override
+        )
+
+    return _strahler_butterfly_gemm_forward_nograd(
+        a,
+        b_raw,
+        b_transposed=b_transposed,
+        n_local_slabs=n_local_slabs,
         out_dtype=eff_out_dtype,
         bias=bias,
         block_k=block_k,
+        mode_override=mode_override,
     )
 
 

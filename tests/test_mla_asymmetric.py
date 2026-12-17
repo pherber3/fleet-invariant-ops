@@ -26,6 +26,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import CheckpointError, checkpoint
 
+from fleet_invariant_ops.asymmetric_general import _canonical_topk_by_index
 from fleet_invariant_ops.mla import (
     AsymmetricMLAFn,
     MLAPrimalCacheTape,
@@ -341,7 +342,7 @@ class _MLAMoEBlock(nn.Module):
         if moe_tape is not None:
             topk_idx = moe_tape.record_or_replay(self.layer_id, router_logits, self.top_k)
         else:
-            _, topk_idx = torch.topk(router_logits.detach(), k=self.top_k, dim=-1, sorted=True)
+            _, topk_idx = _canonical_topk_by_index(router_logits.detach(), self.top_k, sorted_by_index=False)
 
         topk_w = torch.gather(router_probs, dim=-1, index=topk_idx)
         topk_w = topk_w / topk_w.sum(dim=-1, keepdim=True)
@@ -459,7 +460,7 @@ def test_mla_multi_layer_rl_decode_to_trainer_kl_zero() -> None:
                 h2 = batch_invariant_rmsnorm(x_mid, blk.norm2)
                 r_logits = batch_invariant_linear(h2, blk.router)
                 r_probs = F.softmax(r_logits.float(), dim=-1)
-                _, topk_idx = torch.topk(r_logits, k=blk.top_k, dim=-1, sorted=True)
+                _, topk_idx = _canonical_topk_by_index(r_logits, blk.top_k, sorted_by_index=False)
                 topk_w = torch.gather(r_probs, dim=-1, index=topk_idx)
                 topk_w = topk_w / topk_w.sum(dim=-1, keepdim=True)
                 h = x_mid + blk._run_moe_sparse_dispatch(h2, topk_idx, topk_w)
@@ -631,3 +632,237 @@ def test_mla_cuda_cpp_vs_triton_zero_ulp_parity() -> None:
         )
         assert _bf16_bit_flips(o_dec_cu, o_pref_tr[:, t_pos : t_pos + 1]) == 0
         assert _fp32_bit_flips(lse_dec_cu, lse_pref_tr[:, :, t_pos : t_pos + 1]) == 0
+
+
+def _make_bos_sink_mla_inputs(
+    *,
+    seed: int,
+    target_gap: float,
+    B: int = 1,
+    S: int = 64,
+    H: int = 4,
+    d_nope: int = 128,
+    d_rope: int = 64,
+    d_c: int = 512,
+    d_v: int = 128,
+    w_uk_spike: float | None = None,
+    sink_head_count: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, float]:
+    """Construct realistic BOS-sink or rotated singular-spike MLA inputs and return actual median BOS logit gap."""
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    scale_in = 0.25
+    qn = (torch.randn(B, S, H, d_nope, generator=g) * scale_in).to(torch.bfloat16)
+    qr = (torch.randn(B, S, H, d_rope, generator=g) * scale_in).to(torch.bfloat16)
+    ck = (torch.randn(B, S, d_c, generator=g) * scale_in).to(torch.bfloat16)
+    kr = (torch.randn(B, S, d_rope, generator=g) * scale_in).to(torch.bfloat16)
+    wuk = (torch.randn(H, d_nope, d_c, generator=g) * (1.0 / math.sqrt(d_c))).to(torch.bfloat16)
+    wuv = (torch.randn(H, d_v, d_c, generator=g) * (1.0 / math.sqrt(d_c))).to(torch.bfloat16)
+    grad_target = torch.randn(B, S, H, d_v, generator=g).to(torch.bfloat16)
+
+    sm_scale = 1.0 / math.sqrt(d_nope + d_rope)
+    n_sink_h = H if sink_head_count is None else sink_head_count
+    if w_uk_spike is not None:
+        # Adversarial rotated singular spike in W_UK (matches #215 rotated cancellation counterexample)
+        u_dir = torch.randn(H, d_nope, 1, generator=g)
+        u_dir = u_dir / u_dir.norm(dim=1, keepdim=True)
+        v_dir = torch.randn(H, 1, d_c, generator=g)
+        v_dir = v_dir / v_dir.norm(dim=2, keepdim=True)
+        wuk = (wuk.float() + w_uk_spike * (u_dir @ v_dir)).to(torch.bfloat16)
+        v0 = v_dir[0, 0]
+        ck_f = ck.float()
+        ck_f[:, 0, :] = ck_f[:, 0, :] + 1.5 * v0
+        ck = ck_f.to(torch.bfloat16)
+        qn_f = qn.float()
+        qn_f = qn_f + 0.8 * u_dir[:, :, 0][None, None, :, :]
+        qn = qn_f.to(torch.bfloat16)
+    else:
+        # Inject realistic BOS sink on key position 0 for the first `n_sink_h` heads
+        kr_f = kr.float()
+        qr_f = qr.float()
+        sink_dir = torch.randn(d_rope, generator=g)
+        sink_dir = sink_dir / sink_dir.norm()
+        amp = math.sqrt(target_gap / sm_scale)
+        kr_f[:, 0, :] = kr_f[:, 0, :] + amp * sink_dir
+        qr_f[:, :, :n_sink_h, :] = qr_f[:, :, :n_sink_h, :] + amp * sink_dir[None, None, None, :]
+        kr = kr_f.to(torch.bfloat16)
+        qr = qr_f.to(torch.bfloat16)
+
+    # Measure realized logit gap on the sink heads between BOS (key 0) and best non-BOS key on causal queries s >= 1
+    with torch.no_grad():
+        kn64 = torch.einsum("bsd,hnd->bshn", ck.double(), wuk.double())
+        q64 = torch.cat([qn.double(), qr.double()], dim=-1).transpose(1, 2)
+        k64 = torch.cat([kn64, kr.double().unsqueeze(2).expand(B, S, H, d_rope)], dim=-1).transpose(1, 2)
+        scores = torch.matmul(q64, k64.transpose(-1, -2)) * sm_scale
+        mask = torch.tril(torch.ones((S, S), dtype=torch.bool))
+        scores = scores.masked_fill(~mask[None, None], float("-inf"))
+        bos_s = scores[:, :n_sink_h, 1:, 0]
+        other_max = scores[:, :n_sink_h, 1:, 1:].max(dim=-1).values
+        realized_gap = float((bos_s - other_max).median().item())
+
+    return qn, qr, ck, kr, wuk, wuv, grad_target, realized_gap
+
+
+@pytest.mark.parametrize(
+    ("label", "target_gap", "w_uk_spike", "sink_head_count"),
+    [
+        ("bos_gap_11_5", 13.0, None, 4),
+        ("bos_gap_25_0", 26.5, None, 2),
+        ("rotated_singular_spike_80", 0.0, 80.0, 4),
+    ],
+)
+def test_asymmetric_mla_bos_sink_and_rotated_spike_gradient_fidelity(
+    label: str, target_gap: float, w_uk_spike: float | None, sink_head_count: int
+) -> None:
+    """Zero-cache AsymmetricMLAFn preserves >= 0.99 FP64 grad cosine + 0 fwd bit flips on sharp BOS sinks & spikes."""
+    qn_base, qr_base, ck_base, kr_base, wuk_base, wuv_base, grad_target, realized_gap = _make_bos_sink_mla_inputs(
+        seed=20261217, target_gap=target_gap, w_uk_spike=w_uk_spike, sink_head_count=sink_head_count
+    )
+    if target_gap > 0.0:
+        assert realized_gap >= target_gap - 2.0, f"{label}: realized_gap={realized_gap:.2f} too small"
+
+    qn = qn_base.clone().requires_grad_(True)
+    qr = qr_base.clone().requires_grad_(True)
+    ck = ck_base.clone().requires_grad_(True)
+    kr = kr_base.clone().requires_grad_(True)
+    wuk = wuk_base.clone().requires_grad_(True)
+    wuv = wuv_base.clone().requires_grad_(True)
+
+    o_asym = asymmetric_mla_attention(qn, qr, ck, kr, wuk, wuv, s_split=64, is_causal=True)
+    o_primal, _ = mla_absorbed_forward(qn_base, qr_base, ck_base, kr_base, wuk_base, wuv_base, s_split=64)
+    assert _bf16_bit_flips(o_asym, o_primal) == 0, f"{label}: forward diverged from absorbed primal"
+
+    (o_asym.float() * grad_target.float()).sum().backward()
+
+    qn64 = qn_base.to(torch.float64).requires_grad_(True)
+    qr64 = qr_base.to(torch.float64).requires_grad_(True)
+    ck64 = ck_base.to(torch.float64).requires_grad_(True)
+    kr64 = kr_base.to(torch.float64).requires_grad_(True)
+    wuk64 = wuk_base.to(torch.float64).requires_grad_(True)
+    wuv64 = wuv_base.to(torch.float64).requires_grad_(True)
+    o64, _ = _fp64_uncompressed_mla_oracle(qn64, qr64, ck64, kr64, wuk64, wuv64, is_causal=True)
+    (o64 * grad_target.to(torch.float64)).sum().backward()
+
+    # On extreme gap>=25 sink heads, also verify ZERO O(eps_bf16) phantom gradient explosion!
+    if target_gap >= 25.0:
+        assert qn.grad is not None
+        sink_head_norm = float(qn.grad[:, :, :sink_head_count].float().norm().item())
+        assert sink_head_norm < 1e-6, f"{label}: phantom gradient leak on saturated sink heads ({sink_head_norm:.3e})"
+
+    for name, g_ours, g_ref in (
+        ("dq_nope", qn.grad, qn64.grad),
+        ("dq_rope", qr.grad, qr64.grad),
+        ("dc_kv", ck.grad, ck64.grad),
+        ("dk_rope", kr.grad, kr64.grad),
+        ("dw_uk", wuk.grad, wuk64.grad),
+        ("dw_uv", wuv.grad, wuv64.grad),
+    ):
+        assert g_ours is not None and g_ref is not None
+        assert torch.isfinite(g_ours).all(), f"{label} {name} non-finite"
+        cos = _cosine_sim(g_ours, g_ref)
+        assert cos >= 0.99, f"{label} {name} cosine={cos:.6f} < 0.99 (gap={realized_gap:.2f})"
+
+
+def test_asymmetric_mla_zero_o_lse_cache_checkpoint_and_fifo_tape() -> None:
+    """Verify 0 bytes of (O, LSE) saved on ctx, zero-cache checkpoint parity on BOS sink, and FIFO MLAPrimalCacheTape."""
+    qn_base, qr_base, ck_base, kr_base, wuk_base, wuv_base, grad_target, _ = _make_bos_sink_mla_inputs(
+        seed=888, target_gap=14.0, S=64, H=4, d_nope=64, d_rope=32, d_c=128, d_v=64
+    )
+
+    # 1. Verify AsymmetricMLAFn saves ONLY the 6 input tensors (0 bytes of O/LSE!)
+    saved_shapes: list[tuple[int, ...]] = []
+
+    def _pack(t: torch.Tensor) -> torch.Tensor:
+        saved_shapes.append(tuple(t.shape))
+        return t
+
+    qn = qn_base.clone().requires_grad_(True)
+    qr = qr_base.clone().requires_grad_(True)
+    ck = ck_base.clone().requires_grad_(True)
+    kr = kr_base.clone().requires_grad_(True)
+    wuk = wuk_base.clone().requires_grad_(True)
+    wuv = wuv_base.clone().requires_grad_(True)
+    with torch.autograd.graph.saved_tensors_hooks(_pack, lambda x: x):
+        o = asymmetric_mla_attention(qn, qr, ck, kr, wuk, wuv, s_split=64, is_causal=True)
+    assert len(saved_shapes) == 6, f"Expected strictly 6 saved input tensors (0 O/LSE), got {saved_shapes}"
+    assert (1, 4, 64) not in saved_shapes  # LSE shape never saved!
+    (o.float() * grad_target.float()).sum().backward()
+
+    # 2. Verify zero-cache torch.utils.checkpoint(..., use_reentrant=False) on BOS-sink inputs matches FP64 >= 0.99
+    qn_c = qn_base.clone().requires_grad_(True)
+    qr_c = qr_base.clone().requires_grad_(True)
+    ck_c = ck_base.clone().requires_grad_(True)
+    kr_c = kr_base.clone().requires_grad_(True)
+    wuk_c = wuk_base.clone().requires_grad_(True)
+    wuv_c = wuv_base.clone().requires_grad_(True)
+    w_o = torch.eye(4 * 64, dtype=torch.bfloat16, requires_grad=True)
+
+    def _ckpt_mla_layer(q_n, q_r, c_k, k_r, wu_k, wu_v, wo):
+        # Add trivial op before MLA so checkpoint actually recomputes on backward
+        out = asymmetric_mla_attention(q_n * 1.0, q_r * 1.0, c_k * 1.0, k_r * 1.0, wu_k, wu_v, s_split=64)
+        return F.linear(out.reshape(1, 64, 4 * 64), wo).view(1, 64, 4, 64)
+
+    y_ckpt = checkpoint(_ckpt_mla_layer, qn_c, qr_c, ck_c, kr_c, wuk_c, wuv_c, w_o, use_reentrant=False)
+    o_primal, _ = mla_absorbed_forward(qn_base, qr_base, ck_base, kr_base, wuk_base, wuv_base, s_split=64)
+    assert _bf16_bit_flips(y_ckpt, o_primal) == 0
+    (y_ckpt.float() * grad_target.float()).sum().backward()
+
+    for name, g_ckpt, g_ref in (
+        ("dq_nope", qn_c.grad, qn.grad),
+        ("dq_rope", qr_c.grad, qr.grad),
+        ("dc_kv", ck_c.grad, ck.grad),
+        ("dk_rope", kr_c.grad, kr.grad),
+        ("dw_uk", wuk_c.grad, wuk.grad),
+        ("dw_uv", wuv_c.grad, wuv.grad),
+    ):
+        assert g_ckpt is not None and g_ref is not None
+        assert _cosine_sim(g_ckpt, g_ref) >= 0.9999, f"Checkpointed {name} diverged from standalone"
+
+    # 3. Verify MLAPrimalCacheTape FIFO queueing across 2 microbatches + cache_tape kwarg
+    tape = MLAPrimalCacheTape(offload_to_host=False)
+    o1 = torch.full((1, 4, 2, 8), 1.0, dtype=torch.bfloat16)
+    l1 = torch.full((1, 2, 4), 1.0, dtype=torch.float32)
+    o2 = torch.full((1, 4, 2, 8), 2.0, dtype=torch.bfloat16)
+    l2 = torch.full((1, 2, 4), 2.0, dtype=torch.float32)
+    tok1 = tape.put(0, o1, l1)
+    tok2 = tape.put(0, o2, l2)
+    assert tok1 != tok2 and tape.has(0)
+    r1_o, r1_l = tape.get(0)
+    r2_o, r2_l = tape.get(0)
+    assert torch.equal(r1_o, o1) and torch.equal(r1_l, l1)
+    assert torch.equal(r2_o, o2) and torch.equal(r2_l, l2)
+    assert not tape.has(0)
+
+    o_cached = asymmetric_mla_attention(
+        qn_base.clone().requires_grad_(True),
+        qr_base.clone().requires_grad_(True),
+        ck_base.clone().requires_grad_(True),
+        kr_base.clone().requires_grad_(True),
+        wuk_base.clone().requires_grad_(True),
+        wuv_base.clone().requires_grad_(True),
+        s_split=64,
+        cache_tape=tape,
+        layer_id=0,
+    )
+    assert _bf16_bit_flips(o_cached, o_primal) == 0
+    assert tape.has(0)
+
+
+def test_moe_topk_replay_tape_deterministic_tie_breaking() -> None:
+    """MoETopKReplayTape breaks exact score ties deterministically in favor of smaller logical expert index."""
+    tape = MoETopKReplayTape(num_experts=16)
+    # Row 0: all zeros with mixed -0.0 and +0.0 -> must pick [0, 1, 2, 3]
+    # Row 1: exact tie at -1.5 on indices 2, 5, 9, 12 (others -5.0) -> must pick [2, 5, 9, 12]
+    logits = torch.full((2, 16), -5.0, dtype=torch.bfloat16)
+    logits[0, :] = 0.0
+    logits[0, 0] = -0.0
+    logits[0, 3] = -0.0
+    logits[1, [12, 5, 9, 2]] = -1.5
+
+    idx_b2 = tape.record_or_replay(0, logits, top_k=4)
+    assert idx_b2[0].tolist() == [0, 1, 2, 3]
+    assert idx_b2[1].tolist() == [2, 5, 9, 12]
+
+    # Batch invariance: solo row 1 matches batched row 1 bit-for-bit
+    tape_solo = MoETopKReplayTape(num_experts=16)
+    idx_solo = tape_solo.record_or_replay(0, logits[1:2], top_k=4)
+    assert torch.equal(idx_solo[0], idx_b2[1])

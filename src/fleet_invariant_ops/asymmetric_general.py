@@ -54,8 +54,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from ._prim_rn import HAS_TRITON, _next_pow2
+from ._runtime_cache import cublas_linear_backward, resolve_cuda_dev_idx
 from ._runtime_cache import get_dummy_f32 as _get_dummy_f32
-from ._runtime_cache import resolve_cuda_dev_idx
 from .gemm import (
     _cache_fast_launcher,
     _get_raw_stream,
@@ -2100,6 +2100,128 @@ def asymmetric_mamba2_ssd(
 # ==============================================================================
 
 
+_MAX_POS_MASK: int = 0x3FFFFF
+_INVALID_SCORE_KEY: int = -(1 << 31)
+
+if HAS_TRITON:
+
+    @triton.jit(do_not_specialize=["R", "N", "V_MOD"])
+    def _pack_canonical_topk_keys_kernel(
+        scores_ptr,     # [R, N] fp32 contiguous
+        vmask_ptr,      # [V_MOD, N] uint8 contiguous (dummy if not HAS_VMASK)
+        out_ptr,        # [R, N] int64 contiguous
+        R,
+        N,
+        V_MOD,
+        BLOCK_N: tl.constexpr,
+        HAS_VMASK: tl.constexpr,
+    ):
+        """Single-pass fused canonical `(score_key << 22) | ((0x3FFFFF - pos) & 0x3FFFFF)` packer."""
+        row = tl.program_id(0).to(tl.int64)
+        col = tl.program_id(1).to(tl.int64) * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
+        in_b = col < N
+        val = tl.load(scores_ptr + row * N + col, mask=in_b, other=0.0).to(tl.float32)
+        val_clean = tl.where(val == 0.0, 0.0, val)
+        bits = val_clean.to(tl.int32, bitcast=True)
+        score_key = tl.where(bits < 0, bits ^ 0x7FFFFFFF, bits).to(tl.int64)
+        if HAS_VMASK:
+            v_row = row % V_MOD
+            vm = tl.load(vmask_ptr + v_row * N + col, mask=in_b, other=0) != 0
+            inv_k = tl.full([], -2147483648, tl.int64)
+            score_key = tl.where(vm, score_key, inv_k)
+        tie_key = (0x3FFFFF - col) & 0x3FFFFF
+        packed = (score_key << 22) | tie_key
+        tl.store(out_ptr + row * N + col, packed, mask=in_b)
+
+
+def _pack_canonical_topk_keys(
+    scores_f32: torch.Tensor,
+    valid_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Pack finite/infinite IEEE-754 `float32` scores and `-index` tie-breakers into unique `int64` keys."""
+    N = int(scores_f32.shape[-1])
+    if N > _MAX_POS_MASK + 1:
+        raise ValueError(f"Last dim size {N} exceeds 22-bit canonical index packing limit ({_MAX_POS_MASK + 1})")
+    prefix = scores_f32.shape[:-1]
+    dev = scores_f32.device
+
+    if scores_f32.is_cuda and HAS_TRITON and scores_f32.numel() > 0:
+        s_c = scores_f32.contiguous()
+        R = s_c.numel() // N
+        packed_flat = torch.empty((R, N), dtype=torch.int64, device=dev)
+        has_vm = valid_mask is not None
+        if valid_mask is None:
+            vm_u8 = torch.empty((1,), dtype=torch.uint8, device=dev)
+            v_mod = 1
+        elif (
+            scores_f32.ndim == 3
+            and valid_mask.ndim == 3
+            and valid_mask.shape[1:] == scores_f32.shape[1:]
+            and (valid_mask.shape[0] == 1 or valid_mask.stride(0) == 0)
+        ):
+            vm_u8 = valid_mask[0].to(device=dev, dtype=torch.uint8).contiguous()
+            v_mod = scores_f32.shape[1]
+        else:
+            vm_u8 = valid_mask.to(device=dev, dtype=torch.bool).expand_as(scores_f32).to(torch.uint8).contiguous()
+            v_mod = R
+        block_n = 1024 if N >= 1024 else _next_pow2(N, min_val=64)
+        _pack_canonical_topk_keys_kernel[(R, (N + block_n - 1) // block_n)](
+            s_c,
+            vm_u8,
+            packed_flat,
+            R,
+            N,
+            v_mod,
+            BLOCK_N=block_n,
+            HAS_VMASK=has_vm,
+            num_warps=4,
+        )
+        return packed_flat.view(*prefix, N)
+
+    s_clean = torch.where(scores_f32 == 0.0, torch.zeros_like(scores_f32), scores_f32)
+    bits = s_clean.contiguous().view(torch.int32)
+    sign_mask = (bits >> 31) & 0x7FFFFFFF
+    score_key = (bits ^ sign_mask).to(torch.int64)
+    if valid_mask is not None:
+        vmask = valid_mask.to(device=dev, dtype=torch.bool).expand_as(scores_f32)
+        score_key = torch.where(vmask, score_key, torch.full_like(score_key, _INVALID_SCORE_KEY))
+    pos_idx = torch.arange(N, device=dev, dtype=torch.int64)
+    tie_key = (_MAX_POS_MASK - pos_idx) & _MAX_POS_MASK
+    return (score_key << 22) | tie_key
+
+
+def _canonical_topk_by_index(
+    scores: torch.Tensor,
+    k: int,
+    *,
+    sorted_by_index: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Deterministic `(score, -index)` top-k selection via monotonic IEEE-754 `float32` -> `int64`
+    order-key packing.
+
+    Maps negative floats monotonically to `[-(2^31 - 1), -1]`, both `-0.0` and `+0.0` to `0`,
+    and positive floats monotonically to `[+1, +(2^31 - 1)]`, then packs
+    `(score_key << 22) | ((0x3FFFFF - idx) & 0x3FFFFF)` into strictly unique `int64` keys so exact
+    score ties always select the smaller logical index across all batch sizes and GPU architectures.
+    """
+    n = int(scores.shape[-1])
+    if k < 0 or k > n:
+        raise ValueError(f"k={k} out of range for last dim size {n}")
+    if k == 0:
+        out_shape = (*scores.shape[:-1], 0)
+        return (
+            torch.empty(out_shape, dtype=scores.dtype, device=scores.device),
+            torch.empty(out_shape, dtype=torch.int64, device=scores.device),
+        )
+    packed = _pack_canonical_topk_keys(scores.detach().to(torch.float32))
+    _, top_idx = torch.topk(packed, k=k, dim=-1, largest=True, sorted=True)
+    if sorted_by_index and k > 1:
+        top_idx, _ = torch.sort(top_idx, dim=-1)
+    top_vals = torch.gather(scores, -1, top_idx)
+    return top_vals, top_idx
+
+
 @dataclass
 class _TapeEntry:
     kind: Literal["indices", "halt_steps", "bool_mask", "cut_index"]
@@ -2117,6 +2239,11 @@ class DeterministicControlTape:
     bit-exact primal forward (`1-16 B/tok/layer`), and replays those exact discrete choices
     inside unconstrained stock checkpoint recompute + backward while preserving continuous
     gradients through router logits / halting gates / sparse scores.
+
+    Safe across multi-layer stacking, nested `asymmetric_checkpoint` calls, and multi-microbatch
+    gradient accumulation: `recording()` never clears shared entries, and each checkpoint
+    invocation binds its own isolated child frame on `_frame_stack` while aggregating telemetry
+    onto the outer tape.
     """
 
     def __init__(self) -> None:
@@ -2124,35 +2251,74 @@ class DeterministicControlTape:
         self._entries: dict[str, _TapeEntry] = {}
         self._seq_keys: list[str] = []
         self._replay_cursor: int = 0
+        self._frame_stack: list[DeterministicControlTape] = []
+        self._children: list[DeterministicControlTape] = []
+
+    def _active(self) -> DeterministicControlTape:
+        return self._frame_stack[-1] if self._frame_stack else self
 
     @property
     def mode(self) -> Literal["off", "record", "replay"]:
-        return self._mode
+        return self._active()._mode
 
     def clear(self) -> None:
         self._entries.clear()
         self._seq_keys.clear()
         self._replay_cursor = 0
+        self._frame_stack.clear()
+        self._children.clear()
+
+    @contextmanager
+    def _bind_frame(self, frame: DeterministicControlTape):
+        self._frame_stack.append(frame)
+        try:
+            yield frame
+        finally:
+            self._frame_stack.pop()
+
+    def _register_child(self, frame: DeterministicControlTape) -> None:
+        self._active()._children.append(frame)
+
+    def _store_entry(self, key: str, entry: _TapeEntry) -> None:
+        self._active()._entries[key] = entry
+
+    def _lookup_entry(self, key: str) -> _TapeEntry | None:
+        hit = self._entries.get(key)
+        if hit is not None:
+            return hit
+        for child in reversed(self._children):
+            hit = child._lookup_entry(key)
+            if hit is not None:
+                return hit
+        return None
+
+    def _iter_all_entries(self):
+        yield from self._entries.values()
+        for child in self._children:
+            yield from child._iter_all_entries()
 
     @contextmanager
     def recording(self):
-        prev = self._mode
-        self.clear()
-        self._mode = "record"
+        target = self._active()
+        prev = target._mode
+        target._mode = "record"
         try:
             yield self
         finally:
-            self._mode = prev
+            target._mode = prev
 
     @contextmanager
     def replaying(self):
-        prev = self._mode
-        self._replay_cursor = 0
-        self._mode = "replay"
+        target = self._active()
+        prev = target._mode
+        prev_cursor = target._replay_cursor
+        target._replay_cursor = 0
+        target._mode = "replay"
         try:
             yield self
         finally:
-            self._mode = prev
+            target._replay_cursor = prev_cursor
+            target._mode = prev
 
     def _resolve_key(self, key: str | None, kind: str) -> str:
         if key is not None:
@@ -2166,8 +2332,18 @@ class DeterministicControlTape:
         return self._seq_keys[idx]
 
     def has_key(self, key: str) -> bool:
-        """Return True iff `key` is currently recorded in this tape."""
-        return key in self._entries
+        """Return True iff `key` is currently recorded in the active tape frame (or its child frames)."""
+        return self._active()._lookup_entry(key) is not None
+
+    def pop_key(self, key: str) -> None:
+        """Remove `key` from the active tape frame if present."""
+        self._active()._entries.pop(key, None)
+
+    def _get_required_entry(self, key: str) -> _TapeEntry:
+        entry = self._active()._lookup_entry(key)
+        if entry is None:
+            raise KeyError(key)
+        return entry
 
     def store_int_tensor(
         self,
@@ -2184,12 +2360,15 @@ class DeterministicControlTape:
             packed = tensor.detach().to(torch.uint16).contiguous()
         else:
             packed = tensor.detach().to(torch.int32).contiguous()
-        self._entries[key] = _TapeEntry(
-            kind=kind,
-            payload=packed,
-            orig_shape=tuple(tensor.shape),
-            orig_dtype=tensor.dtype,
-            n_bytes=packed.numel() * packed.element_size(),
+        self._store_entry(
+            key,
+            _TapeEntry(
+                kind=kind,
+                payload=packed,
+                orig_shape=tuple(tensor.shape),
+                orig_dtype=tensor.dtype,
+                n_bytes=packed.numel() * packed.element_size(),
+            ),
         )
         return tensor
 
@@ -2201,7 +2380,7 @@ class DeterministicControlTape:
         dtype: torch.dtype = torch.int64,
     ) -> torch.Tensor:
         """Directly unpack and restore a stored integer tensor for `key`."""
-        entry = self._entries[key]
+        entry = self._get_required_entry(key)
         assert isinstance(entry.payload, torch.Tensor)
         target_dtype = entry.orig_dtype or dtype
         return entry.payload.to(device=device, dtype=target_dtype).view(entry.orig_shape)
@@ -2214,10 +2393,11 @@ class DeterministicControlTape:
         kind: Literal["indices", "halt_steps"],
         key: str | None = None,
     ) -> torch.Tensor:
-        if self._mode == "off":
+        target = self._active()
+        if target._mode == "off":
             return tensor
-        k = self._resolve_key(key, kind)
-        if self._mode == "record":
+        k = target._resolve_key(key, kind)
+        if target._mode == "record":
             return self.store_int_tensor(k, tensor, max_value=max_value, kind=kind)
         return self.replay_int_tensor(k, device=tensor.device, dtype=tensor.dtype)
 
@@ -2247,10 +2427,11 @@ class DeterministicControlTape:
         key: str | None = None,
     ) -> torch.Tensor:
         """Bit-pack boolean active masks (`8` booleans per byte = `0.125 B/tok`)."""
-        if self._mode == "off":
+        target = self._active()
+        if target._mode == "off":
             return mask
-        k = self._resolve_key(key, "bool_mask")
-        if self._mode == "record":
+        k = target._resolve_key(key, "bool_mask")
+        if target._mode == "record":
             flat = mask.detach().to(torch.bool).reshape(-1)
             n_bits = flat.numel()
             pad_bits = (-n_bits) % 8
@@ -2259,15 +2440,18 @@ class DeterministicControlTape:
             bits_u8 = flat.view(-1, 8).to(torch.uint8)
             shifts = _get_bool_shifts(flat.device)
             packed = (bits_u8 << shifts).sum(dim=-1, dtype=torch.uint8).contiguous()
-            self._entries[k] = _TapeEntry(
-                kind="bool_mask",
-                payload=packed,
-                orig_shape=tuple(mask.shape),
-                orig_dtype=torch.bool,
-                n_bytes=packed.numel(),
+            self._store_entry(
+                k,
+                _TapeEntry(
+                    kind="bool_mask",
+                    payload=packed,
+                    orig_shape=tuple(mask.shape),
+                    orig_dtype=torch.bool,
+                    n_bytes=packed.numel(),
+                ),
             )
             return mask
-        entry = self._entries[k]
+        entry = self._get_required_entry(k)
         assert isinstance(entry.payload, torch.Tensor)
         packed = entry.payload.to(device=mask.device)
         shifts = _get_bool_shifts(mask.device)
@@ -2277,18 +2461,19 @@ class DeterministicControlTape:
 
     def record_or_replay_cut_index(self, cut_index: int, *, key: str | None = None) -> int:
         """Record 8-byte scalar cut index (e.g. CED prompt boundary `t_hit`)."""
-        if self._mode == "off":
+        target = self._active()
+        if target._mode == "off":
             return cut_index
-        k = self._resolve_key(key, "cut_index")
-        if self._mode == "record":
-            self._entries[k] = _TapeEntry(kind="cut_index", payload=int(cut_index), n_bytes=8)
+        k = target._resolve_key(key, "cut_index")
+        if target._mode == "record":
+            self._store_entry(k, _TapeEntry(kind="cut_index", payload=int(cut_index), n_bytes=8))
             return int(cut_index)
-        entry = self._entries[k]
+        entry = self._get_required_entry(k)
         assert isinstance(entry.payload, int)
         return entry.payload
 
     def total_bytes(self) -> int:
-        return sum(e.n_bytes for e in self._entries.values())
+        return sum(e.n_bytes for e in self._iter_all_entries())
 
     def bytes_per_token(self, num_tokens: int, num_layers: int = 1) -> float:
         denom = max(num_tokens * num_layers, 1)
@@ -2296,11 +2481,15 @@ class DeterministicControlTape:
 
     def summary(self) -> dict[str, Any]:
         by_kind: dict[str, int] = {}
-        for e in self._entries.values():
+        num_entries = 0
+        total = 0
+        for e in self._iter_all_entries():
             by_kind[e.kind] = by_kind.get(e.kind, 0) + e.n_bytes
+            total += e.n_bytes
+            num_entries += 1
         return {
-            "num_entries": len(self._entries),
-            "total_bytes": self.total_bytes(),
+            "num_entries": num_entries,
+            "total_bytes": total,
             "bytes_by_kind": by_kind,
         }
 
@@ -2308,11 +2497,13 @@ class DeterministicControlTape:
 class _AsymmetricCheckpointFn(torch.autograd.Function):
     """
     Class IV Asymmetric Activation Checkpointing:
-      - Forward runs `primal_fn` under `no_grad` + `tape.recording()` -> returns bit-exact
-        primal output (`KL = 0.0`!), stashing ZERO continuous hidden activations.
-      - Backward runs `recompute_fn` under `enable_grad` + `tape.replaying()` -> executes
-        unconstrained stock Tensor-Core `1F` recompute + `2F` adjoint with exact primal discrete
-        control flow, cleanly supporting both `.backward()` and `torch.autograd.grad`.
+      - Forward runs `primal_fn` under `no_grad` + a fresh per-invocation child `frame_tape`
+        bound onto `tape` -> returns bit-exact primal output (`KL = 0.0`!), stashing ZERO
+        continuous hidden activations and never overwriting sibling/nested/prior microbatch frames.
+      - Backward restores saved CPU + CUDA RNG states (`torch.random.fork_rng`) and runs
+        `recompute_fn` under `enable_grad` + `ctx.frame_tape.replaying()` -> executes unconstrained
+        stock Tensor-Core `1F` recompute + `2F` adjoint with exact primal discrete control flow
+        and identical stochastic masks, cleanly supporting `.backward()` and `torch.autograd.grad`.
     """
 
     @staticmethod
@@ -2322,16 +2513,41 @@ class _AsymmetricCheckpointFn(torch.autograd.Function):
         recompute_fn: Callable[..., torch.Tensor],
         tape: DeterministicControlTape,
         n_inputs: int,
+        preserve_rng_state: bool,
         *tensors: torch.Tensor,
     ) -> torch.Tensor:
         inputs = tensors[:n_inputs]
+        frame_tape = DeterministicControlTape()
+        in_outer_replay = tape.mode == "replay"
+
         ctx.recompute_fn = recompute_fn
-        ctx.tape = tape
+        ctx.outer_tape = tape
+        ctx.frame_tape = frame_tape
         ctx.n_inputs = n_inputs
+        ctx.preserve_rng_state = bool(preserve_rng_state)
+        if ctx.preserve_rng_state:
+            ctx.cpu_rng_state = torch.get_rng_state()
+            cuda_devices: list[int] = []
+            if torch.cuda.is_available():
+                dev_set = {resolve_cuda_dev_idx(t.device) for t in tensors if t.is_cuda}
+                if not dev_set and torch.cuda.is_initialized():
+                    dev_set.add(torch.cuda.current_device())
+                cuda_devices = sorted(dev_set)
+            ctx.cuda_devices = cuda_devices
+            ctx.cuda_rng_states = [torch.cuda.get_rng_state(d) for d in cuda_devices]
+        else:
+            ctx.cpu_rng_state = None
+            ctx.cuda_devices = []
+            ctx.cuda_rng_states = []
+
         ctx.save_for_backward(*tensors)
 
-        with torch.no_grad(), tape.recording():
-            return primal_fn(*inputs)
+        with torch.no_grad(), tape._bind_frame(frame_tape), frame_tape.recording():
+            out = primal_fn(*inputs)
+
+        if not in_outer_replay:
+            tape._register_child(frame_tape)
+        return out
 
     @staticmethod
     def backward(ctx: Any, grad_out: torch.Tensor):  # type: ignore[override]
@@ -2345,8 +2561,14 @@ class _AsymmetricCheckpointFn(torch.autograd.Function):
             for t in inputs
         )
         grad_targets = [t for t in detached_inputs if t.requires_grad] + [p for p in params if p.requires_grad]
-        with torch.enable_grad(), ctx.tape.replaying():
-            y_recomp = ctx.recompute_fn(*detached_inputs)
+
+        with torch.random.fork_rng(devices=ctx.cuda_devices, enabled=ctx.preserve_rng_state):
+            if ctx.preserve_rng_state:
+                torch.set_rng_state(ctx.cpu_rng_state)
+                for dev_idx, st in zip(ctx.cuda_devices, ctx.cuda_rng_states, strict=True):
+                    torch.cuda.set_rng_state(st, dev_idx)
+            with torch.enable_grad(), ctx.outer_tape._bind_frame(ctx.frame_tape), ctx.frame_tape.replaying():
+                y_recomp = ctx.recompute_fn(*detached_inputs)
 
         grads = (
             torch.autograd.grad(y_recomp, grad_targets, grad_out, allow_unused=True)
@@ -2357,7 +2579,7 @@ class _AsymmetricCheckpointFn(torch.autograd.Function):
         g_iter = iter(grads)
         in_grads = tuple(next(g_iter) if t.requires_grad else None for t in detached_inputs)
         p_grads = tuple(next(g_iter) if p.requires_grad else None for p in params)
-        return (None, None, None, None, *in_grads, *p_grads)
+        return (None, None, None, None, None, *in_grads, *p_grads)
 
 
 def asymmetric_checkpoint(
@@ -2366,6 +2588,7 @@ def asymmetric_checkpoint(
     *inputs: torch.Tensor,
     tape: DeterministicControlTape | None = None,
     params: Sequence[torch.Tensor] = (),
+    preserve_rng_state: bool = True,
 ) -> torch.Tensor:
     """
     Class IV activation checkpointing: bit-exact primal forward + unconstrained taped adjoint.
@@ -2374,7 +2597,9 @@ def asymmetric_checkpoint(
     capture exact parameter gradients cleanly.
     """
     active_tape = tape if tape is not None else DeterministicControlTape()
-    return _AsymmetricCheckpointFn.apply(primal_fn, recompute_fn, active_tape, len(inputs), *inputs, *params)
+    return _AsymmetricCheckpointFn.apply(
+        primal_fn, recompute_fn, active_tape, len(inputs), preserve_rng_state, *inputs, *params
+    )
 
 
 class AsymmetricMoEBlock(nn.Module):
@@ -2408,14 +2633,19 @@ class AsymmetricMoEBlock(nn.Module):
         )
 
     def _primal_forward(self, x: torch.Tensor, tape: DeterministicControlTape) -> torch.Tensor:
-        # Canonical batch- & chip-invariant forward (`KL = 0.0`)
-        x_norm = batch_invariant_rmsnorm(x, self.norm_w, eps=1e-6)
+        # Canonical batch- & chip-invariant forward (`KL = 0.0`); supports both 2D [N, D] and 3D [B, S, D]
+        orig_shape = x.shape
+        if x.ndim == 3:
+            x_2d = x.reshape(-1, orig_shape[-1])
+        elif x.ndim == 2:
+            x_2d = x
+        else:
+            raise ValueError(f"AsymmetricMoEBlock expects 2D [N, D] or 3D [B, S, D] input, got {tuple(orig_shape)}")
+
+        x_norm = batch_invariant_rmsnorm(x_2d, self.norm_w, eps=1e-6)
         logits = batch_invariant_linear(x_norm, self.router_w).float()
-        top_vals, top_idx = torch.topk(logits, self.top_k, dim=-1, sorted=True)
-        # Canonical ascending expert_id sort + tape recording (`8 B/tok/layer` for E<=256, k=8)
-        order = torch.argsort(top_idx, dim=-1, stable=True)
-        canon_idx = torch.gather(top_idx, 1, order)
-        canon_vals = torch.gather(top_vals, 1, order)
+        # Deterministic (score, -index) tie-breaking + ascending expert_id sort + tape recording
+        canon_vals, canon_idx = _canonical_topk_by_index(logits, self.top_k, sorted_by_index=True)
         canon_idx = tape.record_or_replay_indices(
             canon_idx, max_value=self.num_experts - 1, key=f"L{self.layer_id}_moe_topk_idx"
         )
@@ -2423,7 +2653,7 @@ class AsymmetricMoEBlock(nn.Module):
         out = batch_invariant_grouped_moe_swiglu(
             x_norm, canon_idx, canon_wts, self.gate_up_w, self.down_w, slots_presorted=True,
         )
-        return (x.float() + out.float()).to(x.dtype)
+        return (x_2d.float() + out.float()).to(x.dtype).view(orig_shape)
 
     def _stock_recompute(
         self,
@@ -2432,9 +2662,16 @@ class AsymmetricMoEBlock(nn.Module):
         *,
         perturbation_eps: float = 0.0,
     ) -> torch.Tensor:
-        # Unconstrained stock Tensor-Core recompute (cuBLAS linear + stock SwiGLU)
-        T, D = x.shape
-        x_norm = _stock_rmsnorm(x, self.norm_w)
+        # Unconstrained stock Tensor-Core recompute (cuBLAS linear + stock SwiGLU); supports 2D and 3D
+        orig_shape = x.shape
+        if x.ndim == 3:
+            x_2d = x.reshape(-1, orig_shape[-1])
+        elif x.ndim == 2:
+            x_2d = x
+        else:
+            raise ValueError(f"AsymmetricMoEBlock expects 2D [N, D] or 3D [B, S, D] input, got {tuple(orig_shape)}")
+        T, D = x_2d.shape
+        x_norm = _stock_rmsnorm(x_2d, self.norm_w)
         logits = F.linear(x_norm, self.router_w).float()
         if perturbation_eps > 0.0:
             # Deterministic synthetic 1-ULP recompute drift (models H100/B200 cuBLAS vs canonical drift on CPU/GPU)
@@ -2445,10 +2682,7 @@ class AsymmetricMoEBlock(nn.Module):
             canon_idx = tape.replay_int_tensor(f"L{self.layer_id}_moe_topk_idx", device=x.device)
             canon_vals = torch.gather(logits, 1, canon_idx)
         else:
-            top_vals, top_idx = torch.topk(logits, self.top_k, dim=-1, sorted=True)
-            order = torch.argsort(top_idx, dim=-1, stable=True)
-            canon_idx = torch.gather(top_idx, 1, order)
-            canon_vals = torch.gather(top_vals, 1, order)
+            canon_vals, canon_idx = _canonical_topk_by_index(logits, self.top_k, sorted_by_index=True)
 
         canon_wts = F.softmax(canon_vals, dim=-1)
 
@@ -2472,7 +2706,7 @@ class AsymmetricMoEBlock(nn.Module):
         slot_out = torch.empty_like(slot_sorted)
         slot_out[perm] = slot_sorted
         moe_out = (slot_out.view(T, self.top_k, D).float() * canon_wts.unsqueeze(-1)).sum(dim=1)
-        return (x.float() + moe_out).to(x.dtype)
+        return (x_2d.float() + moe_out).to(x.dtype).view(orig_shape)
 
     def forward(
         self,
@@ -2569,8 +2803,7 @@ class AsymmetricSparseAttentionBlock(nn.Module):
         if tape is not None and tape.mode == "replay":
             sel_blks = tape.replay_int_tensor(f"L{self.layer_id}_sparse_idx_blks", device=x.device)
         else:
-            _, sel_blks = torch.topk(idx_scores, k_sel, dim=-1, sorted=True)
-            sel_blks, _ = torch.sort(sel_blks, dim=-1)
+            _, sel_blks = _canonical_topk_by_index(idx_scores, k_sel, sorted_by_index=True)
             if tape is not None:
                 sel_blks = tape.record_or_replay_indices(
                     sel_blks, max_value=max(n_blks - 1, 1), key=f"L{self.layer_id}_sparse_idx_blks"
@@ -2858,24 +3091,22 @@ class _AsymmetricLinearFn(torch.autograd.Function):
     ) -> torch.Tensor:
         with torch.no_grad():
             out = batch_invariant_linear(x, weight, bias) if use_invariant_fwd else F.linear(x, weight, bias)
+        ctx.bias_dtype = bias.dtype if bias is not None else None
         ctx.save_for_backward(x, weight)
-        ctx.has_bias = bias is not None
         return out
 
     @staticmethod
     def backward(ctx: Any, grad_output: torch.Tensor):
         x, weight = ctx.saved_tensors
-        grad_x = torch.matmul(grad_output, weight) if ctx.needs_input_grad[0] else None
-        if ctx.needs_input_grad[1]:
-            dy_2d = grad_output.reshape(-1, weight.shape[0])
-            x_2d = x.reshape(-1, weight.shape[1])
-            grad_w = torch.matmul(dy_2d.t(), x_2d)
-        else:
-            grad_w = None
-        if ctx.has_bias and ctx.needs_input_grad[2]:
-            grad_b = grad_output.reshape(-1, weight.shape[0]).float().sum(dim=0).to(grad_output.dtype)
-        else:
-            grad_b = None
+        grad_x, grad_w, grad_b = cublas_linear_backward(
+            grad_output,
+            x,
+            weight,
+            needs_x=ctx.needs_input_grad[0],
+            needs_w=ctx.needs_input_grad[1],
+            needs_bias=ctx.needs_input_grad[2],
+            bias_dtype=ctx.bias_dtype,
+        )
         return grad_x, grad_w, grad_b, None
 
 

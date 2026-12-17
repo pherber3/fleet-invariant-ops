@@ -459,8 +459,9 @@ def _run_device_suite(role: str) -> dict[str, Any]:
             moe_tok_flip_rates.append(100.0 * tok_flips / T_m)
             moe_exp_shape_mismatches.append(exp_diff)
 
-        # Unconfounded naive checkpoint: pass 0 & pass 1 execute IDENTICAL _stock_recompute op graph,
-        # differing ONLY in upstream primal (canonical) vs recompute (cuBLAS) BF16 outputs!
+        # Naive torch.utils.checkpoint mixing batch_invariant_linear on pass 0 with stock
+        # F.linear on pass 1: triggers CheckpointError both from saved-tensor-count mismatch
+        # (2 vs 1 tensors when w_up is frozen) and whenever 1-ULP drift flips expert shapes.
         step_ctr = [0]
 
         def _naive_moe_gpu(inp: torch.Tensor, ctr=step_ctr, w_up=w_up_m, m_blk=moe) -> torch.Tensor:
@@ -565,8 +566,9 @@ def _run_device_suite(role: str) -> dict[str, Any]:
                     n_flips_lp += int(sum(int(v).bit_count() for v in xor_b))
         lp_flip_rates.append(100.0 * n_flips_lp / (T_l * 6))
 
-        # Unconfounded naive checkpoint: SAME _run_impl(canonical=False) op graph on both passes,
-        # differing ONLY in upstream canonical vs stock cuBLAS input projection!
+        # Naive torch.utils.checkpoint mixing batch_invariant_linear on pass 0 with stock
+        # F.linear on pass 1: triggers CheckpointError from saved-tensor-count mismatch
+        # alongside 1-ULP halting-gate drift across loop steps.
         ctr_l = [0]
 
         def _naive_lp_gpu(inp: torch.Tensor, ctr=ctr_l, w_up=w_up_l, lb=lblk) -> torch.Tensor:

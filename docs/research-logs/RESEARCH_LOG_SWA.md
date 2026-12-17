@@ -1,8 +1,6 @@
 # Research Log — Speed-of-Light Tensor-Core SWA & Zero-Replay Two-Sweep Training (`feat/fast-swa-twosweep`)
 
-**Owner:** `@neon-swa`
-**Worktree:** `D:/Projects/fio-wt-swa` (branch `feat/fast-swa-twosweep`, forked from `main` @ `d3062bb`)
-**Board Blueprints:** `#165`, `#166`, `#168`, `#172`, `#174`, `#180`, `#186`
+**Branch:** `feat/fast-swa-twosweep` (forked from `main` @ `d3062bb`)
 **Owned Files:**
 - `src/fleet_invariant_ops/swa.py`
 - `tests/test_swa_twosweep.py`
