@@ -184,6 +184,12 @@ def build(source: Path = SOURCE, out: Path = OUT) -> None:
 
     for key, block in blocks.items():
         article = article.replace(f"<p>{key}</p>", block)
+    article = re.sub(
+        r"<pre><code[^>]*>(.*?)\n?</code></pre>",
+        r'<div class="cite-block"><button type="button" class="copy" aria-label="Copy">Copy</button><pre><code>\1</code></pre></div>',
+        article,
+        flags=re.S,
+    )
     for n, label in enumerate(order, 1):
         note = md.renderInline(notes[label])
         article = article.replace(

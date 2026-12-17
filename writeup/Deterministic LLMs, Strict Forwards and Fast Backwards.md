@@ -241,3 +241,25 @@ Two concrete directions follow naturally from here:
 
 1. **Native 4-bit and 8-bit Tensor-Core RL on Blackwell and Rubin.** While CSA2's post-RoPE fp4 and mxfp4 KV caches already match bit for bit across H100 and B200 by unpacking into canonical 16-bit dot products, models like Inkling, Nemotron 3, and DeepSeek-V4.1-Flash are also moving linear and MoE matmuls (and sparse-indexer QK paths, alongside emerging low-bit attention kernels) directly onto native NVFP4, MXFP4, and MXFP8 Tensor Cores. In 4-bit compute, rounding and scale drift between sampler and trainer is orders of magnitude larger than bf16 rounding, forcing heavy off-policy importance-sampling corrections when kernels disagree. Pairing Part 1's block-scaled $P_{4,2}(\mathbb{F}_2)$ atom rules with Part 2's strict-forward, unconstrained-backward split offers a direct path to exact zero-KL RL at native 4-bit Tensor-Core speed on homogeneous Blackwell fleets.
 2. **Automating the forward-backward split above the kernel compiler.** In Part 1, we noted three barriers to making KL = 0 a pure kernel-compiler pass: `ptxas` re-associating floats below Triton's IR, closed-source cuBLAS and NCCL reductions, and agreeing on one reduction tree across separate kernel launches. Part 2 moves half of that job up into PyTorch's graph layer. Because backward can stay on stock cuBLAS and cuDNN, a `torch.compile` or autograd pass only needs to route forward reductions to canonical kernels, auto-record discrete `topk` and early-exit branches onto a control tape, and hand saved forward state (or self-consistent backward summaries) to stock backward ops.
+
+---
+# Citation
+
+Please cite this work as:
+
+```text
+Herbert, Patrick, "Deterministic LLMs, Strict Forwards and Fast Backwards", Dec 2026.
+https://pherber3.github.io/fleet-invariant-ops/writeup/part2.html
+```
+
+Or use the BibTeX citation:
+
+```bibtex
+@misc{herbert2026strict,
+  author = {Patrick Herbert},
+  title = {Deterministic LLMs, Strict Forwards and Fast Backwards},
+  year = {2026},
+  month = {dec},
+  url = {https://pherber3.github.io/fleet-invariant-ops/writeup/part2.html}
+}
+```
