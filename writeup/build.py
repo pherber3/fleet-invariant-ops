@@ -45,7 +45,7 @@ ALT = {
     "nondeterminism-fig-5d.svg": "Bitwise parity against one GPU for DP, PP, CP, TP, and EP on 1x2, 1x4, and 2x2 H100 layouts.",
     "nondeterminism-fig-models.svg": "Parity grid for Qwen3-8B, Inkling-2-Mini, and Qwen3.5-9B: batch invariance on H100 and B200, H100 equals B200, and decode equals prefill.",
     "nondeterminism-fig-rlvr.svg": "Cross-fleet RLVR over 300 steps: share of flipped tokens per arm and reward curves.",
-    "nondeterminism-fig-strahler-tp.svg": "16-slab TP GEMM throughput across batch sizes on H100 and B200 comparing stock cuBLAS, naive KL = 0 Triton TP, TBIK, and Horton-Strahler CUDA kernels.",
+    "nondeterminism-fig-strahler-tp.svg": "Deterministic GEMM throughput across batch sizes on H100 and B200 comparing stock cuBLAS, our same-TP-degree kernel, our cross-TP Horton-Strahler 16-slab CUDA kernel, TBIK, and naive KL = 0 Triton TP.",
     "nondeterminism-fig-mla.svg": "DeepSeek-V3 MLA 32K absorbed decode latency and checkpointed single-layer training step latency on H100 and B200 comparing stock uncompressed MLA, naive KL = 0 symmetric absorbed MLA, and zero-cache asymmetric CUDA MLA.",
     "nondeterminism-fig-csa2.svg": "DeepSeek-V4.1-Flash CSA2 checkpointed training step latency on H100 and B200 for the full-dimension 4K block and the 40-layer CED RL step across single-pass stock checkpointing, veRL-style stock training, naive KL = 0 symmetric deterministic training, and asymmetric taped CSA2.",
     "nondeterminism-fig-swa.svg": "32K 36-layer sliding-window training step latency on H100 and B200 comparing stock unchunked training, broken R = W chunked replay, naive KL = 0 causal-cone replay, and Two-Sweep boundary-slice training.",

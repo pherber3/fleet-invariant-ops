@@ -937,6 +937,7 @@ def generate_part2_strahler_tp_figure(strahler: dict, tbik_cmp: dict) -> None:
             rows.append({
                 "B": float(b),
                 "cublas": arms["stock_cublas"]["by_batch"][bk]["cold_tflops"],
+                "same_tp": arms["ours_single_gpu"]["by_batch"][bk]["cold_tflops"],
                 "naive_kl0": arms["old_tp_butterfly_16slab"]["by_batch"][bk]["cold_tflops"],
                 "tbik": arms[tbik_key]["by_batch"][bk]["cold_tflops"],
                 "ours": arms["strahler_tp_16slab"]["by_batch"][bk]["cold_tflops"],
@@ -969,7 +970,10 @@ def generate_part2_strahler_tp_figure(strahler: dict, tbik_cmp: dict) -> None:
     def panel_svg(rows: list[dict[str, float | None]], title: str, subtitle: str,
                   x0: float, y0: float, pw: float, ph: float) -> str:
         xmin, xmax = math.log2(batches[0]), math.log2(batches[-1])
-        vmax = max(max(float(r["cublas"]), float(r["ours"]), float(r["tbik"]), float(r["naive_kl0"])) for r in rows)
+        vmax = max(
+            max(float(r["cublas"]), float(r["same_tp"]), float(r["ours"]), float(r["tbik"]), float(r["naive_kl0"]))
+            for r in rows
+        )
         ymax, yticks = nice_ceil(vmax)
 
         def sx(b: float) -> float:
@@ -1001,6 +1005,7 @@ def generate_part2_strahler_tp_figure(strahler: dict, tbik_cmp: dict) -> None:
         parts.append(f'<polygon points="{band}" fill="{C_OURS}" fill-opacity="0.08" stroke="none"/>')
 
         parts.append(f'<polyline points="{poly("cublas")}" fill="none" stroke="{C_STOCK}" stroke-width="1.8" stroke-dasharray="5 4" stroke-linejoin="round"/>')
+        parts.append(f'<polyline points="{poly("same_tp")}" fill="none" stroke="{C_OURS}" stroke-width="2.1" stroke-dasharray="6 3.5" stroke-linejoin="round"/>')
         parts.append(f'<polyline points="{poly("tbik")}" fill="none" stroke="{C_TIS}" stroke-width="1.8" stroke-dasharray="2.5 2.5" stroke-linejoin="round"/>')
         parts.append(f'<polyline points="{poly("naive_kl0")}" fill="none" stroke="{C_FIXED}" stroke-width="2.2" stroke-linejoin="round"/>')
         parts.append(f'<polyline points="{poly("ours")}" fill="none" stroke="{C_OURS}" stroke-width="2.6" stroke-linejoin="round"/>')
@@ -1008,6 +1013,7 @@ def generate_part2_strahler_tp_figure(strahler: dict, tbik_cmp: dict) -> None:
         for r in rows:
             xx = sx(float(r["B"]))
             parts.append(f'<circle cx="{xx:.1f}" cy="{sy(float(r["cublas"])):.1f}" r="2.8" fill="#fff" stroke="{C_STOCK}" stroke-width="1.4"/>')
+            parts.append(f'<circle cx="{xx:.1f}" cy="{sy(float(r["same_tp"])):.1f}" r="3.1" fill="#fff" stroke="{C_OURS}" stroke-width="1.7"/>')
             parts.append(f'<circle cx="{xx:.1f}" cy="{sy(float(r["tbik"])):.1f}" r="2.7" fill="{C_TIS}"/>')
             parts.append(f'<circle cx="{xx:.1f}" cy="{sy(float(r["naive_kl0"])):.1f}" r="3.1" fill="{C_FIXED}"/>')
             parts.append(f'<circle cx="{xx:.1f}" cy="{sy(float(r["ours"])):.1f}" r="3.6" fill="{C_OURS}"/>')
@@ -1016,6 +1022,7 @@ def generate_part2_strahler_tp_figure(strahler: dict, tbik_cmp: dict) -> None:
         ex = sx(float(last["B"])) + 9
         labels = spread_labels([
             (sy(float(last["cublas"])), f'<tspan fill="{C_STOCK}">{float(last["cublas"]):,.0f}</tspan>'),
+            (sy(float(last["same_tp"])), f'<tspan fill="{C_OURS}">{float(last["same_tp"]):,.0f}</tspan>'),
             (sy(float(last["ours"])), f'<tspan fill="{C_OURS}" font-weight="bold">{float(last["ours"]):,.0f}</tspan>'),
             (sy(float(last["tbik"])), f'<tspan fill="{C_TIS}">{float(last["tbik"]):,.0f}</tspan>'),
             (sy(float(last["naive_kl0"])), f'<tspan fill="{C_FIXED}">{float(last["naive_kl0"]):,.0f}</tspan>'),
@@ -1024,20 +1031,23 @@ def generate_part2_strahler_tp_figure(strahler: dict, tbik_cmp: dict) -> None:
             parts.append(f'<text x="{ex:.1f}" y="{y+4:.1f}" font-size="11.5" font-family="{FONT}">{s}</text>')
         return "\n".join(parts)
 
-    W, H = 1100, 920
+    W, H = 1100, 944
     legend_entries = [
         (f'<line x1="0" y1="0" x2="25" y2="0" stroke="{C_STOCK}" stroke-width="2" stroke-dasharray="5 4"/>'
          f'<circle cx="12.5" cy="0" r="2.8" fill="#fff" stroke="{C_STOCK}" stroke-width="1.4"/>',
-         "cuBLAS (stock, non-TP-invariant)", False),
+         "cuBLAS (stock, non-deterministic)", False),
+        (f'<line x1="0" y1="0" x2="25" y2="0" stroke="{C_OURS}" stroke-width="2.1" stroke-dasharray="6 3.5"/>'
+         f'<circle cx="12.5" cy="0" r="3.1" fill="#fff" stroke="{C_OURS}" stroke-width="1.7"/>',
+         "Ours: same TP degree (H100 = B200)", False),
         (f'<line x1="0" y1="0" x2="25" y2="0" stroke="{C_OURS}" stroke-width="2.6"/>'
          f'<circle cx="12.5" cy="0" r="3.5" fill="{C_OURS}"/>',
-         "Ours: Horton-Strahler 16-slab TP (TP 1..16, H100 = B200)", True),
-        (f'<line x1="0" y1="0" x2="25" y2="0" stroke="{C_FIXED}" stroke-width="2.2"/>'
-         f'<circle cx="12.5" cy="0" r="3.1" fill="{C_FIXED}"/>',
-         "Naive KL = 0 (Part 1 Triton 16-slab TP)", False),
+         "Ours: cross-TP 16-slab (TP ∈ {1..16}, H100 = B200)", True),
         (f'<line x1="0" y1="0" x2="25" y2="0" stroke="{C_TIS}" stroke-width="1.9" stroke-dasharray="2.5 2.5"/>'
          f'<circle cx="12.5" cy="0" r="2.7" fill="{C_TIS}"/>',
          "TBIK 16-slab (H100 CuTe BF16 fold / B200 Triton)", False),
+        (f'<line x1="0" y1="0" x2="25" y2="0" stroke="{C_FIXED}" stroke-width="2.2"/>'
+         f'<circle cx="12.5" cy="0" r="3.1" fill="{C_FIXED}"/>',
+         "Naive KL = 0 (Part 1 Triton 16-slab TP)", False),
     ]
     svg = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}">',
@@ -1048,7 +1058,7 @@ def generate_part2_strahler_tp_figure(strahler: dict, tbik_cmp: dict) -> None:
     for i, (shape, heading) in enumerate(blocks):
         h_rows, h_sub = extract_panel("h100", shape)
         b_rows, b_sub = extract_panel("b200", shape)
-        top = 80 + i * 422
+        top = 104 + i * 422
         if i:
             svg.append(f'<line x1="40" y1="{top - 8}" x2="{W-40}" y2="{top - 8}" stroke="#e5e5e5" stroke-width="1"/>')
         svg.append(f'<text x="40" y="{top + 22}" font-size="16" fill="{C_INK}" font-family="{FONT}">{heading}</text>')
@@ -1061,7 +1071,8 @@ def generate_part2_strahler_tp_figure(strahler: dict, tbik_cmp: dict) -> None:
                 bs = [r["B"] for r in rows]
                 for key, name, col, dash, width in [
                     ("cublas", "cuBLAS (stock)", C_STOCK, "dash", 2.0),
-                    ("ours", "Ours: Horton-Strahler 16-slab TP", C_OURS, "solid", 2.8),
+                    ("same_tp", "Ours: same TP degree", C_OURS, "dash", 2.2),
+                    ("ours", "Ours: cross-TP 16-slab", C_OURS, "solid", 2.8),
                     ("tbik", "TBIK 16-slab", C_TIS, "dot", 2.0),
                     ("naive_kl0", "Naive KL = 0 (v1 Triton TP)", C_FIXED, "solid", 2.2),
                 ]:
