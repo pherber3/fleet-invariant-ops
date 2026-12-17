@@ -213,6 +213,8 @@ The default `fleet_invariant_ops` contract guarantees bitwise forward identity a
 
 ## 7. Beyond Text LLMs: Non-Batching Drift Triggers & Modality Mapping
 
+> **Note on empirical scope:** All silicon benchmarks in this repository test transformer, MoE, MLA, CSA2, SWA, state-space, and MLP layers. The non-LLM modality mappings and non-tile recipes below are untested projections from the underlying hardware, CUDA/cuDNN, and autograd mechanisms, intended as concrete starting points to build on rather than verified benchmarks or closed limits.
+
 Request batching is only one of five ways GPU and TPU outputs drift. Even at fixed B = 1, reductions flip bits whenever:
 1. **Hardware SKUs differ** between rollout/client/edge workers and training/verifier nodes.
 2. **Parallel sharding changes** across TP, context/ring parallelism (CP), or expert parallelism (EP).
@@ -230,9 +232,9 @@ Every "token strip" rule in Sections 1 to 6 generalizes to the independent featu
 | **Streaming Audio & Causal Video Models** | Frame-by-frame streaming hidden states and local-window / state-space outputs | Chunked local backward and parallel WY state-space backward | Two-Sweep Markov-blanket cuts (`TwoSweepChunkedSWATrainer`, 64-step SSM checkpoints) apply directly along any **directed (causal)** axis such as audio frames or autoregressive video chunks. *(Caveat: bidirectional 2D spatial window cuts couple left-to-right and right-to-left across layers and cannot use a one-way causal sweep.)* |
 | **Remote Model & Embedding APIs (Auditing)** | Committed per-layer / per-patch / per-frame forward activations summarized into a 32-byte SHA-256 Merkle root | Inference-only (no backward pass) | Any image, video, audio, embedding, or policy provider running dynamic batches can be spot-audited at B = 1 on a single verifier GPU via `gpu_tree_sha256_commit`, pinpointing layer/element faults in $O(\log L)$ hashes. |
 
-### Four Primitives That Require Extra Rules Outside Fixed Tensor Tiles
+### Four Untested Primitives Outside Fixed Tensor Tiles
 
-Pointwise `.rn` sealing and fixed-tile $\mathbb{F}_2$ reductions cover standard dense/sparse transformers, ViTs, DiTs, MLPs, MoEs, and state-space layers. When adapting wider ML architectures, watch for four primitives that sit outside fixed $2^d$ tensor tiles:
+Pointwise `.rn` sealing and fixed-tile $\mathbb{F}_2$ reductions cover standard dense/sparse transformers, ViTs, DiTs, MLPs, MoEs, and state-space layers. None of the four primitives below is impossible to make deterministic; they simply sit outside the kernels built and tested in this repository and need their own forward rules:
 
 1. **Irregular variable-degree scatters (`atomicAdd`, `scatter_add`, `index_add` in GNNs, 3D point clouds, and Gaussian Splatting):** Hardware `atomicAdd` sums variable-length neighbor lists in non-deterministic thread-arrival order. Replace forward `atomicAdd` with a canonical edge sort by `(dst_index, src_edge_id)` followed by a deterministic segmented `.rn` scan or padded binary tree (leaving backward `scatter_add` unconstrained if shapes stay fixed).
 2. **Algorithm-switching convolutions and spectral/matrix solvers (cuDNN `Conv2d`/`Conv3d`, `cuFFT`, `cuSOLVER` SVD/Cholesky):** cuDNN autotunes convolutions across **implicit-GEMM, Winograd, and FFT** as batch sizes or spatial resolutions change, altering the algebraic formula itself. Pin forward convolutions to implicit-GEMM with fixed $K = C_{\text{in}} K_H K_W$ slabs (or `unfold` + `asymmetric_linear`), while letting `Conv` backward call unconstrained cuDNN. Spectral (`cuFFT`) and linear-algebra (`svd`, `cholesky`) forward layers require fixed-radix trees across batch sizes.
