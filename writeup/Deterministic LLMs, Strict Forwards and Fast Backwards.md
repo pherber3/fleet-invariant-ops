@@ -235,7 +235,7 @@ If your sampler and trainer run on the same GPU model rather than a mixed fleet 
 | Rule | Mixed GPU fleet | Single GPU model |
 | :--- | :--- | :--- |
 | **16-bit matmuls** | Chips must share one MMA atom (e.g., H100 and B200; excludes L4, MI300X, TPU) | Any single GPU or TPU model works at native speed |
-| **4-bit & 8-bit formats** | Unpack quantized caches to bf16 before the dot product | Native low-bit compute works with per-token scales (e.g., FP8 on H100; NVFP4 or MXFP8 on B200) |
+| **4-bit & 8-bit formats** | Unpack fp4/fp8 to bf16 (or run E8M0-scaled int8 into int32 across any GPU or TPU) | Native low-bit compute works with per-token scales (e.g., FP8 on H100; NVFP4 or MXFP8 on B200) |
 | **Softmax `exp`** | IEEE `expf` (`.approx` has no PTX cross-chip guarantee) | Hardware `ex2.approx` (~6% faster core attention) with `.rn`-sealed inputs |
 | **16-slab TP GEMMs** | Needed only when $\text{TP}_{\text{sample}} \neq \text{TP}_{\text{train}}$ | Same: matched TP uses the faster 4-slab GEMM |
 | **Slabs, paging & tapes** | Fixed $K$-slabs, token-0 `NaN` masking, Markov blankets, `topk` tapes | **Still required** (all five break KL = 0 on a single GPU too) |

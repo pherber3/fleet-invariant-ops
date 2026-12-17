@@ -1,10 +1,10 @@
 # Adapting a New Architecture for Fleet-Invariant Execution (KL = 0)
 
-This guide unifies the Part 1 ($\mathbb{F}_2$ reduction algebra) and Part 2 (strict-forward, unconstrained-backward) frameworks into a top-down engineering process for making any new model layer or RL pipeline bitwise deterministic across batch sizes, tensor-parallel degrees, and Hopper-to-Blackwell GPU fleets without sacrificing training speed.
+This guide unifies the Part 1 ($\mathbb{F}_2$ reduction algebra) and Part 2 (strict-forward, unconstrained-backward) frameworks into a top-down engineering process for making any new model layer or RL pipeline bitwise deterministic across batch sizes, tensor-parallel degrees, and homogeneous or mixed-generation accelerator fleets (e.g., Hopper paired with Blackwell, or cross-vendor `int8`) without sacrificing training speed.
 
 ## How Part 1 and Part 2 Fit Together
 
-1. **Level 1 — Graph Boundary (Part 2):** Decide *where* bitwise agreement is required. Only tensors that cross between machines (rollout log-probabilities in RL, or committed activations in remote auditing) require a canonical forward schedule. `loss.backward()` and continuous activation recomputation stay on stock cuBLAS, cuDNN, or parallel Tensor-Core kernels, bridged by self-consistent backward summaries and compact control tapes across discrete branches.
+1. **Level 1 — Graph Boundary (Part 2):** Decide *where* bitwise agreement is required. Only tensors that cross between machines (rollout log-probabilities in RL, or committed activations in remote auditing) require a canonical forward schedule. `loss.backward()` and continuous activation recomputation stay on stock cuBLAS, cuDNN, or parallel chunked kernels, bridged by self-consistent backward summaries and compact control tapes across discrete branches.
 2. **Level 2 — Cross-Launch & Sequence Topology (Parts 1 & 2):** Pin *outer* reduction trees and temporal cuts across kernel launches, chunks, and GPUs using origin-0 logical tiling, $\text{ctz}(s + 1)$ Horton-Strahler carry stacks, and minimal per-layer **Markov blankets** (the narrow intermediate boundary state across a cut that shields future tokens from earlier history) instead of $L$-layer causal-cone replay.
 3. **Level 3 — Intra-Kernel $\mathbb{F}_2$ Stabilizer Hierarchy (Part 1):** Lock *inner* forward reductions and block-quantization scales within each token strip by matching hardware rounding boundaries to the nested $\mathbb{F}_2$ subgroup chain $\{I_d\} \subset U_d(\mathbb{F}_2) \subset P_{k, d-k}(\mathbb{F}_2) \subset \mathrm{GL}_d(\mathbb{F}_2)$.
 4. **Level 4 — Adversarial Falsification (Parts 1 & 2):** Verify invariance with sparse cancellation witnesses, exact ties, poisoned freed cache blocks, and saturated attention sinks rather than smooth Gaussian noise.
@@ -27,7 +27,7 @@ This guide unifies the Part 1 ($\mathbb{F}_2$ reduction algebra) and Part 2 (str
 
 ## 1. Split Forward Exactness from Backward Throughput
 
-Only the forward log-probabilities enter KL = 0. When you wrap a new operator, run the canonical `.rn` kernel inside `forward` and call unconstrained Tensor-Core kernels inside `backward`:
+Only the forward log-probabilities enter KL = 0. When you wrap a new operator, run the canonical `.rn` kernel inside `forward` and call unconstrained stock kernels inside `backward`:
 
 ```python
 import torch
@@ -46,7 +46,7 @@ class CustomAsymmetricLinearFn(torch.autograd.Function):
         x, weight = ctx.saved_tensors
         g2d = grad_out.reshape(-1, grad_out.shape[-1])
         x2d = x.reshape(-1, x.shape[-1])
-        # Stock cuBLAS Tensor-Core backward: never compared against the sampler.
+        # Stock cuBLAS backward: never compared against the sampler.
         grad_x = torch.matmul(g2d, weight).view_as(x)
         grad_w = torch.matmul(g2d.t(), x2d)
         return grad_x, grad_w
@@ -58,12 +58,12 @@ class CustomAsymmetricLinearFn(torch.autograd.Function):
 
 ## 2. Check Intra-Kernel $\mathbb{F}_2$ Cosets and Per-Token Scale Scope
 
-Before you ship a custom reduction or Tensor-Core epilogue across multiple autotuner tile shapes, check whether the candidate layouts lie in the same left coset of the hardware atom's stabilizer:
+Before you ship a custom reduction or MMA epilogue across multiple autotuner tile shapes, check whether the candidate layouts lie in the same left coset of the hardware atom's stabilizer:
 
 - **Externally seeded sequential chain:** stabilizer $\{I_d\}$ (only one exact schedule).
 - **Pairwise `.rn` butterfly tree:** Borel subgroup $U_d(\mathbb{F}_2)$ (unit upper-triangular transitions).
-- **Block-scaled Tensor Core (`tcgen05` NVFP4 or MXFP8):** parabolic subgroup $P_{k, d-k}(\mathbb{F}_2)$ (`k = 4` for 16-element NVFP4 scale blocks, `k = 5` for 32-element MXFP8 blocks).
-- **Unscaled fixed-point atom (16-element BF16 MMA or `int8` $\to$ `int32`):** full $\mathrm{GL}_d(\mathbb{F}_2)$ inside the atom.
+- **Block-scaled MMA atom (`tcgen05` NVFP4, MXFP4, or MXFP8):** parabolic subgroup $P_{k, d-k}(\mathbb{F}_2)$ (`k = 4` for four 16-element NVFP4 scale blocks in a 64-wide MMA; `k = 5` for 32-element MXFP4/MXFP8 scale blocks).
+- **Unscaled fixed-point atom (16-element BF16 MMA or `int8` into `int32`):** full $\mathrm{GL}_d(\mathbb{F}_2)$ inside the atom.
 
 You can check equivalence, synthesize a minimal $\le 4$-nonzero divergence witness when two layouts disagree, or synthesize the minimal `__shfl_xor_sync` repair schedule directly in Python:
 
@@ -85,7 +85,7 @@ if not check_schedule_equivalence(target, candidate):
     print("Required warp-shuffle exchanges:", len(repair_plan.exchange_steps))
 ```
 
-**Quantization scale rule (Proposition 1).** Whenever a layer quantizes activations or KV caches to FP4, MXFP4, or FP8, compute each scale strictly within a single token's feature strip. Never reduce `amax` across batch rows or variable-length sequence chunks. See `quantize_fp4_e2m1_e4m3` and `quantize_mxfp4_e2m1_ue8m0` in `src/fleet_invariant_ops/csa2.py`.
+**Quantization scale rule (Proposition 1).** Whenever a layer quantizes activations, weights, or KV caches to FP4, MXFP4, FP8, or E8M0-scaled `int8`, compute each scale strictly within a single token's feature strip. Never reduce `amax` across batch rows or variable-length sequence chunks. See `quantize_fp4_e2m1_e4m3` and `quantize_mxfp4_e2m1_ue8m0` in `src/fleet_invariant_ops/csa2.py`.
 
 ---
 
@@ -109,11 +109,11 @@ When you write a paged attention kernel with prefix block eviction (such as vLLM
 On a causal computation graph, the **Markov blanket** of all tokens after a sequence cut is the minimal set of per-layer boundary states across the cut that renders future tokens conditionally independent of earlier raw inputs and lower-layer states. Saving only that blanket avoids replaying an $L(W - 1)$ causal cone across layers or running token-by-token backward propagation on long sequences:
 
 - **Chunked Sliding-Window Attention:** Layer $\ell$ in chunk $c$ depends on chunk $c - 1$ only through the final $W - 1$ keys and values of layer $\ell$ (stored as a 64-aligned $W$-token slice). Stream chunks left-to-right once under `torch.no_grad()`, offload each layer's $W$-token boundary KV slice asynchronously to pinned host RAM via `TwoSweepChunkedSWATrainer(..., offload_boundaries_to_cpu=True)`, and walk chunks right-to-left in backward carrying `d_Boundary_KV` (see `TwoSweepChunkedSWATrainer` in `src/fleet_invariant_ops/swa.py`).
-- **Recurrent State-Space and Linear-Attention Layers:** Run the exact 1-token recurrence in forward so prefill, 1-token decode, and multi-token speculative verification agree bit for bit, saving state $\mathbf{S}_t$ only once every 64 tokens. Reconstruct intra-chunk states from those 64-token checkpoints inside backward and differentiate using parallel chunkwise WY block matmuls on Tensor Cores (see `asymmetric_gated_deltanet` and `asymmetric_mamba2_ssd` in `src/fleet_invariant_ops/asymmetric_general.py`).
+- **Recurrent State-Space and Linear-Attention Layers:** Run the exact 1-token recurrence in forward so prefill, 1-token decode, and multi-token speculative verification agree bit for bit, saving state $\mathbf{S}_t$ only once every 64 tokens. Reconstruct intra-chunk states from those 64-token checkpoints inside backward and differentiate using parallel chunkwise WY block matmuls (see `asymmetric_gated_deltanet` and `asymmetric_mamba2_ssd` in `src/fleet_invariant_ops/asymmetric_general.py`).
 
 ---
 
-## 5. Tape Discrete Checkpointed Branches and Run the Three Silicon Adversaries
+## 5. Tape Discrete Checkpointed Branches and Run the Four Silicon Adversaries
 
 ### Taping routers, sparse indexers, and early-exit cuts
 Under activation checkpointing, pair canonical `(score, -index)` tie-breaking with `DeterministicControlTape` and `asymmetric_checkpoint`. Each checkpointed block binds its own isolated tape frame so multi-layer stacks and gradient-accumulation microbatches never overwrite one another:
@@ -187,22 +187,23 @@ class CustomRoutedBlock(nn.Module):
 If your model drops prompt tokens partway through the network during serving (such as Causal Encoder-Decoder's Decoder SWA Bounded Replay in DeepSeek-V4.1-Flash), record the prompt cut index with `t_cut = tape.record_or_replay_cut_index(t_cut, key="prompt_cut")` so the RL learner applies the identical cut during rollout scoring.
 
 ### Verification checklist before running RL
-Run three adversarial checks on target GPU hardware before trusting a new operator in production:
+Smooth `torch.randn` inputs hide roughly 99% of tie, cancellation, and freed-memory bugs. Run four targeted adversarial checks on your target hardware before trusting a new operator in production:
 
-1. **Batch and cross-chip SHA-256 parity (`gpu_tree_sha256_commit`):** Compare B = 1 step-by-step decode against B = 16 prefill across H100 and B200. Require 0 raw `uint16` or `uint32` bit flips (`torch.equal(a.view(torch.uint16), b.view(torch.uint16))`).
-2. **Freed-block `NaN` and exact-tie poison tests:** Fill physical block 0 of your paged KV cache with `float("nan")` after window eviction, and inject exact duplicate floating-point scores across candidate positions in `topk`. Require 0 `NaN` outputs and 0 index flips across batch sizes.
-3. **Sharp BOS-sink FP64 gradient check:** Boost position 0's key so its attention logit exceeds all other positions by at least 15 (`p_0 -> 1`). Compare all parameter and input gradients against a standalone `float64` reference and require cosine similarity above 0.999 (or 1.0000 match against stock BF16 cuDNN when BF16 input quantization itself limits FP64 cosine).
+1. **Sparse cancellation witnesses (`synthesize_divergence_witness`):** Test $\le 4$-nonzero large-cancellation vectors across solo vs. batched shapes, TP degrees, and target accelerator SKUs so any unsealed rounding re-association flips immediately.
+2. **Batch and cross-fleet SHA-256 parity (`gpu_tree_sha256_commit`):** Compare B = 1 step-by-step decode against B = 16 prefill across every target SKU in your fleet (e.g., H100 and B200). Require 0 raw `uint16` or `uint32` bit flips (`torch.equal(a.view(torch.uint16), b.view(torch.uint16))`).
+3. **Freed-block `NaN` and exact-tie poison tests:** Fill physical block 0 of your paged KV cache with `float("nan")` after window eviction, and inject exact duplicate floating-point scores (including `-0.0` vs. `+0.0`) across candidate positions in `topk`. Require 0 `NaN` outputs and 0 index flips across batch sizes.
+4. **Sharp BOS-sink FP64 gradient check:** Boost position 0's key so its attention logit exceeds all other positions by at least 15 (`p_0 -> 1`). Compare all parameter and input gradients against a standalone `float64` reference and require cosine similarity above 0.999 (or 1.0000 match against stock BF16 cuDNN when BF16 input quantization itself limits FP64 cosine).
 
 ---
 
 ## 6. Homogeneous Fleets and Fixed-Deployment Shortcuts
 
-The default `fleet_invariant_ops` contract guarantees bitwise forward identity across heterogeneous Hopper + Blackwell fleets (`H100 == H200 == B200`), dynamic batch sizes (`B = 1 .. 4096`), arbitrary power-of-two tensor-parallel degrees (`TP in {1, 2, 4, 8, 16}`), and multi-token speculative decoding. When a deployment fixes one or more of those axes (for example, an all-H100 or all-B200 cluster, matched sampler/learner TP degrees, or 1-token-only decode), use the matrix below to determine which cross-chip guards can be relaxed and which single-chip invariants remain mandatory.
+The default `fleet_invariant_ops` contract guarantees bitwise forward identity across mixed-generation fleets that share a 16-bit MMA atom (e.g., `H100 == H200 == B200`, or cross-vendor fleets via E8M0-scaled `int8`), dynamic batch sizes (`B = 1 .. 4096`), arbitrary power-of-two tensor-parallel degrees (`TP in {1, 2, 4, 8, 16}`), and multi-token speculative decoding. When a deployment fixes one or more of those axes (for example, a single-SKU cluster, matched sampler/learner TP degrees, or 1-token-only decode), use the matrix below to determine which cross-chip guards can be relaxed and which single-chip invariants remain mandatory.
 
 | Mechanism | Mixed-generation / general contract | Homogeneous-SKU or fixed-deployment shortcut | Silicon verification & caveats |
 | :--- | :--- | :--- | :--- |
 | **16-bit MMA atoms** | Must intersect on a shared hardware atom (`wgmma` `sm_90a` == `tcgen05` `sm_100a` 16-wide, 25-bit RTZ BF16 atom). Excludes Ada L4 (8-wide, 24-bit), AMD MI300X (24-bit RNE), and Google TPU v5e (4-wide MXU adder). | Any homogeneous single-SKU cluster (all-L4, all-MI300X, all-TPU v5e, all-H100, or all-B200) runs native 16-bit matmuls at full speed by filtering autotuner layouts to that SKU's discovered $\mathrm{GL}_k(\mathbb{F}_2)$ atom block (`discover_silicon_atom_cosets` in `src/fleet_invariant_ops/gemm.py`). | Even on a single TPU v5e or GPU SKU, batch-size switches still flip outputs without fixed $K$-slabs (`B = 1` vs. `B >= 2` flips 920/1,024 BF16 outputs on TPU v5e when XLA drops off its batched MXU path). |
-| **4-bit & 8-bit Tensor Cores** | Quantize for HBM capacity/bandwidth via exact software round-to-nearest-even (RNE) and unpack to BF16 before 16-bit MMAs (`csa2.py`), because Hopper lacks native FP4/MXFP8 instructions and H100 `wgmma` FP8 truncates `[+448^2, -448^2, 2^-k]` to `0.0` while B200 `tcgen05` preserves `2^-k`. | Run native low-bit Tensor Cores directly: FP8 `wgmma` on all-H100 ($\mathrm{GL}_5(\mathbb{F}_2)$ per 32-element MMA), or native NVFP4 ($P_{4,2}(\mathbb{F}_2)$, four 16-element E4M3 scale blocks per 64-element MMA) and MXFP8 ($\mathrm{GL}_5(\mathbb{F}_2)$ per 32-element MMA) via `tcgen05` on all-B200. | Both Part 1 scale rules remain mandatory on homogeneous fleets: (1) compute every quantization scale strictly within a single token's feature strip ($\pi_{\text{batch}}(S) = \pi_{\text{seq}}(S) = \{0\}$), and (2) never route elements across scale-block boundaries inside a scaled MMA. |
+| **4-bit & 8-bit Tensor Cores** | Quantize for HBM capacity/bandwidth via exact software round-to-nearest-even (RNE) and unpack to BF16 before 16-bit MMAs (`csa2.py`), because Hopper lacks native FP4/MXFP8 instructions and H100 `wgmma` FP8 truncates `[+448^2, -448^2, 2^-k]` to `0.0` while B200 `tcgen05` preserves `2^-k`. For **cross-vendor** fleets (mixing NVIDIA, AMD, and Google TPUs), use 64-element-chunked `int8` matmuls with per-token power-of-two (E8M0) scales accumulating into exact `int32` (verified SHA-256 identical across TPU v5e, Ada L4, H100, B200, and x86 CPU). | Run native low-bit Tensor Cores directly: FP8 `wgmma` on all-H100 ($\mathrm{GL}_5(\mathbb{F}_2)$ per 32-element MMA), or native NVFP4 ($P_{4,2}(\mathbb{F}_2)$, four 16-element E4M3 scale blocks per 64-element MMA) and MXFP8 ($\mathrm{GL}_5(\mathbb{F}_2)$ per 32-element MMA) via `tcgen05` on all-B200. | Both Part 1 scale rules remain mandatory on homogeneous and cross-vendor fleets: (1) compute every quantization scale strictly within a single token's feature strip ($\pi_{\text{batch}}(S) = \pi_{\text{seq}}(S) = \{0\}$), and (2) never route elements across scale-block boundaries inside a scaled MMA. |
 | **Softmax transcendentals (`expf` vs. `ex2.approx`)** | Use IEEE-754 `libdevice` `expf` / `logf` (`_prim_rn.py`) plus `.rn` folds. NVIDIA's PTX ISA specifies `.approx` instructions (`ex2.approx`, `lg2.approx`, `rcp.approx`) only up to a max-ULP tolerance with no cross-SM architectural bit guarantee, and `expf` matches PyTorch's `aten::_log_softmax` directly. | Single-SKU deployments can substitute inline PTX `ex2.approx.ftz.f32` / `lg2.approx.ftz.f32`, recovering **+3.8% to +6.5%** on 512-dim CSA2 core attention and **+5.7% (B200: 443 → 468 TFLOP/s) to +6.2% (H100: 336 → 357 TFLOP/s)** on 16K DeepSeek-V3 absorbed MLA forward. | **Two mandatory guards on single-SKU `ex2.approx`:** (1) seal pre-exponential scaling as `mul.rn.f32(sub.rn.f32(x, m), log2e)`, since unsealed `(x - m) * log2e` vs. `ptxas`-fused `fma.rn.f32(x, log2e, -m * log2e)` across different tile configs flips **63.3% of `ex2.approx` outputs (up to 89 ULPs) on the exact same GPU**; (2) use the identical `ex2`/`lg2` kernel for both sampler and learner token logprobs, because `ex2.approx(x * log2e)` differs from IEEE `expf(x)` on **40.5% of 16K MLA FP32 LSE values** (0.27% of BF16 outputs). *(Note: on current CUDA 12.8 silicon, `.rn`-scaled `ex2.approx.ftz.f32` happened to return identical SHA-256 hashes on H100 `sm_90a` and B200 `sm_100a` across 16M floats and 1.07B 16K MLA outputs, while `lg2.approx`, `rcp.approx`, and `rsqrt.approx` remain unguaranteed by PTX across future SMs.)* |
 | **TP linear reduction slabs** | Use the 16-slab Horton-Strahler butterfly GEMM (`strahler_butterfly_linear`, 47% to 66% of unsplit cuBLAS at `B = 4096`) whenever $\text{TP}_{\text{sampler}} \neq \text{TP}_{\text{learner}}$ across $\text{TP} \in \{1, 2, 4, 8, 16\}$. | Whenever $\text{TP}_{\text{sampler}} == \text{TP}_{\text{learner}}$ (even across mixed H100 samplers and B200 trainers), use single-GPU 4-slab `asymmetric_linear` / `batch_invariant_linear` (77% to 83% of unsplit cuBLAS at `B = 4096`, matching cuBLAS at small decode batches) paired with a fixed per-rank butterfly AllReduce. | The 16-slab tree is strictly a **cross-TP degree** requirement, not a cross-chip requirement. |
 | **State-space forward scan** | Run the 1-token recurrent scan in forward (7.1 to 7.9 ms at 4K) and parallel WY block matmuls in backward (6.6 ms H100, 3.9 ms B200) via 64-token state checkpoints. | If multi-token speculative decoding and variable-step draft verification are disabled (1-token decode only), decode can pad onto a fixed 64-token Causal-WY grid so forward also executes chunked WY block matmuls (as in ByteDance's homogeneous B200 stack). | Unaligned 64-wide WY block matmuls flip **67.1% of BF16 outputs** against 1-token recurrent decode on the same GPU; snapping decode to a 64-token grid requires disabling speculative decoding at startup. |
