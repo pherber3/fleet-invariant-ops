@@ -14,6 +14,12 @@ For the $\mathbb{F}_2$ layout theory, hardware-atom probes, and full experimenta
 pip install -e ".[dev]"
 ```
 
+**Coding-agent skill (Claude Code, Codex, Cursor, Antigravity):**
+
+```bash
+npx skills add pherber3/fleet-invariant-ops
+```
+
 ## Quickstart (Drop-In `batch_invariant_ops` API)
 
 All `thinking-machines-lab/batch_invariant_ops` entry points (`set_batch_invariant_mode`, `enable_batch_invariant_mode`, `disable_batch_invariant_mode`, `is_batch_invariant_mode_enabled`, `get_batch_invariant_attention_block_size`) are exported one-for-one via `torch.library`, preserving native PyTorch autograd on CUDA and CPU:
