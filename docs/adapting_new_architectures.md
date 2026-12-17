@@ -92,7 +92,7 @@ if not check_schedule_equivalence(target, candidate):
 ## 3. Anchor Cross-Launch Parentheses: Strahler TP Slabs and Origin-0 Paging
 
 ### Cross-TP vs. matched-TP linear layers
-- **Same TP degree on sampler and learner:** Call `asymmetric_linear(x, weight)` (`fleet_invariant_ops.mla`). Forward runs single-GPU fixed-chunk GEMMs near cuBLAS speed while backward runs cuBLAS.
+- **Same TP degree on sampler and learner:** Call `asymmetric_linear(x, weight)` (`fleet_invariant_ops.mla`). Forward runs single-GPU fixed-chunk GEMMs (77% to 83% of large-batch cuBLAS throughput, matching cuBLAS at small decode batches) while backward runs stock cuBLAS.
 - **Different TP degrees across sampler and learner (TP in {1, 2, 4, 8, 16}):** Call `strahler_butterfly_linear(x_2d, weight, n_local_slabs=16 // tp)` (`fleet_invariant_ops.strahler_gemm`, taking 2D `[M, K]` input `x_2d`), or use `RowParallelLinear(..., tp_size=tp, n_slabs_global=16)` (`fleet_invariant_ops.collectives`). Forward folds 16 canonical slabs along one `.rn` FP32 binary tree using a $\text{ctz}(s + 1)$ carry stack that keeps inactive partial tiles out of general registers, while backward runs cuBLAS.
 
 ### Paged and sliding-window KV caches
