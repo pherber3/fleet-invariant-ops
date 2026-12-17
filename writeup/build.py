@@ -241,7 +241,7 @@ def build(source: Path = SOURCE, out: Path = OUT) -> None:
         "The Feynman prompt in vLLM: fixed tiles finish the sentence differently on H100 and B200; "
         "fleet-invariant kernels finish it the same way, with the same log-probability hash, on both."
         if out.name == "index.html"
-        else f"{title}: bitwise H100 = B200 forward exactness paired with unconstrained Tensor-Core backward passes."
+        else f"{title}: bitwise H100 = B200 forward exactness paired with unconstrained backward passes."
     )
     page = (
         TEMPLATE.read_text(encoding="utf-8")
