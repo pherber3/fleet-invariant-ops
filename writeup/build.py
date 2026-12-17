@@ -81,14 +81,15 @@ def build(source: Path = SOURCE, out: Path = OUT) -> None:
     md = make_md()
     lines = source.read_text(encoding="utf-8").splitlines()
 
-    # Byline: "*Name*" then "[label](url)" before the first heading.
-    author, repo, repo_label = "", "", ""
+    # Byline: "*Name*" then one or more "[label](url)" lines before the first heading.
+    author = ""
+    byline_links: list[tuple[str, str]] = []
     while lines and not lines[0].startswith("#"):
         line = lines.pop(0).strip()
         if m := re.fullmatch(r"\*(.+)\*", line):
             author = m.group(1)
         elif m := re.fullmatch(r"\[([^\]]*)\]\((.+)\)", line):
-            repo_label, repo = m.group(1), m.group(2)
+            byline_links.append((m.group(1), m.group(2)))
 
     notes: dict[str, str] = {}
     body: list[str] = []
@@ -223,10 +224,10 @@ def build(source: Path = SOURCE, out: Path = OUT) -> None:
         description = cut[: end + 1] if end > 150 else cut.rsplit(" ", 1)[0] + "…"
 
     byline = html.escape(author)
-    if repo:
+    for link_label, link_url in byline_links:
         byline += (
             f' <span class="sep" aria-hidden="true">·</span> '
-            f'<a href="{html.escape(repo)}">{html.escape(repo_label)}</a>'
+            f'<a href="{html.escape(link_url)}">{html.escape(link_label)}</a>'
         )
 
     page_url = PAGE_URL if out.name == "index.html" else f"{PAGE_URL.rstrip('/')}/{out.name}"

@@ -1,5 +1,6 @@
 *Patrick Herbert*
 [GitHub Repo](https://github.com/pherber3/fleet-invariant-ops)
+[← Part 1](index.html)
 # Intro
 
 *"The art of being wise is the art of knowing what to overlook."* — William James
