@@ -230,12 +230,12 @@ Part 1 and Part 2 solve two halves of one problem. Part 2 scopes *where* bitwise
 
 ## When all your GPUs match
 
-If your sampler and trainer run on the exact same GPU model, you can relax the cross-chip rules while keeping every batch-size and forward-backward rule intact (full PTX and implementation details in [the adaptation guide](https://github.com/pherber3/fleet-invariant-ops/blob/main/docs/adapting_new_architectures.md#6-homogeneous-fleets-and-fixed-deployment-shortcuts)):
+If your sampler and trainer run on the same GPU model rather than a mixed fleet (such as Hopper paired with Blackwell), you can relax the cross-chip rules while keeping every batch-size and forward-backward rule intact (full PTX and implementation details in [the adaptation guide](https://github.com/pherber3/fleet-invariant-ops/blob/main/docs/adapting_new_architectures.md#6-homogeneous-fleets-and-fixed-deployment-shortcuts)):
 
-| Rule | Mixed fleet (H100 ↔ B200) | Single GPU model |
+| Rule | Mixed GPU fleet | Single GPU model |
 | :--- | :--- | :--- |
-| **16-bit matmuls** | Chips must share one MMA atom (H100 = B200; excludes L4, MI300X, TPU) | Any single GPU or TPU model works at native speed |
-| **4-bit & 8-bit formats** | Unpack quantized caches to bf16 before the dot product | Native FP8 (all-H100) or NVFP4 / MXFP8 (all-B200) with per-token scales |
+| **16-bit matmuls** | Chips must share one MMA atom (e.g., H100 and B200; excludes L4, MI300X, TPU) | Any single GPU or TPU model works at native speed |
+| **4-bit & 8-bit formats** | Unpack quantized caches to bf16 before the dot product | Native low-bit compute works with per-token scales (e.g., FP8 on H100; NVFP4 or MXFP8 on B200) |
 | **Softmax `exp`** | IEEE `expf` (`.approx` has no PTX cross-chip guarantee) | Hardware `ex2.approx` (~6% faster core attention) with `.rn`-sealed inputs |
 | **16-slab TP GEMMs** | Needed only when $\text{TP}_{\text{sample}} \neq \text{TP}_{\text{train}}$ | Same: matched TP uses the faster 4-slab GEMM |
 | **Slabs, paging & tapes** | Fixed $K$-slabs, token-0 `NaN` masking, Markov blankets, `topk` tapes | **Still required** (all five break KL = 0 on a single GPU too) |
